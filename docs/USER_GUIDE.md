@@ -2,7 +2,7 @@
 
 This guide walks through installing prerequisites, downloading external models, preparing Triple-Source chapter inputs, and running **Liseor** either via the unified `liseor chapter` command or manually stage by stage.
 
-> **Status:** Liseor is a **Work in Progress (WIP)**. Stage 0 English forced alignment (`wav2vec2-rs`) and EPUB/M4B packaging are currently separate manual steps.
+> **Status:** Liseor is a **Work in Progress (WIP)**. Stages 0–5 are stitched into `liseor`, and `examples/wotw_ch02/` + `scripts/run_wotw_ch02_oneshot.py` provide a reproducible Public Domain one-shot test; EPUB splitting and `.m4b` packaging remain manual steps.
 
 ---
 
@@ -18,7 +18,7 @@ This guide walks through installing prerequisites, downloading external models, 
   ```powershell
   $env:CL = '/Zc:preprocessor'
   ```
-- **Stage 0 External Forced Aligner:** [`wav2vec2-rs`](https://github.com/Djoe-Denne/wav2vec2-rs) to produce word-level English alignment JSON (`{ "words": [{ "word": "...", "start_ms": ..., "end_ms": ... }] }`).
+- **Stage 0 Forced Aligner (Built-In Opt-In Feature):** Compile `liseor` with `--features forced-align` (CPU) or `--features forced-align-cuda` (CUDA) to pull [`Djoe-Denne/wav2vec2-rs`](https://github.com/Djoe-Denne/wav2vec2-rs) directly via Cargo and run `liseor force-align` (or `liseor chapter --wav2vec2-dir ...`). Alternatively, pass a precomputed `--aligned chXX_aligned.json`.
 - **Optional ONNX Runtime (only for `--features ser-onnx`):** When compiling with `--features ser-onnx`, `ort` downloads/copies `onnxruntime.dll` (or `.so`). Point `ORT_DYLIB_PATH` to that library at runtime.
 - **Optional Cloud API key (only for Gemini enrichment, LLM cast profiling, or Cloud Gemini TTS):** Copy `.env.example` to `.env.local` (gitignored) and set `GEMINI_API_KEY=...`. Local-only pipelines require **no API key**.
 
@@ -31,9 +31,9 @@ This guide walks through installing prerequisites, downloading external models, 
 $env:CL = '/Zc:preprocessor'
 cargo build --release -p audiobook-dag --bin liseor
 
-# CUDA build + emotion2vec+ Large ONNX Speech Emotion Recognition
+# CUDA build + Stage 0 `wav2vec2-rs` forced alignment + Stage 4 `emotion2vec+` ONNX SER
 $env:CL = '/Zc:preprocessor'
-cargo build --release -p audiobook-dag --bin liseor --features ser-onnx
+cargo build --release -p audiobook-dag --bin liseor --features forced-align-cuda,ser-onnx
 
 # CPU-only build (no CUDA toolkit required)
 cargo build --release -p audiobook-dag --bin liseor --no-default-features --features cpu
@@ -53,6 +53,7 @@ Liseor never commits model weights to Git. Download the local checkpoints you pl
 
 | Model | Purpose | Required? | Source |
 | :--- | :--- | :--- | :--- |
+| **wav2vec2-base-960h** | Stage 0 EN word-level CTC forced alignment (`model.safetensors`, `config.json`, `vocab.json`) | Optional (`--features forced-align`) | Hugging Face: `facebook/wav2vec2-base-960h` |
 | **LaBSE** (or `multilingual-e5`) | Stage 1 EN–FR bitext alignment (`model.safetensors`, `config.json`, `tokenizer.json`) | **Required** | Hugging Face: `sentence-transformers/LaBSE` |
 | **Qwen3-TTS-12Hz-1.7B-Base** | Stage 5 local ICL narrator synthesis (and optional Stage 2 `ECAPA-TDNN` speaker encoder) | **Required for local render** | Hugging Face: `Qwen/Qwen3-TTS-12Hz-1.7B-Base` |
 | **emotion2vec+ Large ONNX** | Stage 4 speech emotion valence (`emotion2vec_plus_large.onnx`) | Optional (`--features ser-onnx`) | Hugging Face: `Voldorn/emotion2vec-plus-large-onnx` |
@@ -90,6 +91,22 @@ narrator_anchors/
 ---
 
 ## 5. Running Liseor
+
+### Option 0 — One-Shot Reproducible Chapter 2 Test (Fresh Machine)
+
+```bash
+# Instant offline dry-run (0 downloads, 0 GPU, uses examples/wotw_ch02/)
+python scripts/run_wotw_ch02_oneshot.py --mode smoke --cpu
+
+# Full end-to-end audio preview (N24..N27, auto-downloads Public Domain LibriVox audio + HF models + CC-BY-4.0 French voice)
+pip install -r scripts/requirements.txt datasets
+python scripts/run_wotw_ch02_oneshot.py --mode preview
+
+# Include live Stage 0 `wav2vec2-rs` forced alignment + Stage 4 `emotion2vec+` ONNX SER
+python scripts/run_wotw_ch02_oneshot.py --mode preview --with-wav2vec2 --with-ser
+```
+
+---
 
 ### Option A — One-Command Resumable Chapter Pipeline (`liseor chapter`)
 

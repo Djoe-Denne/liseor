@@ -1,0 +1,394 @@
+{
+  "book_title": "La Guerre des Mondes",
+  "characters": [
+    {
+      "character_id": "curate",
+      "canonical_name": "Le vicaire",
+      "aliases": [
+        "vicaire",
+        "curé",
+        "curate"
+      ],
+      "social_role": "[Ch13] Je ne me rappelle pas clairement l’arrivée du vicaire, parce qu’alors probablement je devais être assoupi.",
+      "anatomy": {
+        "gender": "male",
+        "age_band": "adult",
+        "physical_speech_traits": [
+          "gravelly_raspy"
+        ],
+        "evidence_quotes": [
+          "[Ch15] A cette vue, le vicaire poussa un faible cri rauque et se mit à courir; mais je savais qu’il était inutile de se sauver devant un Marsien, et, me jetant de côté, je me glissai entre des buissons de ronces et d’orties, au fond du grand fossé qui bordait la route.",
+          "[Ch18] --Vous sentez-vous mieux? demanda le vicaire à voix très basse.",
+          "[Ch18] J’apercevais juste la figure du vicaire, un ovale indistinct, son faux-col et ses manchettes. Au dehors commença un martellement métallique, puis il y eut une sorte de cri violent et ensuite, après un intervalle de silence, un sifflement pareil à celui d’une machine à vapeur."
+        ],
+        "apply_to_internal_monologue": false
+      },
+      "temperament": {
+        "primary": "austere"
+      },
+      "arc_modifiers": [
+        {
+          "start_chapter": 14,
+          "end_chapter": 24,
+          "condition": "multi_chapter_strain_detected",
+          "delivery_shift": "more strained cadence and heavier breath in later chapters"
+        }
+      ]
+    },
+    {
+      "character_id": "artilleryman",
+      "canonical_name": "L'artilleur",
+      "aliases": [
+        "artilleur",
+        "soldat",
+        "artilleryman"
+      ],
+      "social_role": "[Ch11] Tout à coup un soldat entra dans le jardin.",
+      "anatomy": {
+        "gender": "male",
+        "age_band": "adult",
+        "evidence_quotes": [
+          "[Ch12] Même les oiseaux se taisaient et dans notre marche précipitée, l’artilleur et moi parlions à voix basse en jetant de temps en temps un regard furtif par-dessus notre épaule."
+        ],
+        "apply_to_internal_monologue": false
+      },
+      "temperament": {
+        "primary": "biting_gruff"
+      }
+    },
+    {
+      "character_id": "wife",
+      "canonical_name": "La femme du narrateur",
+      "aliases": [
+        "ma femme",
+        "my wife"
+      ],
+      "social_role": "[Ch01] Un soir (le premier projectile se trouvait alors à peine à quinze millions de kilomètres de nous), je sortis faire un tour avec ma femme.",
+      "anatomy": {
+        "gender": "female",
+        "age_band": "adult",
+        "physical_speech_traits": [
+          "deaf_one_ear"
+        ],
+        "evidence_quotes": [
+          "[Ch09] Vers six heures du soir, je prenais le thé avec ma femme dans la vérandah, causant avec chaleur de la bataille qui nous menaçait, lorsque j’entendis, venant de la lande, le bruit assourdi d’une détonation, et immédiatement une rafale d’explosions.",
+          "[Ch10] Si je m’étais pleinement rendu compte de la signification de toutes les choses que j’avais vues, j’aurais dû immédiatement essayer de retrouver mon chemin par Byfleet vers Street Cobham et aller par ce détour rejoindre ma femme à Leatherhead. Mais, cette nuit-là, l’étrangeté des choses qui survenaient et mon misérable état physique m’ahurissaient, car j’étais meurtri, accablé, trempé jusqu’aux os, assourdi et aveuglé par l’orage."
+        ],
+        "apply_to_internal_monologue": false
+      },
+      "temperament": {
+        "primary": "affable"
+      }
+    },
+    {
+      "character_id": "brother",
+      "canonical_name": "Le frère du narrateur",
+      "aliases": [
+        "mon frère",
+        "my brother"
+      ],
+      "social_role": "[Ch14] Un vieux monsieur à cheveux gris s’approcha de mon frère et se répandit en plaintes amères contre l’insouciance de la compagnie.",
+      "anatomy": {
+        "gender": "male",
+        "age_band": "elderly",
+        "physical_speech_traits": [
+          "deaf_one_ear",
+          "gravelly_raspy"
+        ],
+        "evidence_quotes": [
+          "[Ch16] Mme Elphinstone--tel était le nom de la dame en blanc--ne voulut pas entendre parler de cela et s’obstina à réclamer son George; mais sa belle-sœur, étonnamment calme et réfléchie, se rangea finalement à l’avis de mon frère.",
+          "[Ch16] Sa voix était rauque et puissante, si bien que mon frère put l’entendre longtemps après qu’il l’eut perdu de vue dans le nuage de poussière.",
+          "[Ch16] Le cocher lança un coup de fouet à mon frère qui passa en courant derrière le véhicule. La multitude des cris l’assourdissait."
+        ],
+        "apply_to_internal_monologue": false
+      },
+      "temperament": {
+        "primary": "biting_gruff"
+      },
+      "arc_modifiers": [
+        {
+          "start_chapter": 15,
+          "end_chapter": 18,
+          "condition": "multi_chapter_strain_detected",
+          "delivery_shift": "more strained cadence and heavier breath in later chapters"
+        }
+      ]
+    },
+    {
+      "character_id": "driver",
+      "canonical_name": "Le cocher / charretier",
+      "aliases": [
+        "charretier",
+        "cocher",
+        "cabman"
+      ],
+      "anatomy": {
+        "gender": "male",
+        "age_band": "adult",
+        "physical_speech_traits": [
+          "deaf_one_ear"
+        ],
+        "evidence_quotes": [
+          "[Ch16] Le cocher lança un coup de fouet à mon frère qui passa en courant derrière le véhicule. La multitude des cris l’assourdissait."
+        ],
+        "apply_to_internal_monologue": false
+      },
+      "temperament": {
+        "primary": "neutral"
+      },
+      "arc_modifiers": [
+        {
+          "start_chapter": 3,
+          "end_chapter": 16,
+          "condition": "multi_chapter_strain_detected",
+          "delivery_shift": "more strained cadence and heavier breath in later chapters"
+        }
+      ]
+    },
+    {
+      "character_id": "captain",
+      "canonical_name": "Le capitaine",
+      "aliases": [
+        "capitaine",
+        "captain"
+      ],
+      "social_role": "[Ch17] Il y avait déjà à bord une quarantaine de passagers, dont la plupart avaient employé leur dernier argent à s’assurer le passage; mais le capitaine resta dans le canal de Blackwater jusqu’à cinq heures du soir, acceptant un si grand nombre de passagers que le pont fut presque dangereusement encombré.",
+      "anatomy": {
+        "gender": "male",
+        "age_band": "adult",
+        "apply_to_internal_monologue": false
+      },
+      "temperament": {
+        "primary": "neutral"
+      }
+    },
+    {
+      "character_id": "marsien",
+      "canonical_name": "Marsien",
+      "aliases": [
+        "Marsien"
+      ],
+      "social_role": "[Ch15] Les canonniers de Ripley, artilleurs volontaires et fort novices, qu’on n’aurait jamais dû placer dans une pareille position, tirèrent une volée désordonnée, prématurée et inefficace, et se débandèrent, à pied et à cheval, à travers le village désert; le Marsien enjamba tranquillement leurs canons, sans se servir de son Rayon Ardent, choisit délicatement ses pas parmi eux, les dépassa et arriva inopinément sur les batteries de Painshill Park, qu’il détruisit.",
+      "anatomy": {
+        "gender": "male",
+        "age_band": "young_adult",
+        "physical_speech_traits": [
+          "deaf_one_ear",
+          "gravelly_raspy"
+        ],
+        "evidence_quotes": [
+          "[Ch15] A cette vue, le vicaire poussa un faible cri rauque et se mit à courir; mais je savais qu’il était inutile de se sauver devant un Marsien, et, me jetant de côté, je me glissai entre des buissons de ronces et d’orties, au fond du grand fossé qui bordait la route.",
+          "[Ch15] Alors, le Marsien qui se trouvait le plus près de nous éleva son tube et le déchargea, à la manière d’un canon, avec un bruit sourd qui fit trembler le sol.",
+          "[Ch21] Alors je vis, à travers une sorte de plaque vitrée située près du bord supérieur de l’objet, la face--si l’on peut l’appeler ainsi--et les grands yeux sombres d’un Marsien cherchant à pénétrer les ténèbres, puis un long tentacule métallique qui serpenta par le trou en tâtant lentement les objets."
+        ],
+        "apply_to_internal_monologue": false
+      },
+      "temperament": {
+        "primary": "biting_gruff"
+      },
+      "arc_modifiers": [
+        {
+          "start_chapter": 5,
+          "end_chapter": 27,
+          "condition": "multi_chapter_strain_detected",
+          "delivery_shift": "more strained cadence and heavier breath in later chapters"
+        }
+      ]
+    },
+    {
+      "character_id": "marsiens",
+      "canonical_name": "Marsiens",
+      "aliases": [
+        "Marsiens"
+      ],
+      "social_role": "[Ch06] Stent et Ogilvy, redoutant les possibilités d’une collision, avaient télégraphié de Horsell aux forces militaires aussitôt que les Marsiens avaient paru, demandant l’aide d’une compagnie de soldats pour protéger, contre toute tentative de violence, les étranges créatures; c’est après cela qu’ils avaient fait leurs si malheureuses avances.",
+      "anatomy": {
+        "gender": "male",
+        "age_band": "young_adult",
+        "physical_speech_traits": [
+          "deaf_one_ear"
+        ],
+        "evidence_quotes": [
+          "[Ch01] Les Marsiens semblent avoir calculé leur descente avec une sûre et étonnante subtilité--leur science mathématique étant évidemment bien supérieure à la nôtre--et avoir mené leurs préparatifs à bonne fin avec une presque parfaite unanimité.",
+          "[Ch06] Stent et Ogilvy, redoutant les possibilités d’une collision, avaient télégraphié de Horsell aux forces militaires aussitôt que les Marsiens avaient paru, demandant l’aide d’une compagnie de soldats pour protéger, contre toute tentative de violence, les étranges créatures; c’est après cela qu’ils avaient fait leurs si malheureuses avances. La description de leur mort telle que la vit la foule s’accorde de très près avec mes propres impressions: les trois bouffées de fumée verte, le sourd ronflement et les jets de flamme.",
+          "[Ch12] Quand, pendant un moment, je soulevais ma tête hors de l’eau pour respirer et écarter les cheveux qui me tombaient sur les yeux, la vapeur s’élevait en un tourbillonnant brouillard blanchâtre qui cacha d’abord entièrement les Marsiens. Le vacarme était assourdissant."
+        ],
+        "apply_to_internal_monologue": false
+      },
+      "temperament": {
+        "primary": "earnest"
+      },
+      "arc_modifiers": [
+        {
+          "start_chapter": 2,
+          "end_chapter": 27,
+          "condition": "multi_chapter_strain_detected",
+          "delivery_shift": "more strained cadence and heavier breath in later chapters"
+        }
+      ]
+    },
+    {
+      "character_id": "henderson",
+      "canonical_name": "Henderson",
+      "aliases": [
+        "Henderson"
+      ],
+      "social_role": "[Ch02] Cela le calma quelque peu et quand il vit Henderson, le journaliste de Londres, dans son jardin, il l’appela par-dessus la clôture et put enfin se faire comprendre.",
+      "anatomy": {
+        "gender": "male",
+        "age_band": "adult",
+        "evidence_quotes": [
+          "[Ch03] --Henderson, Ogilvy, et un homme de haute taille et très blond que je sus après être Stent, de l’Observatoire Royal, dirigeant des ouvriers munis de pelles et de pioches. Stent donnait des ordres d’une voix claire et aiguë."
+        ],
+        "apply_to_internal_monologue": false
+      },
+      "temperament": {
+        "primary": "phlegmatic"
+      }
+    },
+    {
+      "character_id": "ogilvy",
+      "canonical_name": "Ogilvy",
+      "aliases": [
+        "Ogilvy"
+      ],
+      "social_role": "[Ch01] J’aurais très bien pu ne rien savoir de cette éruption si je n’avais, à Ottershaw, rencontré Ogilvy, l’astronome bien connu.",
+      "anatomy": {
+        "gender": "male",
+        "age_band": "adult",
+        "physical_speech_traits": [
+          "deaf_one_ear"
+        ],
+        "evidence_quotes": [
+          "[Ch03] --Henderson, Ogilvy, et un homme de haute taille et très blond que je sus après être Stent, de l’Observatoire Royal, dirigeant des ouvriers munis de pelles et de pioches. Stent donnait des ordres d’une voix claire et aiguë.",
+          "[Ch06] Stent et Ogilvy, redoutant les possibilités d’une collision, avaient télégraphié de Horsell aux forces militaires aussitôt que les Marsiens avaient paru, demandant l’aide d’une compagnie de soldats pour protéger, contre toute tentative de violence, les étranges créatures; c’est après cela qu’ils avaient fait leurs si malheureuses avances. La description de leur mort telle que la vit la foule s’accorde de très près avec mes propres impressions: les trois bouffées de fumée verte, le sourd ronflement et les jets de flamme."
+        ],
+        "apply_to_internal_monologue": false
+      },
+      "temperament": {
+        "primary": "earnest"
+      }
+    },
+    {
+      "character_id": "elphinstone",
+      "canonical_name": "Elphinstone",
+      "aliases": [
+        "Elphinstone"
+      ],
+      "social_role": "[Ch16] Il vit Miss Elphinstone se couvrant les yeux de sa main, et un enfant, avec tout le manque de sympathie ordinaire à cet âge, contemplant avec des yeux dilatés un objet poussiéreux, noirâtre et immobile, écrasé et broyé sous les roues.",
+      "anatomy": {
+        "gender": "male",
+        "age_band": "adult",
+        "evidence_quotes": [
+          "[Ch16] Mme Elphinstone--tel était le nom de la dame en blanc--ne voulut pas entendre parler de cela et s’obstina à réclamer son George; mais sa belle-sœur, étonnamment calme et réfléchie, se rangea finalement à l’avis de mon frère.",
+          "[Ch16] Mme Elphinstone se mit tout à coup à pousser des cris en apercevant des flammèches rougeâtres qui bondissaient par-dessus les maisons dans le ciel d’un bleu profond. Le bruit tumultueux se fondait maintenant en un mélange désordonné de voix innombrables, de grincements de roues, de craquements de chariots et de piaffements de chevaux."
+        ],
+        "apply_to_internal_monologue": false
+      },
+      "temperament": {
+        "primary": "neutral"
+      }
+    }
+  ],
+  "vocal_sheets": [
+    {
+      "character_id": "curate",
+      "placement": "chest_deep",
+      "grain": "gravelly",
+      "cadence": "unhurried",
+      "attitude": "academic_precise",
+      "lora_archetype_tag": "arch_gruff_raspy",
+      "acting_cue": "single locked narrator performing character, deeper chest-resonant placement, slightly gravelly weathered texture, unhurried unbothered tempo, crisp precise diction, physical traits: gravelly_raspy"
+    },
+    {
+      "character_id": "artilleryman",
+      "placement": "chest_deep",
+      "grain": "gravelly",
+      "cadence": "brisk",
+      "attitude": "colloquial_blunt",
+      "lora_archetype_tag": "arch_gruff_raspy",
+      "acting_cue": "single locked narrator performing character, deeper chest-resonant placement, slightly gravelly weathered texture, brisk energetic tempo, blunt colloquial phrasing"
+    },
+    {
+      "character_id": "wife",
+      "placement": "light_soft",
+      "grain": "soft_breathy",
+      "cadence": "measured",
+      "attitude": "warm_gentle",
+      "lora_archetype_tag": "arch_soft_gentle",
+      "acting_cue": "single locked narrator performing character, lighter softer vocal placement without falsetto, soft warm breathy texture, steady measured tempo, warm affable tone, physical traits: deaf_one_ear"
+    },
+    {
+      "character_id": "brother",
+      "placement": "chest_deep",
+      "grain": "gravelly",
+      "cadence": "brisk",
+      "attitude": "colloquial_blunt",
+      "lora_archetype_tag": "arch_gruff_raspy",
+      "acting_cue": "single locked narrator performing character, deeper chest-resonant placement, slightly gravelly weathered texture, brisk energetic tempo, blunt colloquial phrasing, physical traits: deaf_one_ear, gravelly_raspy"
+    },
+    {
+      "character_id": "driver",
+      "placement": "neutral",
+      "grain": "clean",
+      "cadence": "measured",
+      "attitude": "measured_neutral",
+      "lora_archetype_tag": "arch_measured_neutral",
+      "acting_cue": "single locked narrator performing character, mid-baritone neutral placement, clean timbre, steady measured tempo, natural literary phrasing, physical traits: deaf_one_ear"
+    },
+    {
+      "character_id": "captain",
+      "placement": "neutral",
+      "grain": "clean",
+      "cadence": "brisk",
+      "attitude": "measured_neutral",
+      "lora_archetype_tag": "arch_earnest_brisk",
+      "acting_cue": "single locked narrator performing character, mid-baritone neutral placement, clean timbre, brisk energetic tempo, natural literary phrasing"
+    },
+    {
+      "character_id": "marsien",
+      "placement": "chest_deep",
+      "grain": "gravelly",
+      "cadence": "brisk",
+      "attitude": "colloquial_blunt",
+      "lora_archetype_tag": "arch_gruff_raspy",
+      "acting_cue": "single locked narrator performing character, deeper chest-resonant placement, slightly gravelly weathered texture, brisk energetic tempo, blunt colloquial phrasing, physical traits: deaf_one_ear, gravelly_raspy"
+    },
+    {
+      "character_id": "marsiens",
+      "placement": "neutral",
+      "grain": "clean",
+      "cadence": "brisk",
+      "attitude": "measured_neutral",
+      "lora_archetype_tag": "arch_earnest_brisk",
+      "acting_cue": "single locked narrator performing character, mid-baritone neutral placement, clean timbre, brisk energetic tempo, natural literary phrasing, physical traits: deaf_one_ear"
+    },
+    {
+      "character_id": "henderson",
+      "placement": "chest_deep",
+      "grain": "clean",
+      "cadence": "unhurried",
+      "attitude": "deadpan_ironic",
+      "lora_archetype_tag": "arch_phlegmatic_low",
+      "acting_cue": "single locked narrator performing character, deeper chest-resonant placement, clean timbre, unhurried unbothered tempo, dry deadpan understatement"
+    },
+    {
+      "character_id": "ogilvy",
+      "placement": "neutral",
+      "grain": "clean",
+      "cadence": "brisk",
+      "attitude": "academic_precise",
+      "lora_archetype_tag": "arch_earnest_brisk",
+      "acting_cue": "single locked narrator performing character, mid-baritone neutral placement, clean timbre, brisk energetic tempo, crisp precise diction, physical traits: deaf_one_ear"
+    },
+    {
+      "character_id": "elphinstone",
+      "placement": "neutral",
+      "grain": "clean",
+      "cadence": "unhurried",
+      "attitude": "measured_neutral",
+      "lora_archetype_tag": "arch_measured_neutral",
+      "acting_cue": "single locked narrator performing character, mid-baritone neutral placement, clean timbre, unhurried unbothered tempo, natural literary phrasing"
+    }
+  ]
+}

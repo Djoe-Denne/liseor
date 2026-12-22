@@ -2,8 +2,9 @@
 //! expressive French audiobook dubbing pipeline.
 //!
 //! Run either one cohesive resumable command per chapter:
-//!   `liseor chapter --en ... --fr ... --aligned ... --audio ... --labse-dir ... --out-dir ...`
+//!   `liseor chapter --en ... --fr ... --audio ... --labse-dir ... --out-dir ...`
 //! or execute and inspect any individual stage manually:
+//!   0. `liseor force-align` — Word-level EN forced alignment via `wav2vec2-rs` (`--features forced-align`)
 //!   1. `liseor align`       — Acoustic prosody + EN/FR bitext & Triple-Source alignment
 //!   2. `liseor dag`         — Zero-LLM-first hierarchical narrative DAG (+ optional ECAPA/ModernBERT/Gemini)
 //!   3. `liseor cast-bible`  — Whole-book 4-layer Character & Vocal Sheet compiler
@@ -63,6 +64,9 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Stage 0: Word-level EN CTC forced alignment via `wav2vec2-rs` (`--features forced-align`).
+    ForceAlign(ForceAlignCmd),
+
     /// Stage 1: Extract EN acoustic prosody + align EN/FR bitext into a TripleAlignmentReport.
     Align(AlignCmd),
 
@@ -83,6 +87,45 @@ enum Commands {
 }
 
 #[derive(Args, Debug)]
+struct ForceAlignCmd {
+    /// English chapter plain text to force-align against `--audio`.
+    #[arg(long)]
+    en: PathBuf,
+
+    /// Source English chapter audio (`.wav` or raw mono f32le `.f32` PCM).
+    #[arg(long)]
+    audio: PathBuf,
+
+    /// Sample rate in Hz when `--audio` is raw `.f32` PCM (ignored for `.wav`).
+    #[arg(long, default_value_t = 16_000)]
+    sample_rate: u32,
+
+    /// Leading audio offset in ms to skip before alignment timestamp 0 (e.g. intro credit skip).
+    #[arg(long, default_value_t = 0)]
+    audio_offset_ms: u64,
+
+    /// Local directory containing `model.safetensors`, `config.json`, and `vocab.json` (e.g. `facebook/wav2vec2-base-960h`).
+    #[arg(long)]
+    wav2vec2_dir: PathBuf,
+
+    /// Execution device (`cuda` or `cpu`).
+    #[arg(long, default_value = "cuda")]
+    device: String,
+
+    /// Core window duration in seconds for long-form overlap-discard alignment.
+    #[arg(long, default_value_t = 20.0)]
+    core_secs: f64,
+
+    /// Left/right acoustic context seconds discarded per window.
+    #[arg(long, default_value_t = 5.0)]
+    context_secs: f64,
+
+    /// Output path for the `wav2vec2-rs` word-level alignment JSON (`aligned.json`).
+    #[arg(long)]
+    out: PathBuf,
+}
+
+#[derive(Args, Debug)]
 struct AlignCmd {
     /// English chapter plain text (exact text aligned by wav2vec2-rs).
     #[arg(long)]
@@ -92,7 +135,7 @@ struct AlignCmd {
     #[arg(long)]
     fr: PathBuf,
 
-    /// Word-level forced alignment JSON produced by `wav2vec2-rs`.
+    /// Word-level forced alignment JSON produced by `wav2vec2-rs` (`liseor force-align`).
     #[arg(long)]
     aligned: PathBuf,
 
@@ -355,6 +398,7 @@ struct RenderCmd {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum StopAfter {
+    ForceAlign,
     Align,
     Dag,
     Arbitrate,
@@ -380,9 +424,13 @@ struct ChapterCmd {
     #[arg(long)]
     fr: PathBuf,
 
-    /// Word-level forced alignment JSON produced by `wav2vec2-rs`.
+    /// Precomputed word-level forced alignment JSON from `wav2vec2-rs` (omit if `--wav2vec2-dir` is given).
     #[arg(long)]
-    aligned: PathBuf,
+    aligned: Option<PathBuf>,
+
+    /// Optional local `wav2vec2` model directory (`model.safetensors`, `config.json`, `vocab.json`) to run Stage 0 in-process (`--features forced-align`).
+    #[arg(long)]
+    wav2vec2_dir: Option<PathBuf>,
 
     /// Source English chapter audio (`.wav` or raw mono f32le `.f32`).
     #[arg(long)]
@@ -579,6 +627,102 @@ fn load_anchor_bank(
         );
     }
     Ok(anchors)
+}
+
+#[cfg(feature = "forced-align")]
+fn resample_linear_mono(samples: &[f32], from_sr: u32, to_sr: u32) -> Vec<f32> {
+    if from_sr == to_sr || samples.is_empty() {
+        return samples.to_vec();
+    }
+    let out_len = ((samples.len() as f64) * (to_sr as f64) / (from_sr as f64)).round() as usize;
+    let ratio = from_sr as f64 / to_sr as f64;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let pos = i as f64 * ratio;
+        let idx = pos.floor() as usize;
+        let frac = (pos - idx as f64) as f32;
+        let a = samples[idx.min(samples.len() - 1)];
+        let b = samples[(idx + 1).min(samples.len() - 1)];
+        out.push(a + (b - a) * frac);
+    }
+    out
+}
+
+#[cfg(feature = "forced-align")]
+fn run_force_align(cmd: &ForceAlignCmd) -> Result<()> {
+    let t0 = Instant::now();
+    let transcript = fs::read_to_string(&cmd.en)
+        .with_context(|| format!("Failed to read {}", cmd.en.display()))?;
+    let (raw_samples, sr) = load_audio_trimmed(&cmd.audio, cmd.sample_rate, cmd.audio_offset_ms)?;
+    let samples_16k = resample_linear_mono(
+        &raw_samples,
+        sr,
+        wav2vec2_rs::Wav2Vec2Config::DEFAULT_SAMPLE_RATE_HZ,
+    );
+
+    let cfg = wav2vec2_rs::Wav2Vec2Config {
+        model_path: cmd
+            .wav2vec2_dir
+            .join("model.safetensors")
+            .to_string_lossy()
+            .into_owned(),
+        config_path: cmd
+            .wav2vec2_dir
+            .join("config.json")
+            .to_string_lossy()
+            .into_owned(),
+        vocab_path: cmd
+            .wav2vec2_dir
+            .join("vocab.json")
+            .to_string_lossy()
+            .into_owned(),
+        device: cmd.device.clone(),
+        expected_sample_rate_hz: wav2vec2_rs::Wav2Vec2Config::DEFAULT_SAMPLE_RATE_HZ,
+    };
+    let aligner = wav2vec2_rs::ForcedAlignerBuilder::new(cfg)
+        .build()
+        .map_err(|e| anyhow::anyhow!("wav2vec2-rs init failed: {e}"))?;
+    let input = wav2vec2_rs::AlignmentInput {
+        sample_rate_hz: wav2vec2_rs::Wav2Vec2Config::DEFAULT_SAMPLE_RATE_HZ,
+        samples: samples_16k,
+        transcript,
+        normalized: None,
+    };
+    let output = aligner
+        .align_windowed(
+            &input,
+            wav2vec2_rs::WindowedAlignmentConfig {
+                core_secs: cmd.core_secs,
+                context_secs: cmd.context_secs,
+            },
+        )
+        .map_err(|e| anyhow::anyhow!("wav2vec2-rs alignment failed: {e}"))?;
+    drop(aligner);
+
+    let qs = output.quality_summary(0.35);
+    if let Some(parent) = cmd.out.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&cmd.out, serde_json::to_string_pretty(&output)?)?;
+    println!(
+        "[Stage 0/ForceAlign] DONE in {:.2}s | words={} med_conf={:.3} p10={:.3} low_ratio={:.1}% -> {}",
+        t0.elapsed().as_secs_f64(),
+        qs.word_count,
+        qs.median_confidence.unwrap_or(0.0),
+        qs.p10_confidence.unwrap_or(0.0),
+        qs.low_confidence_ratio * 100.0,
+        cmd.out.display()
+    );
+    Ok(())
+}
+
+#[cfg(not(feature = "forced-align"))]
+fn run_force_align(_cmd: &ForceAlignCmd) -> Result<()> {
+    bail!(
+        "This binary was built without `--features forced-align` (or `forced-align-cuda`). Rebuild with:\n  \
+         cargo build --release -p audiobook-dag --bin liseor --features forced-align-cuda\n\
+         or provide a precomputed `--aligned <path>` JSON."
+    )
 }
 
 fn run_align(cmd: &AlignCmd) -> Result<()> {
@@ -1036,12 +1180,44 @@ fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
     let t_all = Instant::now();
     fs::create_dir_all(&cmd.out_dir)?;
 
+    let aligned_path = match &cmd.aligned {
+        Some(p) => p.clone(),
+        None => cmd.out_dir.join("aligned.json"),
+    };
     let prosody_path = cmd.out_dir.join("prosody.json");
     let triple_path = cmd.out_dir.join("triple.json");
     let dag_path = cmd.out_dir.join("dag.json");
     let arb_path = cmd.out_dir.join("dag_arbitrated.json");
 
     let reuse = cmd.resume && !cmd.force;
+
+    // Stage 0: Optional in-process `wav2vec2-rs` CTC Forced Alignment
+    if cmd.aligned.is_none() {
+        if reuse && aligned_path.exists() {
+            println!(
+                "[Stage 0/ForceAlign] Reusing existing checkpoint ({})",
+                aligned_path.display()
+            );
+        } else {
+            let Some(ref wav2vec2_dir) = cmd.wav2vec2_dir else {
+                bail!("Provide either --aligned <aligned.json> or --wav2vec2-dir <model_dir>");
+            };
+            run_force_align(&ForceAlignCmd {
+                en: cmd.en.clone(),
+                audio: cmd.audio.clone(),
+                sample_rate: cmd.sample_rate,
+                audio_offset_ms: cmd.audio_offset_ms,
+                wav2vec2_dir: wav2vec2_dir.clone(),
+                device: cmd.device.clone(),
+                core_secs: 20.0,
+                context_secs: 5.0,
+                out: aligned_path.clone(),
+            })?;
+        }
+    }
+    if cmd.stop_after == StopAfter::ForceAlign {
+        return Ok(());
+    }
 
     // Stage 1: Prosody + Triple-Source Bitext Alignment
     if reuse && prosody_path.exists() && triple_path.exists() {
@@ -1054,7 +1230,7 @@ fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
         run_align(&AlignCmd {
             en: cmd.en.clone(),
             fr: cmd.fr.clone(),
-            aligned: cmd.aligned.clone(),
+            aligned: aligned_path.clone(),
             audio: cmd.audio.clone(),
             sample_rate: cmd.sample_rate,
             audio_offset_ms: cmd.audio_offset_ms,
@@ -1179,6 +1355,7 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
     match cli.command {
+        Commands::ForceAlign(cmd) => run_force_align(&cmd),
         Commands::Align(cmd) => run_align(&cmd),
         Commands::Dag(cmd) => run_dag(&cmd),
         Commands::CastBible(cmd) => run_cast_bible(&cmd),

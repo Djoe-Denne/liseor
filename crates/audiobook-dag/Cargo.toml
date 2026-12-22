@@ -9,6 +9,8 @@ description = "Zero-LLM-first hierarchical narrative DAG, deterministic EN-FR di
 default = ["cuda"]
 cpu = []
 ser-onnx = ["audiobook-prosody/ser-onnx"]
+forced-align = ["dep:wav2vec2-rs"]
+forced-align-cuda = ["forced-align", "wav2vec2-rs/candle-cuda"]
 cuda = [
     "audiobook-align/cuda",
     "audiobook-tts/cuda",
@@ -35,6 +37,7 @@ tokenizers = "0.22"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ureq = { version = "2.12", features = ["json"] }
+wav2vec2-rs = { git = "https://github.com/Djoe-Denne/wav2vec2-rs", branch = "main", optional = true }
 
 [[bin]]
 name = "liseor"

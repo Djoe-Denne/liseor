@@ -1,0 +1,16 @@
+# Minimal dependencies for the one-shot Chapter 2 runner (`scripts/run_wotw_ch02_oneshot.py`)
+huggingface_hub>=0.25.0
+numpy>=1.26.0
+soundfile>=0.12.1
+
+# Optional: fetch the CC-BY-4.0 French narrator anchor automatically from Hugging Face (`ylacombe/cml-tts`)
+# datasets>=2.20.0
+
+# Optional: offline research, MMS_FA micro-pause training, acoustic QA, and paused LoRA scripts
+# torch>=2.3.0
+# torchaudio>=2.3.0
+# praat-parselmouth>=0.4.3
+# pyworld>=0.3.4
+# openai-whisper>=20231117
+# peft>=0.12.0
+# bitsandbytes>=0.43.0

@@ -1,6 +1,6 @@
 # Liseor
 
-> **Work in Progress (WIP):** Liseor is an active research & engineering prototype. Its core Triple-Source alignment, narrative DAG, 3-source emotion arbitration, 4-layer character vocal sheets, embedded Classic ML French micro-pause predictor, and Pure-Rust local Qwen3-TTS rendering pipeline are functional and verified on literary chapters, but full-book packaging (`.m4b` assembly, EPUB ingestion) and Stage 0 forced alignment remain manual or external steps. See [Current Limitations & Why](#current-limitations--why) before running it on a full novel.
+> **Work in Progress (WIP):** Liseor is an active research & engineering prototype. Its core Triple-Source alignment, built-in Stage 0 `wav2vec2-rs` forced alignment (`--features forced-align`), narrative DAG, 3-source emotion arbitration, 4-layer character vocal sheets, embedded Classic ML French micro-pause predictor, and Pure-Rust local Qwen3-TTS rendering pipeline are functional and verified on literary chapters. Full-book packaging (EPUB splitting and `.m4b` chapter-marker muxing) remains manual. See [Current Limitations & Why](#current-limitations--why) before running it on a full novel.
 
 **Liseor** (*Old French*, attested in Frédéric Godefroy's *Dictionnaire de l'ancienne langue française*: *"he who reads / reads aloud"*, direct ancestor of modern French *liseur*) is a **local-first, Rust-first expressive French audiobook dubbing pipeline** designed for dense literary and Hard Sci-Fi novels (e.g., Neal Stephenson, Greg Egan, H. G. Wells).
 
@@ -18,7 +18,7 @@ and projects that reconciled performance onto an expressive French single-narrat
 
 ```mermaid
 flowchart LR
-    S0["Stage 0 (External)<br/>wav2vec2-rs<br/>EN Forced Alignment"] --> S1
+    S0["Stage 0: liseor force-align<br/>wav2vec2-rs (--features forced-align)<br/>aligned.json"] --> S1
     S1["Stage 1: liseor align<br/>audiobook-prosody + LaBSE DP<br/>prosody.json + triple.json"] --> S2
     S2["Stage 2: liseor dag<br/>Zero-LLM Parser + opt. ECAPA/ModernBERT/Gemini<br/>dag.json"] --> S4
     S3["Stage 3 (Whole Book): liseor cast-bible<br/>4-Layer Character & Vocal Sheets<br/>cast_vocal_sheets.json"] --> S4
@@ -26,7 +26,7 @@ flowchart LR
     S5["Stage 5: liseor render<br/>Smoothing + Classic ML Micro-Pauses +<br/>Qwen3-TTS Base ICL / Cloud Gemini + Studio DSP"]
 ```
 
-All Rust stages (Stages 1–5) are stitched together in the unified **`liseor`** CLI (`liseor chapter` for resumable end-to-end execution, or individual subcommands `align`, `dag`, `cast-bible`, `arbitrate`, `render` for manual inspection and checkpoint editing).
+All Rust stages (Stages 0–5) are stitched together in the unified **`liseor`** CLI (`liseor chapter` for resumable end-to-end execution, or individual subcommands `force-align`, `align`, `dag`, `cast-bible`, `arbitrate`, `render` for manual inspection and checkpoint editing).
 
 ---
 
@@ -51,75 +51,71 @@ All Rust stages (Stages 1–5) are stitched together in the unified **`liseor`**
 | `crates/audiobook-dag` | Narrative DAG, character registry, 4-layer `BookCastBible`, 3-source arbitration, Classic ML micro-pause predictor, renderers, and unified **`liseor`** CLI |
 | `crates/audiobook-tts` | `Qwen3-TTS` audiobook wrapper (`VoiceCloneEngine`, `VoiceDesignEngine`, `CustomVoiceEngine`), emotion anchor QC, Pure-Rust Studio Mastering DSP |
 | `vendor/qwen3-tts-rs` | Vendored `TrevorS/qwen3-tts-rs` (MIT) with WDDM VRAM pool trimming and CustomVoice instruct patches (see `vendor/qwen3-tts-rs/VENDORED.md`) |
-| `scripts/` | Optional offline Python research/training/QA tools (`train_micropause_ml.py`, `compare_micro_prosody.py`, `pronunciation_qc.py`, `praat_psola_output_rhythm.py`, `eval_oracle.py`, `eval_segments.py`, paused LoRA scripts) |
+| `examples/wotw_ch02/` | Committed Public Domain *The War of the Worlds* Chapter 2 fixtures (`ch02_en.txt`, `ch02_fr.txt`, `ch02_aligned.json`, `cast_vocal_sheets.json`, precomputed dry-run checkpoints — **0 audio files**) |
+| `scripts/` | One-shot Chapter 2 bootstrapper (`run_wotw_ch02_oneshot.py`) + optional offline Python research/training/QA tools (`train_micropause_ml.py`, `compare_micro_prosody.py`, `pronunciation_qc.py`, `praat_psola_output_rhythm.py`, `eval_oracle.py`, `eval_segments.py`, paused LoRA scripts) |
 | `docs/ARCHITECTURE.md` | Detailed technical architecture, signal flow, data schemas, and algorithmic invariants |
 | `docs/USER_GUIDE.md` | Installation, model acquisition, step-by-step usage, flags, and troubleshooting |
 
 ---
 
-## Quickstart
+## Quickstart (Fresh Machine)
 
-### 1. Build `liseor`
+### 0. Instant Offline Smoke Test (0 Downloads, 0 GPU, ~5 seconds)
+
+Clone the repository and immediately exercise arbitration, narratology, smoothing, block fusion, embedded Classic ML French micro-pauses (`18` injected breaths), and cast vocal sheets on the committed Public Domain *The War of the Worlds* Chapter 2 fixtures:
+
+```bash
+cargo run --release -p audiobook-dag --bin liseor --no-default-features --features cpu -- \
+  render \
+  --dag-json examples/wotw_ch02/ch02_dag_arbitrated.json \
+  --prosody-json examples/wotw_ch02/ch02_prosody.json \
+  --cast-bible examples/wotw_ch02/cast_vocal_sheets.json \
+  --chapter-index 2 \
+  --out-dir out/smoke_ch02
+```
+
+### 1. One-Shot End-to-End Audio Test (Public Domain Chapter 2)
+
+To automatically download the Public Domain LibriVox Chapter 2 English MP3, Hugging Face open-source models (`LaBSE`, `Qwen3-TTS-12Hz-1.7B-Base`, optional `wav2vec2-base-960h` & `emotion2vec+`), and an open-source CC-BY-4.0 French narrator anchor (`ylacombe/cml-tts`), build `liseor`, and render a studio-mastered French audiobook preview (`N24..N27`, ~25s) in one command:
+
+```bash
+pip install -r scripts/requirements.txt datasets
+python scripts/run_wotw_ch02_oneshot.py --mode preview
+```
+
+Add `--with-wav2vec2` to run Stage 0 forced alignment live via `wav2vec2-rs` (`--features forced-align-cuda`), `--with-ser` to include Stage 4 `emotion2vec+` ONNX SER (`--features ser-onnx`), `--mode full` for the entire Chapter 2, or `--cpu` for CPU-only machines.
+
+### 2. Building `liseor` Manually
 
 **Windows (MSVC + CUDA):** Candle CUDA kernels require the conforming C preprocessor (`/Zc:preprocessor`).
 
 ```powershell
 $env:CL = '/Zc:preprocessor'
 cargo build --release -p audiobook-dag --bin liseor
-```
 
-**With `emotion2vec+` ONNX Speech Emotion Recognition (`ser-onnx`):**
-
-```powershell
-$env:CL = '/Zc:preprocessor'
-cargo build --release -p audiobook-dag --bin liseor --features ser-onnx
+# Optional: include in-process Stage 0 `wav2vec2-rs` + Stage 4 `emotion2vec+` ONNX SER
+cargo build --release -p audiobook-dag --bin liseor --features forced-align-cuda,ser-onnx
 ```
 
 **CPU-only build (no CUDA toolkit required):**
 
 ```bash
 cargo build --release -p audiobook-dag --bin liseor --no-default-features --features cpu
+# Or with CPU Stage 0 `wav2vec2-rs`:
+cargo build --release -p audiobook-dag --bin liseor --no-default-features --features cpu,forced-align
 ```
-
-### 2. Run a Chapter End-to-End (Resumable)
-
-First generate the Stage 0 English word alignment JSON (`ch02_aligned.json`) using [`wav2vec2-rs`](https://github.com/Djoe-Denne/wav2vec2-rs), then run:
-
-```powershell
-# Optional: build whole-book 4-layer cast vocal sheets once per novel
-.\target\release\liseor.exe cast-bible `
-  --chapters-dir path\to\book_chapters `
-  --suffix _fr.txt `
-  --book-title "The War of the Worlds" `
-  --out-dir out\cast_bible
-
-# Run full chapter pipeline (align -> dag -> arbitrate -> ML micro-pauses -> local Qwen3-TTS render)
-.\target\release\liseor.exe chapter `
-  --chapter ch02 `
-  --chapter-index 2 `
-  --en path\to\ch02_en.txt `
-  --fr path\to\ch02_fr.txt `
-  --aligned path\to\ch02_aligned.json `
-  --audio path\to\ch02_en.wav `
-  --labse-dir path\to\models\LaBSE `
-  --cast-bible out\cast_bible\cast_vocal_sheets.json `
-  --base-model-dir path\to\models\Qwen3-TTS-12Hz-1.7B-Base `
-  --anchors-dir path\to\narrator_anchors `
-  --out-dir out\ch02
-```
-
-Use `--stop-after blocks` to execute everything up to `blocks.json` with **0 TTS synthesis**, inspect or edit any intermediate JSON (`dag_arbitrated.json`, `cast_vocal_sheets.json`), and re-run with `--resume=true` to synthesize only the audio stage.
 
 ### 3. Run Individual Stages Manually
 
 Every stage in `liseor chapter` can also be invoked independently:
 
 ```powershell
-liseor align      ...   # Stage 1: prosody.json + triple.json
-liseor dag        ...   # Stage 2: dag.json
-liseor cast-bible ...   # Stage 3: cast_vocal_sheets.json (whole book)
-liseor arbitrate  ...   # Stage 4: dag_arbitrated.json
-liseor render     ...   # Stage 5: blocks.json + local/cloud WAV
+liseor force-align ...   # Stage 0: aligned.json via wav2vec2-rs (--features forced-align)
+liseor align       ...   # Stage 1: prosody.json + triple.json
+liseor dag         ...   # Stage 2: dag.json
+liseor cast-bible  ...   # Stage 3: cast_vocal_sheets.json (whole book)
+liseor arbitrate   ...   # Stage 4: dag_arbitrated.json
+liseor render      ...   # Stage 5: blocks.json + local/cloud WAV
 ```
 
 Standalone component and benchmark CLIs (`audiobook-prosody`, `audiobook-align`, `audiobook-dag`, `audiobook-tts`, `cast-bible`, `ser-enrich`, `ab-test-narrator`, `book-audit`, `bench-attribution`, `render-chapter`) are also retained in the workspace. See [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) for complete flags and recipes.
@@ -130,7 +126,7 @@ Standalone component and benchmark CLIs (`audiobook-prosody`, `audiobook-align`,
 
 Because Liseor is an active **WIP**, several deliberate boundaries and known limitations remain:
 
-1. **Stage 0 Forced Alignment Is External:** Word-level English audio alignment (`chXX_aligned.json`) must be generated beforehand with [`wav2vec2-rs`](https://github.com/Djoe-Denne/wav2vec2-rs) (separate repository) so Liseor remains decoupled from ASR/alignment model packaging.
+1. **Stage 0 `wav2vec2-rs` Integration Is Opt-In (`--features forced-align` / `forced-align-cuda`):** Liseor pulls [`Djoe-Denne/wav2vec2-rs`](https://github.com/Djoe-Denne/wav2vec2-rs) directly via Cargo git dependency (manual crates.io publication pending). Enabling `--features forced-align` adds a second Candle major version (`0.10` alongside `0.9` used by `qwen3-tts-rs`), so it is kept behind an opt-in Cargo feature to keep default builds fast.
 2. **Plain-Text Chapter Inputs & WAV Output (No EPUB/M4B Packaging Yet):** Chapters must currently be extracted as paired `chXX_en.txt` / `chXX_fr.txt` files and per-chapter WAV/PCM audio. Automated EPUB splitting and final `.m4b` chapter-marker muxing are not yet wired into `liseor`.
 3. **Local TTS Backbone Ceiling (Voice Texture, Tonic Stress & French Liaisons):** Local `Qwen3-TTS-12Hz-1.7B-Base` (12 Hz RVQ vocoder) produces clean, expressive, zero-hiss French narration with strong prosodic adherence, but large proprietary multimodal TTS models (e.g., Gemini TTS) still outperform it on micro-level voice texture, subtle French liaisons, and syllable-level tonic stress. Liseor keeps the TTS brick strictly modular so newer open-source TTS backbones can drop in without changing upstream stages.
 4. **Experimental LoRA Fine-Tuning Is Paused:** `scripts/build_lora_dataset.py` and `scripts/train_qwen3_lora.py` exist for offline PEFT distillation experiments, but LoRA v2 iteration is currently paused in favor of the deterministic 3-source arbitration + Classic ML micro-pause pipeline.
