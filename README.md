@@ -30,6 +30,19 @@ All Rust stages (Stages 0–5) are stitched together in the unified **`liseor`**
 
 ---
 
+## Audio Comparison Samples (Local Qwen3-TTS vs Cloud Gemini TTS)
+
+Listen to the **exact same Public Domain dialogue excerpt** (*The War of the Worlds*, Book 1, Chapter 2, `N51..N67` — Ogilvy panicked vs Henderson calm & mildly amused) generated from the same Liseor DAG, 3-source emotion arbitration, and 4-layer Cast Vocal Sheets:
+
+| Engine | Audio Sample | Runtime | Highlights |
+| :--- | :--- | :--- | :--- |
+| **Local Qwen3-TTS 1.7B Base ICL** | [`wotw_ch02_N51_N67_qwen3_local.wav`](examples/audio_samples/wotw_ch02_N51_N67_qwen3_local.wav) | 100% Local Pure Rust (Candle CUDA) | Locked narrator voice, Classic ML micro-pauses, sustained-F0 pitch guard, Pure-Rust Studio Mastering (`-76 dB` noise floor) |
+| **Cloud Gemini 3.8 Flash TTS** | [`wotw_ch02_N51_N67_gemini_cloud.wav`](examples/audio_samples/wotw_ch02_N51_N67_gemini_cloud.wav) | Cloud API Reference (`Charon`) | Gold-standard studio reference showing the current gap in fine voice texture, subtle French liaisons, and character theatricality |
+
+See [`examples/audio_samples/README.md`](examples/audio_samples/README.md) for the full French transcript and pipeline details.
+
+---
+
 ## Key Capabilities
 
 - **Pure-Rust Inference Core (`0 Python` at runtime):** Built as a 4-crate Rust workspace using Candle CUDA/CPU, `ort` (optional ONNX Runtime for `emotion2vec+`), and vendored `qwen3-tts-rs`.
@@ -51,7 +64,8 @@ All Rust stages (Stages 0–5) are stitched together in the unified **`liseor`**
 | `crates/audiobook-dag` | Narrative DAG, character registry, 4-layer `BookCastBible`, 3-source arbitration, Classic ML micro-pause predictor, renderers, and unified **`liseor`** CLI |
 | `crates/audiobook-tts` | `Qwen3-TTS` audiobook wrapper (`VoiceCloneEngine`, `VoiceDesignEngine`, `CustomVoiceEngine`), emotion anchor QC, Pure-Rust Studio Mastering DSP |
 | `vendor/qwen3-tts-rs` | Vendored `TrevorS/qwen3-tts-rs` (MIT) with WDDM VRAM pool trimming and CustomVoice instruct patches (see `vendor/qwen3-tts-rs/VENDORED.md`) |
-| `examples/wotw_ch02/` | Committed Public Domain *The War of the Worlds* Chapter 2 fixtures (`ch02_en.txt`, `ch02_fr.txt`, `ch02_aligned.json`, `cast_vocal_sheets.json`, precomputed dry-run checkpoints — **0 audio files**) |
+| `examples/wotw_ch02/` | Committed Public Domain *The War of the Worlds* Chapter 2 fixtures (`ch02_en.txt`, `ch02_fr.txt`, `ch02_aligned.json`, `cast_vocal_sheets.json`, precomputed dry-run checkpoints) |
+| `examples/audio_samples/` | Matched A/B audio comparison samples of the same Chapter 2 excerpt (`N51..N67`): Local `Qwen3-TTS` vs Cloud `Gemini TTS` |
 | `scripts/` | One-shot Chapter 2 bootstrapper (`run_wotw_ch02_oneshot.py`) + optional offline Python research/training/QA tools (`train_micropause_ml.py`, `compare_micro_prosody.py`, `pronunciation_qc.py`, `praat_psola_output_rhythm.py`, `eval_oracle.py`, `eval_segments.py`, paused LoRA scripts) |
 | `docs/ARCHITECTURE.md` | Detailed technical architecture, signal flow, data schemas, and algorithmic invariants |
 | `docs/USER_GUIDE.md` | Installation, model acquisition, step-by-step usage, flags, and troubleshooting |

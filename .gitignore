@@ -22,7 +22,9 @@
 /work/
 
 # Audio, voice anchors, speaker clones, and rendered audiobooks (NEVER commit voices)
+# Exception: two small public-domain A/B comparison samples in `examples/audio_samples/`.
 *.wav
+!examples/audio_samples/*.wav
 *.mp3
 *.flac
 *.ogg
