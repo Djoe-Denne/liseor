@@ -1,0 +1,27 @@
+[package]
+name = "audiobook-tts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Audiobook-oriented Rust TTS layer over Qwen3-TTS (VoiceDesign, CustomVoice+instruct, Base ICL voice cloning, and emotional anchor banks)."
+
+[features]
+default = ["cuda", "hub"]
+cpu = []
+cuda = ["qwen3-tts/cuda"]
+flash-attn = ["cuda", "qwen3-tts/flash-attn"]
+hub = ["qwen3-tts/hub"]
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+qwen3-tts = { path = "../../vendor/qwen3-tts-rs", default-features = false, features = ["cpu"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[[bin]]
+name = "audiobook-tts"
+path = "src/bin/audiobook_tts.rs"

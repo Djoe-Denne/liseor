@@ -1,0 +1,641 @@
+//! # audiobook-dag
+//!
+//! Zero-LLM-first 3-level Hierarchical Narrative DAG (`Scene` -> `Paragraph` -> `DeliveryNode`),
+//! deterministic EN+FR dialogue/incise parser, Temporal Character Registry, pure-Rust
+//! `ECAPA-TDNN` audio voice clustering, and `G_text ⊕ G_audio` reconciler.
+
+pub mod anchor_qc;
+pub mod arbitrate;
+pub mod character_sheet;
+pub mod characters;
+pub mod enrich;
+pub mod gemini;
+pub mod gemini_tts;
+pub mod micropause_ml;
+pub mod modern_qa;
+pub mod parser;
+pub mod reconcile;
+pub mod render;
+pub mod schema;
+pub mod voice_cluster;
+
+use std::collections::BTreeMap;
+
+use anyhow::Result;
+use audiobook_align::TripleAlignmentReport;
+use audiobook_tts::SegmentKind;
+
+pub use crate::arbitrate::{
+    arbitrate_dag_emotions, classify_arousal, classify_text_valence, evaluate_ser_vote,
+    ArbitrationConfig, ArbitrationRule, ArbitrationSummary, ArousalBand, CueStrength,
+    EmotionArbitrationTrace, SerValenceVote, TextValence, TextValenceSignal,
+};
+pub use crate::character_sheet::{
+    compile_vocal_sheets, mine_book_character_evidence, resolve_vocal_direction, AgeBand,
+    ArcModifier, BaseCadence, BookCastBible, CharacterGender, CharacterSheet, CoreTemperament,
+    DictionAttitude, MinedCharacterEvidence, PhysicalVocalAnatomy, ResolvedVocalDirection,
+    RhetoricalStance, TemperamentKind, VocalGrain, VocalPlacement, VocalSheet,
+};
+use crate::characters::{extract_narrative_character_mentions, CharacterRegistry, NARRATOR_ID};
+pub use crate::micropause_ml::{
+    inject_ml_micropauses, score_text_boundaries, InjectedMicroPause, MicroPauseConfig,
+};
+use crate::parser::parse_unit_atoms;
+use crate::reconcile::{check_audio_cluster_consistency, reconcile_node};
+pub use crate::schema::{
+    AttributionSource, AudioVoiceCluster, ChapterDag, CharacterEntity, DagCoverageStats, DagEdge,
+    DeliveryNode, EscalationReason, GenderHint, NarrativePerspective, ParagraphNode, SceneNode,
+    TransitionKind,
+};
+pub use crate::voice_cluster::{cluster_dialogue_voices, VoiceFingerprintEngine};
+
+/// Configuration for building a chapter DAG without LLM calls.
+#[derive(Debug, Clone, Copy)]
+pub struct DagBuildConfig {
+    /// Cosine similarity threshold for merging dialogue `ECAPA-TDNN` voice embeddings.
+    pub audio_cluster_cosine_threshold: f32,
+}
+
+impl Default for DagBuildConfig {
+    fn default() -> Self {
+        Self {
+            // Single-narrator audiobooks have high baseline similarity (~0.70-0.85), so
+            // character voice shifts typically separate around 0.78-0.84 cosine similarity.
+            audio_cluster_cosine_threshold: 0.80,
+        }
+    }
+}
+
+type ResolvedTurnSpeaker = (
+    String,
+    Option<String>,
+    AttributionSource,
+    f32,
+    Option<String>,
+);
+
+/// Build a complete 3-level Hierarchical Narrative DAG from a `TripleAlignmentReport`
+/// and optional standalone `ECAPA-TDNN` audio voice clustering.
+pub fn build_chapter_dag(
+    triple: &TripleAlignmentReport,
+    audio_samples: Option<(&[f32], u32)>,
+    voice_engine: Option<&VoiceFingerprintEngine>,
+    cfg: DagBuildConfig,
+) -> Result<ChapterDag> {
+    let mut registry = CharacterRegistry::new();
+    let mut nodes: Vec<DeliveryNode> = Vec::new();
+    let mut edges: Vec<DagEdge> = Vec::new();
+
+    // Paragraph tracking: map source FR paragraph index -> (dag_para_id, is_dialogue_turn, active_speaker)
+    let mut para_state: BTreeMap<usize, (usize, bool, Option<String>)> = BTreeMap::new();
+    let mut paragraphs: Vec<ParagraphNode> = Vec::new();
+
+    for unit in &triple.units {
+        let src_para = unit.paragraph_index_fr.unwrap_or(unit.unit_index);
+        let (para_id, in_dialogue_para, para_speaker) =
+            if let Some(state) = para_state.get(&src_para) {
+                state.clone()
+            } else {
+                let pid = paragraphs.len();
+                paragraphs.push(ParagraphNode {
+                    paragraph_id: pid,
+                    source_paragraph_index: unit.paragraph_index_fr,
+                    is_dialogue_turn: false,
+                    macro_speaker_id: NARRATOR_ID.to_string(),
+                    child_node_ids: Vec::new(),
+                });
+                para_state.insert(src_para, (pid, false, None));
+                (pid, false, None)
+            };
+
+        let atoms = parse_unit_atoms(&unit.fr_text, &unit.en_text, in_dialogue_para);
+        if atoms.is_empty() {
+            continue;
+        }
+
+        // Determine if this unit resolves a dialogue speaker at the turn level.
+        let unit_has_dialogue = atoms.iter().any(|a| {
+            matches!(
+                a.segment_kind,
+                SegmentKind::Dialogue | SegmentKind::InternalMonologue
+            )
+        });
+
+        let mut resolved_turn_speaker: Option<ResolvedTurnSpeaker> = None;
+
+        if unit_has_dialogue {
+            let incise = atoms.iter().find_map(|a| a.incise.as_ref());
+            let vocative_raw = atoms.iter().find_map(|a| a.vocative_addressee.as_deref());
+            // Only match vocatives against ALREADY-KNOWN characters (never invent fake characters
+            // from capitalized exclamations like `--Halte!`, `--Pourquoi?`, `--Comment?`).
+            let vocative_id = vocative_raw.and_then(|v| registry.lookup(v).map(|e| e.id.clone()));
+
+            resolved_turn_speaker = Some(resolve_turn_speaker(
+                &mut registry,
+                incise,
+                vocative_id.as_deref(),
+                para_speaker.as_deref(),
+                nodes.len(),
+            ));
+
+            if let Some((ref spk, _, _, _, _)) = resolved_turn_speaker {
+                paragraphs[para_id].is_dialogue_turn = true;
+                paragraphs[para_id].macro_speaker_id = spk.clone();
+                para_state.insert(src_para, (para_id, true, Some(spk.clone())));
+            }
+        } else {
+            // Pure narration unit -> harvest character mentions & update `last_narrative_subject`!
+            let mentions = extract_narrative_character_mentions(&unit.en_text, &unit.fr_text);
+            for (name, gender, is_subj) in mentions {
+                registry.record_mention(&name, nodes.len(), gender, false, is_subj);
+            }
+        }
+
+        // Emit one leaf `DeliveryNode` per atomic segment (`Dialogue` / `Attribution` / `Narration`).
+        let atom_count = atoms.len();
+        for (a_idx, atom) in atoms.into_iter().enumerate() {
+            let node_id = nodes.len();
+
+            // Check if trailing narration after a dialogue incise mentions a character subject
+            if atom.segment_kind == SegmentKind::Narration && unit_has_dialogue {
+                let mentions = extract_narrative_character_mentions(&unit.en_text, &atom.fr_text);
+                for (name, gender, is_subj) in mentions {
+                    registry.record_mention(&name, node_id, gender, false, is_subj);
+                }
+            }
+
+            let (speaker_id, addressee_id, attr_source, attr_conf, speech_verb) = match atom
+                .segment_kind
+            {
+                SegmentKind::Narration => {
+                    registry.record_narrator(node_id);
+                    (
+                        NARRATOR_ID.to_string(),
+                        None,
+                        AttributionSource::NarratorDefault,
+                        0.98,
+                        None,
+                    )
+                }
+                SegmentKind::Attribution => {
+                    registry.record_narrator(node_id);
+                    (
+                        NARRATOR_ID.to_string(),
+                        None,
+                        AttributionSource::AttributionTag,
+                        0.99,
+                        atom.incise.as_ref().map(|i| i.verb.clone()),
+                    )
+                }
+                SegmentKind::Dialogue
+                | SegmentKind::InternalMonologue
+                | SegmentKind::FreeIndirect => {
+                    if let Some((ref spk, ref addr, src, conf, ref verb)) = resolved_turn_speaker {
+                        (spk.clone(), addr.clone(), src, conf, verb.clone())
+                    } else {
+                        (
+                            NARRATOR_ID.to_string(),
+                            None,
+                            AttributionSource::Unresolved,
+                            0.30,
+                            None,
+                        )
+                    }
+                }
+            };
+
+            let (directive, escalation_reasons) = reconcile_node(
+                &atom.fr_text,
+                &unit.en_text,
+                atom.segment_kind,
+                speech_verb.as_deref(),
+                attr_source,
+                attr_conf,
+                unit.prosody.as_ref(),
+            );
+            let needs_llm_escalation = !escalation_reasons.is_empty();
+
+            let (pause_before_ms, pause_after_ms) =
+                compute_pauses(unit.prosody.as_ref(), a_idx, atom_count, atom.segment_kind);
+
+            nodes.push(DeliveryNode {
+                node_id,
+                paragraph_id: para_id,
+                source_unit_index: unit.unit_index,
+                fr_text: atom.fr_text,
+                en_text: unit.en_text.clone(),
+                segment_kind: atom.segment_kind,
+                speaker_id: speaker_id.clone(),
+                addressee_id: addressee_id.clone(),
+                attribution_source: attr_source,
+                attribution_confidence: attr_conf,
+                speech_verb,
+                audio_voice_cluster: None,
+                narrator_voice_similarity: None,
+                prosody: unit.prosody.clone(),
+                directive,
+                rhetorical_stance: None,
+                arbitration: None,
+                pause_before_ms,
+                pause_after_ms,
+                needs_llm_escalation,
+                escalation_reasons,
+            });
+
+            paragraphs[para_id].child_node_ids.push(node_id);
+            edges.push(DagEdge::ParentParagraph {
+                paragraph_id: para_id,
+                node_id,
+            });
+            edges.push(DagEdge::SpokenBy {
+                node_id,
+                character_id: speaker_id,
+                confidence: attr_conf,
+            });
+            if let Some(addr) = addressee_id {
+                edges.push(DagEdge::AddressedTo {
+                    node_id,
+                    character_id: addr,
+                });
+            }
+        }
+    }
+
+    // Layer B: Optional ECAPA-TDNN audio voice clustering over dialogue lines
+    let audio_clusters = match (voice_engine, audio_samples) {
+        (Some(eng), Some((samples, sr))) => {
+            let clusters = cluster_dialogue_voices(
+                eng,
+                samples,
+                sr,
+                &mut nodes,
+                cfg.audio_cluster_cosine_threshold,
+            )?;
+            for node in &nodes {
+                if let Some(cid) = node.audio_voice_cluster {
+                    registry.record_cluster_vote(&node.speaker_id, cid);
+                    edges.push(DagEdge::InVoiceCluster {
+                        node_id: node.node_id,
+                        cluster_id: cid,
+                    });
+                }
+            }
+            clusters
+        }
+        _ => Vec::new(),
+    };
+
+    // Cross-check audio clusters vs text attributions
+    check_audio_cluster_consistency(&mut nodes, registry.entities());
+
+    // Build sequential `NextDelivery` DAG edges with transition classification
+    for pair in nodes.windows(2) {
+        let a = &pair[0];
+        let b = &pair[1];
+        let pause_ms = b.pause_before_ms.max(a.pause_after_ms);
+        let transition = if b.source_unit_index != a.source_unit_index
+            && triple
+                .units
+                .get(b.source_unit_index)
+                .is_some_and(|u| u.split_from_changepoint)
+        {
+            TransitionKind::SuddenShift
+        } else if b.paragraph_id != a.paragraph_id {
+            TransitionKind::ParagraphBreak
+        } else if b.speaker_id != a.speaker_id {
+            TransitionKind::SpeakerSwitch
+        } else {
+            TransitionKind::SmoothContinuation
+        };
+        edges.push(DagEdge::NextDelivery {
+            from_node: a.node_id,
+            to_node: b.node_id,
+            transition,
+            pause_ms,
+        });
+    }
+
+    let characters = registry.into_entities();
+    let active_character_ids: Vec<String> = characters.iter().map(|c| c.id.clone()).collect();
+    let scenes = vec![SceneNode {
+        scene_id: 0,
+        paragraph_ids: paragraphs.iter().map(|p| p.paragraph_id).collect(),
+        active_character_ids,
+        narrator_id: "narrator".to_string(),
+        focal_character_id: None,
+        perspective: NarrativePerspective::OmniscientThird,
+    }];
+
+    let stats = compute_stats(&nodes, &characters, &audio_clusters);
+
+    let mut dag = ChapterDag {
+        scenes,
+        paragraphs,
+        nodes,
+        edges,
+        characters,
+        audio_clusters,
+        stats,
+    };
+    arbitrate_dag_emotions(&mut dag, None, None, &ArbitrationConfig::default());
+    Ok(dag)
+}
+
+fn resolve_turn_speaker(
+    registry: &mut CharacterRegistry,
+    incise: Option<&crate::parser::InciseInfo>,
+    vocative_id: Option<&str>,
+    para_speaker: Option<&str>,
+    node_id: usize,
+) -> ResolvedTurnSpeaker {
+    let verb = incise.map(|i| i.verb.clone());
+
+    // Rule 1: 1st-person incise (`dis-je`, `demandai-je`, `I said`, `said I`)
+    if let Some(inc) = incise {
+        if inc.is_first_person {
+            let spk_id = registry.record_protagonist_speaker(node_id);
+            let addr = vocative_id
+                .filter(|&v| v != spk_id.as_str())
+                .map(ToString::to_string)
+                .or_else(|| registry.infer_addressee(&spk_id, node_id));
+            return (spk_id, addr, AttributionSource::ExplicitIncise, 0.99, verb);
+        }
+
+        // Rule 1b: Explicit named speaker inside incise (`s'écria Ogilvy`, `demanda Henderson`)
+        if let Some(ref raw_name) = inc.explicit_name {
+            if let Some(spk_id) =
+                registry.record_mention(raw_name, node_id, inc.pronoun_gender, true, false)
+            {
+                let addr = vocative_id
+                    .filter(|&v| v != spk_id.as_str())
+                    .map(ToString::to_string)
+                    .or_else(|| registry.infer_addressee(&spk_id, node_id));
+                return (spk_id, addr, AttributionSource::ExplicitIncise, 0.97, verb);
+            }
+        }
+
+        // Rule 2: Pronominal incise (`cria-t-il`, `fit-il`, `he called`, `he said`)
+        if inc.pronoun_gender != GenderHint::Unknown {
+            if let Some(spk_id) =
+                registry.resolve_pronoun_speaker(inc.pronoun_gender, vocative_id, node_id)
+            {
+                registry.update_gender(&spk_id, inc.pronoun_gender);
+                registry.note_dialogue_speaker(&spk_id, node_id);
+                let addr = vocative_id
+                    .filter(|&v| v != spk_id.as_str())
+                    .map(ToString::to_string)
+                    .or_else(|| registry.infer_addressee(&spk_id, node_id));
+                return (spk_id, addr, AttributionSource::PronounSubject, 0.88, verb);
+            }
+        }
+    }
+
+    // Rule 3: Continuation inside the same dialogue paragraph (`[p=8]`, `[p=14]`, `[p=15]`)
+    if let Some(spk) = para_speaker {
+        if spk != NARRATOR_ID {
+            registry.note_dialogue_speaker(spk, node_id);
+            let addr = vocative_id
+                .filter(|&v| v != spk)
+                .map(ToString::to_string)
+                .or_else(|| registry.infer_addressee(spk, node_id));
+            return (
+                spk.to_string(),
+                addr,
+                AttributionSource::ParagraphContinuation,
+                0.95,
+                verb,
+            );
+        }
+    }
+
+    // Rule 4: Unattributed dialogue turn -> 2-person conversational alternation (`A <-> B`)
+    if let Some((alt_spk, alt_addr)) = registry.alternate_exchange_speaker() {
+        registry.note_dialogue_speaker(&alt_spk, node_id);
+        let addr = vocative_id
+            .filter(|&v| v != alt_spk.as_str())
+            .map(ToString::to_string)
+            .or(alt_addr);
+        return (
+            alt_spk,
+            addr,
+            AttributionSource::DialogueAlternation,
+            0.85,
+            verb,
+        );
+    }
+
+    // Rule 5: Unresolved -> flag for surgical Layer-C LLM arbitration
+    (
+        NARRATOR_ID.to_string(),
+        vocative_id.map(ToString::to_string),
+        AttributionSource::Unresolved,
+        0.30,
+        verb,
+    )
+}
+
+fn compute_pauses(
+    prosody: Option<&audiobook_prosody::ProsodicSpanSummary>,
+    atom_idx: usize,
+    atom_count: usize,
+    kind: SegmentKind,
+) -> (u32, u32) {
+    let raw_pre = prosody
+        .map(|p| p.pause_before_ms.min(1_500) as u32)
+        .unwrap_or(120);
+    let raw_post = prosody
+        .map(|p| p.pause_after_ms.min(1_500) as u32)
+        .unwrap_or(280);
+
+    let pre = if atom_idx == 0 {
+        raw_pre.clamp(60, 1_200)
+    } else if kind == SegmentKind::Attribution {
+        90
+    } else {
+        110
+    };
+    let post = if atom_idx + 1 == atom_count {
+        raw_post.clamp(120, 1_200)
+    } else if kind == SegmentKind::Attribution {
+        100
+    } else {
+        90
+    };
+    (pre, post)
+}
+
+fn compute_stats(
+    nodes: &[DeliveryNode],
+    characters: &[CharacterEntity],
+    audio_clusters: &[AudioVoiceCluster],
+) -> DagCoverageStats {
+    let total_nodes = nodes.len();
+    let mut narration_nodes = 0;
+    let mut dialogue_nodes = 0;
+    let mut attribution_nodes = 0;
+    let mut internal_monologue_nodes = 0;
+    let mut free_indirect_nodes = 0;
+    let mut dialogue_attributed_without_llm = 0;
+    let mut llm_escalation_count = 0;
+    let mut text_audio_conflicts = 0;
+
+    for n in nodes {
+        match n.segment_kind {
+            SegmentKind::Narration => narration_nodes += 1,
+            SegmentKind::Dialogue => {
+                dialogue_nodes += 1;
+                if n.attribution_confidence >= 0.75 && n.speaker_id != NARRATOR_ID {
+                    dialogue_attributed_without_llm += 1;
+                }
+            }
+            SegmentKind::Attribution => attribution_nodes += 1,
+            SegmentKind::InternalMonologue => internal_monologue_nodes += 1,
+            SegmentKind::FreeIndirect => free_indirect_nodes += 1,
+        }
+        if n.needs_llm_escalation {
+            llm_escalation_count += 1;
+        }
+        if n.escalation_reasons
+            .contains(&EscalationReason::TextAudioConflict)
+        {
+            text_audio_conflicts += 1;
+        }
+    }
+
+    let total_resolved_without_llm = total_nodes.saturating_sub(llm_escalation_count);
+    let pct = |num: usize, den: usize| -> f32 {
+        if den == 0 {
+            100.0
+        } else {
+            (num as f32 * 100.0) / den as f32
+        }
+    };
+
+    DagCoverageStats {
+        total_nodes,
+        narration_nodes,
+        dialogue_nodes,
+        attribution_nodes,
+        internal_monologue_nodes,
+        free_indirect_nodes,
+        characters_discovered: characters.len().saturating_sub(1), // exclude narrator
+        dialogue_attributed_without_llm,
+        dialogue_attribution_pct: pct(dialogue_attributed_without_llm, dialogue_nodes),
+        total_resolved_without_llm,
+        total_resolved_without_llm_pct: pct(total_resolved_without_llm, total_nodes),
+        llm_escalation_count,
+        llm_escalation_pct: pct(llm_escalation_count, total_nodes),
+        audio_clusters_found: audio_clusters.len(),
+        text_audio_conflicts,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use audiobook_align::ProjectedUnit;
+
+    fn mk_unit(idx: usize, para: usize, en: &str, fr: &str) -> ProjectedUnit {
+        ProjectedUnit {
+            unit_index: idx,
+            bead_index: idx,
+            bead_type: "1:1".into(),
+            paragraph_index_fr: Some(para),
+            split_from_changepoint: false,
+            bitext_similarity: 0.90,
+            en_text: en.into(),
+            fr_text: fr.into(),
+            en_span: None,
+            fr_span: None,
+            prosody: None,
+        }
+    }
+
+    #[test]
+    fn resolves_full_ogilvy_henderson_dialogue_exchange_with_zero_llm_calls() {
+        let units =
+            vec![
+            mk_unit(
+                0,
+                10,
+                "When Ogilvy saw Henderson in his garden, he called over the palings.",
+                "Quand Ogilvy vit Henderson dans son jardin, il l’appela par-dessus la clôture.",
+            ),
+            mk_unit(
+                1,
+                11,
+                "“Henderson,” he called, “you saw that shooting star last night?”",
+                "--Henderson! cria-t-il, avez-vous vu le météore, cette nuit?",
+            ),
+            mk_unit(2, 12, "“Well?” said Henderson.", "--Eh bien? demanda Henderson."),
+            mk_unit(
+                3,
+                13,
+                "“It’s out on Horsell Common now.”",
+                "--Il est là-bas, sur la lande, maintenant.",
+            ),
+            mk_unit(
+                4,
+                14,
+                "“Good Lord!” said Henderson. “Fallen meteorite!”",
+                "--Diable! fit Henderson, un météore qui est tombé.",
+            ),
+            mk_unit(5, 14, "“That’s good.”", "Bonne affaire."),
+            mk_unit(
+                6,
+                15,
+                "“But it’s something more than a meteorite.”",
+                "--Mais c’est bien plus qu’un météorite.",
+            ),
+            mk_unit(
+                7,
+                16,
+                "Henderson stood up with his spade in his hand.",
+                "Henderson se redressa, la bêche à la main.",
+            ),
+            mk_unit(
+                8,
+                17,
+                "“What’s that?” he said. He was deaf in one ear.",
+                "--Comment? fit-il.--Il est sourd d’une oreille.",
+            ),
+        ];
+
+        let report = TripleAlignmentReport {
+            en_sentence_count: units.len(),
+            fr_sentence_count: units.len(),
+            bead_count: units.len(),
+            unit_count: units.len(),
+            changepoint_splits: 0,
+            median_similarity: 0.9,
+            min_similarity: 0.9,
+            unmapped_audio_beads: 0,
+            units,
+        };
+
+        let dag = build_chapter_dag(&report, None, None, DagBuildConfig::default()).unwrap();
+        let dialogue_speakers: Vec<(&str, &str)> = dag
+            .nodes
+            .iter()
+            .filter(|n| n.segment_kind == SegmentKind::Dialogue)
+            .map(|n| (n.speaker_id.as_str(), n.fr_text.as_str()))
+            .collect();
+
+        assert_eq!(
+            dialogue_speakers,
+            vec![
+                ("ogilvy", "Henderson!"),
+                ("ogilvy", "avez-vous vu le météore, cette nuit?"),
+                ("henderson", "Eh bien?"),
+                ("ogilvy", "Il est là-bas, sur la lande, maintenant."),
+                ("henderson", "Diable!"),
+                ("henderson", "un météore qui est tombé."),
+                ("henderson", "Bonne affaire."),
+                ("ogilvy", "Mais c’est bien plus qu’un météorite."),
+                ("henderson", "Comment?"),
+            ]
+        );
+        assert_eq!(dag.stats.llm_escalation_count, 0);
+        assert_eq!(dag.stats.dialogue_attribution_pct, 100.0);
+    }
+}

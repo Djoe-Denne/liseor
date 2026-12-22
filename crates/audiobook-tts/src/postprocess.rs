@@ -1,0 +1,582 @@
+//! Lightweight audiobook DSP post-processing primitives (silence trimming, RMS loudness
+//! matching with soft peak limiting, subtle internal-monologue intimacy EQ, and pause-accurate
+//! clause stitching).
+
+use qwen3_tts::AudioBuffer;
+
+use crate::emotion::SegmentKind;
+
+/// Trim leading and trailing silence below `threshold_db` while preserving `pad_ms` of natural air.
+pub fn trim_silence(samples: &[f32], sample_rate: u32, threshold_db: f32, pad_ms: u32) -> Vec<f32> {
+    if samples.is_empty() || sample_rate == 0 {
+        return Vec::new();
+    }
+    let threshold = 10.0_f32.powf(threshold_db / 20.0);
+    let pad_samples = ((sample_rate as u64 * pad_ms as u64) / 1000) as usize;
+
+    let first = samples.iter().position(|&s| s.abs() >= threshold);
+    let last = samples.iter().rposition(|&s| s.abs() >= threshold);
+
+    match (first, last) {
+        (Some(f), Some(l)) if f <= l => {
+            let start = f.saturating_sub(pad_samples);
+            let end = (l + 1 + pad_samples).min(samples.len());
+            samples[start..end].to_vec()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Normalize RMS loudness to `target_rms_dbfs` (e.g. `-20.0 dBFS`, standard audiobook target)
+/// while clamping peaks cleanly below `ceiling_dbfs` (e.g. `-1.0 dBFS`).
+pub fn normalize_rms_db(samples: &[f32], target_rms_dbfs: f32, ceiling_dbfs: f32) -> Vec<f32> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let sum_sq: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
+    let rms = (sum_sq / samples.len() as f64).sqrt();
+    if rms < 1e-8 {
+        return samples.to_vec();
+    }
+
+    let target_rms = 10.0_f64.powf(target_rms_dbfs as f64 / 20.0);
+    let ceiling = 10.0_f64.powf(ceiling_dbfs as f64 / 20.0);
+    let peak = samples
+        .iter()
+        .map(|&s| (s as f64).abs())
+        .fold(0.0_f64, f64::max);
+
+    let desired_gain = target_rms / rms;
+    let safe_gain = if peak > 1e-8 {
+        desired_gain.min(ceiling / peak)
+    } else {
+        desired_gain
+    };
+
+    samples
+        .iter()
+        .map(|&s| ((s as f64) * safe_gain).clamp(-1.0, 1.0) as f32)
+        .collect()
+}
+
+/// Apply a subtle high-pass (~140 Hz) + gentle `-2.0 dB` intimacy attenuation for internal
+/// monologue clauses so the listener distinguishes unspoken thoughts from outward narration.
+pub fn apply_internal_monologue_fx(samples: &[f32], sample_rate: u32) -> Vec<f32> {
+    if samples.is_empty() || sample_rate == 0 {
+        return Vec::new();
+    }
+    // Single-pole RC high-pass filter at 140 Hz
+    let rc = 1.0 / (2.0 * std::f32::consts::PI * 140.0);
+    let dt = 1.0 / sample_rate as f32;
+    let alpha = rc / (rc + dt);
+    let gain = 10.0_f32.powf(-2.0 / 20.0);
+
+    let mut out = Vec::with_capacity(samples.len());
+    let mut prev_x = samples[0];
+    let mut prev_y = 0.0_f32;
+    for &x in samples {
+        let y = alpha * (prev_y + x - prev_x);
+        out.push((y * gain).clamp(-1.0, 1.0));
+        prev_x = x;
+        prev_y = y;
+    }
+    out
+}
+
+/// Apply asymmetric raised-cosine fade-in (`fade_in_ms`) and fade-out (`fade_out_ms`) ramps so
+/// clip attacks stay crisp while trailing consonants and breath tails decay naturally.
+pub fn apply_asymmetric_cosine_fades(
+    samples: &mut [f32],
+    sample_rate: u32,
+    fade_in_ms: u32,
+    fade_out_ms: u32,
+) {
+    if samples.is_empty() || sample_rate == 0 {
+        return;
+    }
+    let in_len =
+        (((sample_rate as u64 * fade_in_ms as u64) / 1000) as usize).min(samples.len() / 4);
+    let out_len =
+        (((sample_rate as u64 * fade_out_ms as u64) / 1000) as usize).min(samples.len() / 3);
+    if in_len > 1 {
+        for (i, s) in samples.iter_mut().take(in_len).enumerate() {
+            let t = i as f32 / (in_len - 1) as f32;
+            *s *= 0.5 * (1.0 - (std::f32::consts::PI * t).cos());
+        }
+    }
+    if out_len > 1 {
+        let len = samples.len();
+        for i in 0..out_len {
+            let t = i as f32 / (out_len - 1) as f32;
+            samples[len - out_len + i] *= 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
+        }
+    }
+}
+
+/// Trim outer dead silence below `threshold_db` with independent head/tail padding so quiet
+/// trailing consonants (`-s`, `-r`, `-t`, `-le`) and natural breath decay are never clipped.
+pub fn trim_silence_asymmetric(
+    samples: &[f32],
+    sample_rate: u32,
+    threshold_db: f32,
+    head_pad_ms: u32,
+    tail_pad_ms: u32,
+) -> Vec<f32> {
+    if samples.is_empty() || sample_rate == 0 {
+        return Vec::new();
+    }
+    let threshold = 10.0_f32.powf(threshold_db / 20.0);
+    let head_pad = ((sample_rate as u64 * head_pad_ms as u64) / 1000) as usize;
+    let tail_pad = ((sample_rate as u64 * tail_pad_ms as u64) / 1000) as usize;
+    let first = samples.iter().position(|&s| s.abs() >= threshold);
+    let last = samples.iter().rposition(|&s| s.abs() >= threshold);
+    match (first, last) {
+        (Some(f), Some(l)) if f <= l => {
+            let start = f.saturating_sub(head_pad);
+            let end = (l + 1 + tail_pad).min(samples.len());
+            samples[start..end].to_vec()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Apply a transparent 2nd-order Butterworth low-pass biquad (`cutoff_hz`, e.g. `8_400 Hz`)
+/// to remove high-frequency 12Hz neural vocoder fizz (`8.5–12 kHz`) while keeping French vocal
+/// formants and crisp consonants (`80 Hz – 7.5 kHz`) untouched.
+pub fn apply_vocoder_defizz_lpf(samples: &mut [f32], sample_rate: u32, cutoff_hz: f32) {
+    if samples.len() < 4 || sample_rate == 0 {
+        return;
+    }
+    let nyquist = sample_rate as f32 * 0.5;
+    let fc = cutoff_hz.clamp(2_000.0, nyquist * 0.92);
+    let w0 = 2.0 * std::f32::consts::PI * fc / sample_rate as f32;
+    let cos_w0 = w0.cos();
+    let alpha = w0.sin() / std::f32::consts::SQRT_2; // Q = 0.7071 (Butterworth)
+    let a0 = 1.0 + alpha;
+    let b0 = ((1.0 - cos_w0) * 0.5) / a0;
+    let b1 = (1.0 - cos_w0) / a0;
+    let b2 = b0;
+    let a1 = (-2.0 * cos_w0) / a0;
+    let a2 = (1.0 - alpha) / a0;
+
+    let mut x1 = samples[0];
+    let mut x2 = samples[0];
+    let mut y1 = samples[0];
+    let mut y2 = samples[0];
+    for s in samples.iter_mut() {
+        let x0 = *s;
+        let y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+        *s = y0.clamp(-1.0, 1.0);
+        x2 = x1;
+        x1 = x0;
+        y2 = y1;
+        y1 = y0;
+    }
+}
+
+/// Apply a smooth studio downward noise-floor expander (`threshold_db`, e.g. `-44 dBFS`,
+/// `ratio`, e.g. `2.6`, `max_atten_db`, e.g. `-18 dB`) that leaves active speech 100% untouched
+/// while gently pulling quiet vocoder pause hiss and faint intake grit down toward `-70 dBFS`
+/// without clipping trailing consonants.
+pub fn apply_soft_noise_expander(
+    samples: &mut [f32],
+    sample_rate: u32,
+    threshold_db: f32,
+    ratio: f32,
+    max_atten_db: f32,
+) {
+    if samples.is_empty() || sample_rate == 0 {
+        return;
+    }
+    let sr = sample_rate as f32;
+    // Track amplitude envelope (`|x|`, not squared power) so `-24 dB` decay takes ~65 ms instead of ~360 ms.
+    let env_attack = (-1.0 / (0.004 * sr)).exp();
+    let env_release = (-1.0 / (0.022 * sr)).exp();
+    let gain_attack = (-1.0 / (0.008 * sr)).exp();
+    let gain_release = (-1.0 / (0.045 * sr)).exp();
+    let hold_samples = (0.025 * sr).round() as usize;
+    let slope = (ratio - 1.0).max(0.0);
+    let min_gain_db = max_atten_db.min(0.0);
+
+    let mut env_abs = 0.0f32;
+    let mut gain_db = 0.0f32;
+    let mut hold_left = 0usize;
+
+    for s in samples.iter_mut() {
+        let mag = s.abs();
+        let coeff = if mag > env_abs {
+            env_attack
+        } else {
+            env_release
+        };
+        env_abs = coeff * env_abs + (1.0 - coeff) * mag;
+        let level_db = 20.0 * (env_abs + 1e-9).log10();
+
+        let target_gain_db = if level_db >= threshold_db {
+            hold_left = hold_samples;
+            0.0
+        } else if hold_left > 0 {
+            hold_left -= 1;
+            0.0
+        } else {
+            ((level_db - threshold_db) * slope).clamp(min_gain_db, 0.0)
+        };
+
+        let g_coeff = if target_gain_db > gain_db {
+            gain_attack
+        } else {
+            gain_release
+        };
+        gain_db = g_coeff * gain_db + (1.0 - g_coeff) * target_gain_db;
+        *s *= 10.0_f32.powf(gain_db / 20.0);
+    }
+}
+
+/// Mix an ultra-subtle continuous warm low-passed room-tone bed (`level_db`, e.g. `-74 dBFS`)
+/// across a stitched chapter so inter-block pauses never drop into `-120 dBFS` digital vacuum
+/// while remaining completely free of audible analog tape hiss.
+pub fn mix_studio_room_tone(samples: &mut [f32], level_db: f32) {
+    if samples.is_empty() {
+        return;
+    }
+    let mut state: u32 = 0xA0D1_0B00;
+    let mut b0 = 0.0f32;
+    let mut b1 = 0.0f32;
+    let mut b2 = 0.0f32;
+    let mut lp = 0.0f32;
+    let mut bed = Vec::with_capacity(samples.len());
+    let mut sum_sq = 0.0f64;
+    for _ in 0..samples.len() {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        let w = ((state as f32) / (u32::MAX as f32)) * 2.0 - 1.0;
+        b0 = 0.996 * b0 + w * 0.032;
+        b1 = 0.980 * b1 + w * 0.040;
+        b2 = 0.920 * b2 + w * 0.055;
+        // Steep warm studio air rolloff (~280 Hz @ 24 kHz) -> zero audible HF hiss!
+        lp = 0.93 * lp + 0.07 * (b0 + b1 + b2);
+        sum_sq += (lp as f64) * (lp as f64);
+        bed.push(lp);
+    }
+    let rms = (sum_sq / samples.len() as f64).sqrt().max(1e-9);
+    let target = 10.0_f64.powf(level_db as f64 / 20.0);
+    let gain = (target / rms) as f32;
+    for (s, r) in samples.iter_mut().zip(bed.iter()) {
+        *s = (*s + *r * gain).clamp(-1.0, 1.0);
+    }
+}
+
+/// Apply short linear fade-in / fade-out ramps (`fade_ms`) to prevent boundary clicks.
+pub fn apply_edge_fades(samples: &mut [f32], sample_rate: u32, fade_ms: u32) {
+    if samples.is_empty() || sample_rate == 0 || fade_ms == 0 {
+        return;
+    }
+    let fade_len = (((sample_rate as u64 * fade_ms as u64) / 1000) as usize).min(samples.len() / 2);
+    if fade_len == 0 {
+        return;
+    }
+    for (i, sample) in samples.iter_mut().take(fade_len).enumerate() {
+        let g = (i as f32 + 1.0) / fade_len as f32;
+        *sample *= g;
+    }
+    let len = samples.len();
+    for i in 0..fade_len {
+        let g = (i as f32 + 1.0) / fade_len as f32;
+        samples[len - 1 - i] *= g;
+    }
+}
+
+/// Pitch-preserving pure-Rust WSOLA (Waveform Similarity Overlap-Add, Verhelst & Roelands 1993)
+/// speech time-scaler.
+///
+/// `rate_factor > 1.0` speaks faster (shorter output); `rate_factor < 1.0` speaks slower (longer
+/// output). Designed for clean `±15%` rhythm conditioning on ICL reference anchors (leaving the
+/// final neural vocoder output 100% DSP-free) or subtle post-render micro-locking.
+pub fn time_scale_wsola(samples: &[f32], sample_rate: u32, rate_factor: f32) -> Vec<f32> {
+    if samples.is_empty() || sample_rate == 0 {
+        return Vec::new();
+    }
+    let rate = rate_factor.clamp(0.65, 1.50);
+    if (rate - 1.0).abs() < 0.015 {
+        return samples.to_vec();
+    }
+
+    // 32 ms Hann window (even length), 50% synthesis overlap, ±8 ms similarity search
+    let mut win_len = ((sample_rate as f32 * 0.032).round() as usize).max(64);
+    if !win_len.is_multiple_of(2) {
+        win_len += 1;
+    }
+    let hs = win_len / 2;
+    let delta = ((sample_rate as f32 * 0.008).round() as usize).max(16);
+    if samples.len() <= win_len + delta + hs {
+        return samples.to_vec();
+    }
+
+    let hann: Vec<f32> = (0..win_len)
+        .map(|i| {
+            let phase = 2.0 * std::f32::consts::PI * (i as f32) / (win_len as f32);
+            0.5 * (1.0 - phase.cos())
+        })
+        .collect();
+
+    let target_len = ((samples.len() as f64) / (rate as f64)).round() as usize;
+    let mut out = vec![0.0f32; target_len + win_len];
+    let mut norm = vec![0.0f32; target_len + win_len];
+
+    // Place first frame directly at offset 0
+    for i in 0..win_len {
+        out[i] += samples[i] * hann[i];
+        norm[i] += hann[i];
+    }
+
+    let mut prev_pos: usize = 0;
+    let mut out_pos: usize = hs;
+    let max_start = samples.len() - win_len;
+
+    while out_pos < target_len {
+        let nom_pos = ((out_pos as f64) * (rate as f64)).round() as usize;
+        if nom_pos >= max_start {
+            break;
+        }
+
+        // Natural continuation of previous placed frame in the source waveform
+        let nat_start = (prev_pos + hs).min(max_start);
+        let nat_slice = &samples[nat_start..nat_start + win_len];
+        let nat_energy: f32 = nat_slice.iter().map(|&x| x * x).sum();
+
+        let search_lo = nom_pos.saturating_sub(delta);
+        let search_hi = (nom_pos + delta).min(max_start);
+
+        let best_pos = if nat_energy < 1e-8 {
+            nom_pos
+        } else {
+            // Coarse step-2 search followed by ±2 sample local refinement
+            let mut best_p = nom_pos;
+            let mut best_corr = f32::NEG_INFINITY;
+            let mut p = search_lo;
+            while p <= search_hi {
+                let c = normalized_xcorr(&samples[p..p + win_len], nat_slice, nat_energy);
+                if c > best_corr {
+                    best_corr = c;
+                    best_p = p;
+                }
+                p += 2;
+            }
+            let fine_lo = best_p.saturating_sub(2).max(search_lo);
+            let fine_hi = (best_p + 2).min(search_hi);
+            for fp in fine_lo..=fine_hi {
+                let c = normalized_xcorr(&samples[fp..fp + win_len], nat_slice, nat_energy);
+                if c > best_corr {
+                    best_corr = c;
+                    best_p = fp;
+                }
+            }
+            best_p
+        };
+
+        for i in 0..win_len {
+            out[out_pos + i] += samples[best_pos + i] * hann[i];
+            norm[out_pos + i] += hann[i];
+        }
+
+        prev_pos = best_pos;
+        out_pos += hs;
+    }
+
+    out.truncate(target_len);
+    for (s, &w) in out.iter_mut().zip(norm.iter()) {
+        if w > 1e-4 {
+            *s = (*s / w).clamp(-1.0, 1.0);
+        }
+    }
+    out
+}
+
+#[inline]
+fn normalized_xcorr(a: &[f32], b: &[f32], b_energy: f32) -> f32 {
+    let mut dot = 0.0f32;
+    let mut a_energy = 0.0f32;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        dot += x * y;
+        a_energy += x * x;
+    }
+    let denom = (a_energy * b_energy).sqrt();
+    if denom < 1e-8 {
+        0.0
+    } else {
+        dot / denom
+    }
+}
+
+/// One mastered clause ready for timeline stitching.
+#[derive(Debug, Clone)]
+pub struct StitchedClause {
+    pub samples: Vec<f32>,
+    pub pause_before_ms: u32,
+    pub pause_after_ms: u32,
+    pub segment_kind: SegmentKind,
+}
+
+/// Master and stitch a sequence of clause waveforms at `sample_rate` with calibrated silences.
+pub fn stitch_clauses(clauses: &[StitchedClause], sample_rate: u32) -> AudioBuffer {
+    let mut out = Vec::new();
+    for clause in clauses {
+        let pre_zeros = ((sample_rate as u64 * clause.pause_before_ms as u64) / 1000) as usize;
+        out.resize(out.len() + pre_zeros, 0.0);
+
+        let trimmed = trim_silence(&clause.samples, sample_rate, -42.0, 35);
+        let mut mastered = normalize_rms_db(&trimmed, -20.0, -1.0);
+        if clause.segment_kind == SegmentKind::InternalMonologue {
+            mastered = apply_internal_monologue_fx(&mastered, sample_rate);
+        }
+        apply_edge_fades(&mut mastered, sample_rate, 6);
+        out.extend_from_slice(&mastered);
+
+        let post_zeros = ((sample_rate as u64 * clause.pause_after_ms as u64) / 1000) as usize;
+        out.resize(out.len() + post_zeros, 0.0);
+    }
+    AudioBuffer::new(out, sample_rate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_silence_preserves_signal_and_padding() {
+        let sr = 24_000;
+        let mut buf = vec![0.0f32; 2400]; // 100ms silence
+        buf.extend(vec![0.5f32; 2400]); // 100ms tone
+        buf.extend(vec![0.0f32; 2400]); // 100ms silence
+
+        let trimmed = trim_silence(&buf, sr, -40.0, 10);
+        // 10ms pad = 240 samples each side -> 2400 + 480 = 2880 samples
+        assert_eq!(trimmed.len(), 2880);
+    }
+
+    #[test]
+    fn normalize_rms_respects_ceiling() {
+        let samples = vec![0.05f32; 1000];
+        let norm = normalize_rms_db(&samples, -20.0, -1.0);
+        let max_abs = norm.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert!(max_abs > 0.09 && max_abs <= 0.90);
+    }
+
+    #[test]
+    fn stitch_clauses_inserts_exact_pauses() {
+        let sr = 24_000;
+        let clauses = vec![
+            StitchedClause {
+                samples: vec![0.2f32; 2400],
+                pause_before_ms: 100,
+                pause_after_ms: 250,
+                segment_kind: SegmentKind::Narration,
+            },
+            StitchedClause {
+                samples: vec![0.2f32; 2400],
+                pause_before_ms: 50,
+                pause_after_ms: 100,
+                segment_kind: SegmentKind::InternalMonologue,
+            },
+        ];
+        let stitched = stitch_clauses(&clauses, sr);
+        // Total samples = (100+100+250 + 50+100+100)ms * 24 = 700ms * 24 = 16800
+        assert_eq!(stitched.len(), 16_800);
+        assert_eq!(stitched.sample_rate, sr);
+    }
+
+    #[test]
+    fn wsola_scales_duration_and_preserves_energy_for_slow_and_fast() {
+        let sr = 24_000u32;
+        let dur_s = 1.0f32;
+        let n = (sr as f32 * dur_s) as usize;
+        // 120 Hz harmonic speech-like test signal
+        let signal: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                0.25 * (2.0 * std::f32::consts::PI * 120.0 * t).sin()
+                    + 0.12 * (2.0 * std::f32::consts::PI * 240.0 * t).sin()
+            })
+            .collect();
+
+        let slower = time_scale_wsola(&signal, sr, 0.86);
+        let expected_slow = (n as f32 / 0.86) as usize;
+        assert!(
+            (slower.len() as isize - expected_slow as isize).abs() < 64,
+            "slower len {} vs expected {}",
+            slower.len(),
+            expected_slow
+        );
+        assert!(slower.iter().all(|s| s.is_finite()));
+
+        let faster = time_scale_wsola(&signal, sr, 1.14);
+        let expected_fast = (n as f32 / 1.14) as usize;
+        assert!(
+            (faster.len() as isize - expected_fast as isize).abs() < 64,
+            "faster len {} vs expected {}",
+            faster.len(),
+            expected_fast
+        );
+        let orig_rms = (signal.iter().map(|s| s * s).sum::<f32>() / signal.len() as f32).sqrt();
+        let fast_rms = (faster.iter().map(|s| s * s).sum::<f32>() / faster.len() as f32).sqrt();
+        assert!(
+            (fast_rms - orig_rms).abs() / orig_rms < 0.15,
+            "RMS drifted too much: orig={orig_rms:.4} fast={fast_rms:.4}"
+        );
+    }
+
+    #[test]
+    fn vocoder_defizz_lpf_preserves_voice_and_attenuates_10khz_hiss() {
+        let sr = 24_000u32;
+        let n = 4_800usize;
+        let mut voice: Vec<f32> = (0..n)
+            .map(|i| 0.25 * (2.0 * std::f32::consts::PI * 400.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let mut hiss: Vec<f32> = (0..n)
+            .map(|i| 0.25 * (2.0 * std::f32::consts::PI * 10_500.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let rms = |xs: &[f32]| (xs.iter().map(|s| s * s).sum::<f32>() / xs.len() as f32).sqrt();
+        let v_before = rms(&voice);
+        let h_before = rms(&hiss);
+
+        apply_vocoder_defizz_lpf(&mut voice, sr, 8_400.0);
+        apply_vocoder_defizz_lpf(&mut hiss, sr, 8_400.0);
+
+        assert!(rms(&voice) / v_before > 0.97, "400 Hz voice must stay flat");
+        assert!(
+            rms(&hiss) / h_before < 0.45,
+            "10.5 kHz vocoder fizz must be strongly attenuated"
+        );
+    }
+
+    #[test]
+    fn soft_noise_expander_leaves_speech_intact_and_lowers_pause_hiss() {
+        let sr = 24_000u32;
+        let mut sig = vec![0.0f32; 24_000];
+        // First 0.5s: active speech at ~-20 dBFS (amp 0.14)
+        for (i, s) in sig.iter_mut().take(12_000).enumerate() {
+            *s = 0.14 * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / sr as f32).sin();
+        }
+        // Second 0.5s: quiet pause hiss at ~-52 dBFS (amp 0.0035)
+        for (i, s) in sig.iter_mut().skip(12_000).enumerate() {
+            *s = 0.0035 * (2.0 * std::f32::consts::PI * 3_500.0 * i as f32 / sr as f32).sin();
+        }
+        let rms = |xs: &[f32]| (xs.iter().map(|s| s * s).sum::<f32>() / xs.len() as f32).sqrt();
+        let speech_before = rms(&sig[2_000..11_000]);
+        let hiss_before = rms(&sig[18_000..23_000]);
+
+        apply_soft_noise_expander(&mut sig, sr, -44.0, 2.6, -18.0);
+
+        let speech_after = rms(&sig[2_000..11_000]);
+        let hiss_after = rms(&sig[18_000..23_000]);
+        assert!(
+            (speech_after - speech_before).abs() / speech_before < 0.03,
+            "active speech must stay untouched"
+        );
+        assert!(
+            hiss_after < hiss_before * 0.35,
+            "quiet pause hiss must drop by >= 9 dB (before={hiss_before:.5}, after={hiss_after:.5})"
+        );
+    }
+}

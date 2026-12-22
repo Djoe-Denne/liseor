@@ -1,0 +1,232 @@
+# Liseor — User Guide
+
+This guide walks through installing prerequisites, downloading external models, preparing Triple-Source chapter inputs, and running **Liseor** either via the unified `liseor chapter` command or manually stage by stage.
+
+> **Status:** Liseor is a **Work in Progress (WIP)**. Stage 0 English forced alignment (`wav2vec2-rs`) and EPUB/M4B packaging are currently separate manual steps.
+
+---
+
+## 1. Prerequisites
+
+### Hardware
+- **GPU (recommended for local TTS & LaBSE):** NVIDIA CUDA GPU with at least **8–12 GiB free VRAM** (tested on RTX 3090 24 GiB; local `Qwen3-TTS-12Hz-1.7B-Base` uses ~5–6 GiB peak VRAM).
+- **CPU / RAM:** Multi-core CPU with 16+ GiB RAM (32–64 GiB comfortable for whole-book processing). CPU-only mode works for all alignment/DAG/arbitration stages, though autoregressive Qwen3-TTS rendering on CPU is very slow.
+
+### Software
+- **Rust toolchain** (stable 1.80+ with `cargo`).
+- **Windows CUDA builds:** Visual Studio Build Tools (MSVC) + NVIDIA CUDA Toolkit (`nvcc`). Candle CUDA kernels require the conforming MSVC preprocessor:
+  ```powershell
+  $env:CL = '/Zc:preprocessor'
+  ```
+- **Stage 0 External Forced Aligner:** [`wav2vec2-rs`](https://github.com/Djoe-Denne/wav2vec2-rs) to produce word-level English alignment JSON (`{ "words": [{ "word": "...", "start_ms": ..., "end_ms": ... }] }`).
+- **Optional ONNX Runtime (only for `--features ser-onnx`):** When compiling with `--features ser-onnx`, `ort` downloads/copies `onnxruntime.dll` (or `.so`). Point `ORT_DYLIB_PATH` to that library at runtime.
+- **Optional Cloud API key (only for Gemini enrichment, LLM cast profiling, or Cloud Gemini TTS):** Copy `.env.example` to `.env.local` (gitignored) and set `GEMINI_API_KEY=...`. Local-only pipelines require **no API key**.
+
+---
+
+## 2. Building Liseor
+
+```powershell
+# Standard CUDA build (includes unified `liseor` CLI + all core stages)
+$env:CL = '/Zc:preprocessor'
+cargo build --release -p audiobook-dag --bin liseor
+
+# CUDA build + emotion2vec+ Large ONNX Speech Emotion Recognition
+$env:CL = '/Zc:preprocessor'
+cargo build --release -p audiobook-dag --bin liseor --features ser-onnx
+
+# CPU-only build (no CUDA toolkit required)
+cargo build --release -p audiobook-dag --bin liseor --no-default-features --features cpu
+```
+
+To verify your build and run the full unit-test suite:
+
+```powershell
+cargo test --workspace
+```
+
+---
+
+## 3. External Models to Download Locally
+
+Liseor never commits model weights to Git. Download the local checkpoints you plan to use into a fast local directory (for example, `models/`):
+
+| Model | Purpose | Required? | Source |
+| :--- | :--- | :--- | :--- |
+| **LaBSE** (or `multilingual-e5`) | Stage 1 EN–FR bitext alignment (`model.safetensors`, `config.json`, `tokenizer.json`) | **Required** | Hugging Face: `sentence-transformers/LaBSE` |
+| **Qwen3-TTS-12Hz-1.7B-Base** | Stage 5 local ICL narrator synthesis (and optional Stage 2 `ECAPA-TDNN` speaker encoder) | **Required for local render** | Hugging Face: `Qwen/Qwen3-TTS-12Hz-1.7B-Base` |
+| **emotion2vec+ Large ONNX** | Stage 4 speech emotion valence (`emotion2vec_plus_large.onnx`) | Optional (`--features ser-onnx`) | Hugging Face: `Voldorn/emotion2vec-plus-large-onnx` |
+| **ModernBookNLP T2000** | Stage 2 Layer-B neural dialogue attribution QA (`ModernBERT_T2000.safetensors`) | Optional | Local ModernBookNLP checkpoint |
+
+---
+
+## 4. Preparing Inputs
+
+### 4.1 Per-Chapter Triple-Source Files
+For each chapter `chXX`, prepare four local files:
+1. `chXX_en.txt` — Plain-text English chapter (UTF-8, paragraphs separated by blank lines; exact text aligned by `wav2vec2-rs`).
+2. `chXX_fr.txt` — Plain-text French published translation (UTF-8, paragraphs separated by blank lines).
+3. `chXX_en.wav` — Source English audiobook chapter audio (mono/stereo WAV, or raw 16 kHz mono `.f32` PCM). Note any intro credit offset in milliseconds (`--audio-offset-ms`) if alignment timestamps start after an intro announcement.
+4. `chXX_aligned.json` — Word-level forced alignment JSON generated beforehand with `wav2vec2-rs`.
+
+### 4.2 Narrator Voice Anchor Bank (`--anchors-dir`)
+Local Engine A (`Qwen3-TTS-12Hz-1.7B-Base` ICL) locks onto a **single French narrator voice** using short reference WAVs (`5–7 seconds`, 24 kHz mono clean speech) stored in a directory (never commit voices to Git!):
+
+```text
+narrator_anchors/
+  neutral.wav   + neutral.txt    # Required baseline narrator anchor
+  ominous.wav   + ominous.txt    # Optional low-pitched tense/foreboding delivery
+  tense.wav     + tense.txt      # Optional elevated urgency
+  fear.wav      + fear.txt       # Optional panicked/urgent delivery
+  whisper.wav   + whisper.txt    # Optional quiet/intimate delivery
+  warm.wav      + warm.txt       # Optional relaxed/conversational delivery
+  sad.wav       + sad.txt        # Optional somber/melancholic delivery
+```
+
+> **Tip (Poised Neutral Anchor):** For literary French narration, choose a `neutral.wav` anchor spoken at a poised literary cadence (**~17–19 chars/s**, **>= 25% natural pause ratio**, containing 2–3 clauses/commas). Fast newsreader-style anchors degrade intra-sentence pauses and flatten rising comma intonation.
+>
+> **Voice Ethics:** Only use voices you own, open-source / permissively licensed voice datasets, or synthetic reference voices you are authorized to use. Never clone copyrighted commercial audiobooks of living narrators without consent.
+
+---
+
+## 5. Running Liseor
+
+### Option A — One-Command Resumable Chapter Pipeline (`liseor chapter`)
+
+Run the entire stitched Rust pipeline (`align -> dag -> arbitrate -> ML micro-pauses -> render`) with automatic checkpoint reuse:
+
+```powershell
+# Optional: set ONNX Runtime DLL path if using --ser-model-onnx
+$env:ORT_DYLIB_PATH = (Resolve-Path '.\target\release\onnxruntime.dll').Path
+
+.\target\release\liseor.exe chapter `
+  --chapter ch02 `
+  --chapter-index 2 `
+  --en work\ch02_en.txt `
+  --fr work\ch02_fr.txt `
+  --aligned work\ch02_aligned.json `
+  --audio work\ch02_en.wav `
+  --audio-offset-ms 0 `
+  --labse-dir models\LaBSE `
+  --ser-model-onnx models\emotion2vec-plus-large-onnx\emotion2vec_plus_large.onnx `
+  --cast-bible work\cast_bible\cast_vocal_sheets.json `
+  --base-model-dir models\Qwen3-TTS-12Hz-1.7B-Base `
+  --anchors-dir work\narrator_anchors `
+  --out-dir work\ch02_out
+```
+
+**Useful workflow flags on `liseor chapter`:**
+- `--stop-after blocks`: Runs Stages 1–4 + Classic ML micro-pause injection and writes `blocks.json` without loading Qwen3-TTS (`0` TTS synthesis). Inspect `blocks.json`, then re-run without `--stop-after` to synthesize audio immediately from cached checkpoints.
+- `--start-node 24 --end-node 27`: Render only a short scene preview before committing to a full chapter.
+- `--ml-micropauses=false`: Disable the embedded Classic ML French micro-pause predictor for A/B comparison.
+- `--force`: Recompute every stage even if checkpoint JSON files already exist in `--out-dir`.
+- `--gemini-tts-model gemini-3.8-flash-tts --env-file .env.local`: Optionally render a Cloud Gemini TTS studio reference WAV alongside (or instead of) local Qwen3-TTS.
+
+---
+
+### Option B — Manual Stage-by-Stage Execution
+
+Executing stages individually lets you inspect, audit, or hand-edit every JSON artifact between steps.
+
+#### Stage 1: Acoustic Prosody & Triple-Source Alignment
+```powershell
+.\target\release\liseor.exe align `
+  --en work\ch02_en.txt `
+  --fr work\ch02_fr.txt `
+  --aligned work\ch02_aligned.json `
+  --audio work\ch02_en.wav `
+  --labse-dir models\LaBSE `
+  --out-prosody work\ch02\prosody.json `
+  --out-triple work\ch02\triple.json
+```
+
+#### Stage 2: Hierarchical Narrative DAG
+```powershell
+# 100% offline deterministic + optional ECAPA-TDNN audio voice clustering
+.\target\release\liseor.exe dag `
+  --triple work\ch02\triple.json `
+  --chapter ch02 `
+  --audio work\ch02_en.wav `
+  --speaker-model-dir models\Qwen3-TTS-12Hz-1.7B-Base `
+  --out work\ch02\dag.json
+```
+*(Optional: add `--en work\ch02_en.txt --modern-qa-dir models\ModernBookNLP` for Layer-B QA and/or `--gemini-model gemini-2.5-flash --env-file .env.local` for Layer-C surgical dialogue attribution.)*
+
+#### Stage 3: Whole-Book 4-Layer Cast Vocal Sheets (Once per Novel)
+```powershell
+# 100% offline deterministic (or add `--gemini-model gemini-2.5-flash --env-file .env.local` for 1-shot grounded profiling)
+.\target\release\liseor.exe cast-bible `
+  --chapters-dir work\book_chapters `
+  --suffix _fr.txt `
+  --book-title "The War of the Worlds" `
+  --out-dir work\cast_bible
+```
+You can open and hand-edit `work\cast_bible\cast_vocal_sheets.json` before running Stages 4 and 5.
+
+#### Stage 4: 3-Source Valence × Arousal (+ Dominance) Arbitration
+```powershell
+# With emotion2vec+ Large ONNX SER (requires `--features ser-onnx` build)
+.\target\release\liseor.exe arbitrate `
+  --dag-json work\ch02\dag.json `
+  --prosody-json work\ch02\prosody.json `
+  --audio work\ch02_en.wav `
+  --ser-model-onnx models\emotion2vec-plus-large-onnx\emotion2vec_plus_large.onnx `
+  --cast-bible work\cast_bible\cast_vocal_sheets.json `
+  --chapter-index 2 `
+  --out work\ch02\dag_arbitrated.json
+
+# Or without ONNX SER (`--reconcile-only`, 0 VRAM)
+.\target\release\liseor.exe arbitrate `
+  --dag-json work\ch02\dag.json `
+  --prosody-json work\ch02\prosody.json `
+  --reconcile-only `
+  --cast-bible work\cast_bible\cast_vocal_sheets.json `
+  --chapter-index 2 `
+  --out work\ch02\dag_arbitrated.json
+```
+
+#### Stage 5: Classic ML Micro-Pauses & Audio Synthesis
+```powershell
+# Dry-run script & ML micro-pause preview (0 VRAM, < 0.1s)
+.\target\release\liseor.exe render `
+  --dag-json work\ch02\dag_arbitrated.json `
+  --prosody-json work\ch02\prosody.json `
+  --cast-bible work\cast_bible\cast_vocal_sheets.json `
+  --chapter-index 2 `
+  --out-dir work\ch02_render
+
+# Full local Qwen3-TTS Base ICL synthesis + Rolling F0 Pitch Guard + Studio Mastering DSP
+.\target\release\liseor.exe render `
+  --dag-json work\ch02\dag_arbitrated.json `
+  --prosody-json work\ch02\prosody.json `
+  --cast-bible work\cast_bible\cast_vocal_sheets.json `
+  --chapter-index 2 `
+  --base-model-dir models\Qwen3-TTS-12Hz-1.7B-Base `
+  --anchors-dir work\narrator_anchors `
+  --out-dir work\ch02_render
+```
+
+---
+
+## 6. Optional Offline Python Utilities (`scripts/`)
+
+None of these scripts are needed for normal `liseor` execution, but they support offline ML training, objective acoustic auditing, and experimental workflows:
+
+| Script | Purpose |
+| :--- | :--- |
+| `scripts/train_micropause_ml.py` | Retrain the `L2 LogReg + Depth-3 GBDT` French micro-pause predictor from `MMS_FA`-aligned audio and export `crates/audiobook-dag/assets/micropause_ml_model.json` |
+| `scripts/compare_micro_prosody.py` | 100%-coverage `MMS_FA` CTC forced-alignment comparison of pauses, rising comma intonation slopes, and RMS between a reference WAV and local WAV |
+| `scripts/pronunciation_qc.py` | Optional local Whisper French pronunciation CER gate over cached per-block WAVs |
+| `scripts/praat_psola_output_rhythm.py` | Optional Praat TD-PSOLA output rhythm alignment & parenthetical aside dip ("La Boîte") post-processor |
+| `scripts/eval_oracle.py`, `scripts/eval_segments.py` | Objective WORLD/DTW/log-mel acoustic distance evaluators against a reference WAV |
+| `scripts/build_lora_dataset.py`, `scripts/train_qwen3_lora.py` | Experimental / paused PEFT LoRA distillation dataset builder and trainer for `Qwen3-TTS-12Hz-1.7B-Base` |
+
+---
+
+## 7. Troubleshooting
+
+- **`nvcc` / Candle preprocessor compile errors on Windows:** Set `$env:CL = '/Zc:preprocessor'` in the same PowerShell session before running `cargo build`.
+- **CUDA allocation error / `CUDA_ERROR_ILLEGAL_ADDRESS` on Windows WDDM:** Check `nvidia-smi` for free VRAM. Close or pause competing GPU processes (local LLM servers, vector indexers) so at least `~7 GiB` VRAM is free before running `Qwen3-TTS-12Hz-1.7B-Base`.
+- **`ser-onnx` fails to locate `onnxruntime.dll`:** Set `$env:ORT_DYLIB_PATH = "path\to\target\release\onnxruntime.dll"`.
+- **Cloud Gemini HTTP 429 quota limits:** Per-model daily quotas apply to Gemini TTS endpoints. Use local `--anchors-dir` so local rendering makes **zero** cloud requests.
+- **Inspecting ML micro-pauses before rendering:** Run `liseor render ...` without `--base-model-dir` (or `liseor chapter --stop-after blocks`) and inspect `ml_micropauses` inside `blocks.json`.

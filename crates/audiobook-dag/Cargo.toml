@@ -1,0 +1,70 @@
+[package]
+name = "audiobook-dag"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-LLM-first hierarchical narrative DAG, deterministic EN-FR dialogue/incise parser, character registry, ECAPA-TDNN audio voice clustering, and G_text+G_audio reconciler."
+
+[features]
+default = ["cuda"]
+cpu = []
+ser-onnx = ["audiobook-prosody/ser-onnx"]
+cuda = [
+    "audiobook-align/cuda",
+    "audiobook-tts/cuda",
+    "qwen3-tts/cuda",
+    "candle-core/cuda",
+    "candle-nn/cuda",
+    "candle-transformers/cuda",
+]
+
+[dependencies]
+anyhow = "1.0"
+audiobook-align = { path = "../audiobook-align", default-features = false }
+audiobook-prosody = { path = "../audiobook-prosody" }
+audiobook-tts = { path = "../audiobook-tts", default-features = false }
+base64 = "0.22"
+candle-core = "0.9"
+candle-nn = "0.9"
+candle-transformers = "0.9"
+clap = { version = "4.5", features = ["derive"] }
+qwen3-tts = { path = "../../vendor/qwen3-tts-rs", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokenizers = "0.22"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ureq = { version = "2.12", features = ["json"] }
+
+[[bin]]
+name = "liseor"
+path = "src/bin/liseor.rs"
+
+[[bin]]
+name = "audiobook-dag"
+path = "src/bin/audiobook_dag.rs"
+
+[[bin]]
+name = "cast-bible"
+path = "src/bin/cast_bible.rs"
+
+[[bin]]
+name = "book-audit"
+path = "src/bin/book_audit.rs"
+
+[[bin]]
+name = "bench-attribution"
+path = "src/bin/bench_attribution.rs"
+
+[[bin]]
+name = "render-chapter"
+path = "src/bin/render_chapter.rs"
+
+[[bin]]
+name = "ab-test-narrator"
+path = "src/bin/ab_test_narrator.rs"
+
+[[bin]]
+name = "ser-enrich"
+path = "src/bin/ser_enrich.rs"
+required-features = ["ser-onnx"]

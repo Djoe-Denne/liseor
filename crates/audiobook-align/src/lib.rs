@@ -1,0 +1,17 @@
+//! # audiobook-align
+//!
+//! Pure-Rust EN-FR literary bitext alignment (Candle `LaBSE` / `XLM-RoBERTa` embeddings +
+//! Vecalign/Bertalign-style DP) and triple-source projection (`Ebook EN` <-> `Ebook FR` <->
+//! `Audiobook EN` word timings & acoustic prosody).
+
+pub mod dp;
+pub mod embedder;
+pub mod segment;
+pub mod triple;
+
+pub use dp::{align_bitext, AlignConfig, BitextBead, SpanEmbeddingBank};
+pub use embedder::MultilingualEmbedder;
+pub use segment::{segment_sentences, split_french_at_relative_pos, TextSentence};
+pub use triple::{
+    project_bitext_only, project_triple_source, ProjectedUnit, TripleAlignmentReport,
+};

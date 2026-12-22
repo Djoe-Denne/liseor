@@ -1,0 +1,1097 @@
+//! Deterministic EN+FR literary narrative parser (Layer A, 0 LLM, <1 ms/chapter).
+//!
+//! Splits French literary turns into atomic `Dialogue`, `Attribution` (incises spoken by
+//! the narrator), `InternalMonologue`, and `Narration` sub-segments, while cross-referencing
+//! the aligned English text (`“...”` explicit quotes + English speech verbs) to disambiguate
+//! speakers and addressees cleanly.
+
+use audiobook_tts::SegmentKind;
+
+use crate::schema::GenderHint;
+
+/// French speech/thought verbs frequently used in inverted incises (`s'écria Ogilvy`, `fit-il`,
+/// `demandai-je`, `répétai-je`, `demandèrent les hommes`).
+const FR_SPEECH_VERBS: &[&str] = &[
+    // dire
+    "dit",
+    "dis",
+    "disais",
+    "disait",
+    "dirent",
+    "disaient",
+    // faire
+    "fit",
+    "fis",
+    "faisais",
+    "faisait",
+    "firent",
+    "faisaient",
+    // demander
+    "demanda",
+    "demandai",
+    "demandais",
+    "demandait",
+    "demandèrent",
+    "demandaient",
+    // répondre
+    "répondit",
+    "répondis",
+    "répondais",
+    "répondait",
+    "répondirent",
+    "répondaient",
+    // crier / s'écrier
+    "cria",
+    "criai",
+    "criais",
+    "criait",
+    "crièrent",
+    "criaient",
+    "s'écria",
+    "s’écria",
+    "s'écriait",
+    "s’écriait",
+    "s'écrièrent",
+    "s’écrièrent",
+    "m'écriai",
+    "m’écriai",
+    "écria",
+    "écriai",
+    // murmurer / chuchoter / souffler
+    "murmura",
+    "murmurai",
+    "murmurais",
+    "murmurait",
+    "murmurèrent",
+    "chuchota",
+    "chuchotai",
+    "chuchotait",
+    "souffla",
+    "soufflai",
+    "soufflait",
+    // reprendre / ajouter / continuer / poursuivre
+    "reprit",
+    "repris",
+    "reprenait",
+    "reprirent",
+    "ajouta",
+    "ajoutai",
+    "ajoutais",
+    "ajoutait",
+    "ajoutèrent",
+    "continua",
+    "continuai",
+    "continuait",
+    "poursuivit",
+    "poursuivis",
+    "poursuivait",
+    // interrompre / couper / lancer / hurler / grogner
+    "interrompit",
+    "interrompis",
+    "interrompait",
+    "coupa",
+    "coupai",
+    "lança",
+    "lançai",
+    "hurla",
+    "hurlai",
+    "hurlait",
+    "hurlèrent",
+    "grogna",
+    "grognai",
+    "grognait",
+    "grommela",
+    "grommelai",
+    "grommelait",
+    "ricana",
+    "ricanait",
+    "soupira",
+    "soupirai",
+    "soupirait",
+    // expliquer / déclarer / annoncer / affirmer / insister / protester / objecter
+    "expliqua",
+    "expliquai",
+    "expliquait",
+    "déclara",
+    "déclarai",
+    "déclarait",
+    "annonça",
+    "annonçai",
+    "annonçait",
+    "affirma",
+    "affirmai",
+    "insista",
+    "insistai",
+    "insistait",
+    "protesta",
+    "protestai",
+    "protestait",
+    "objecta",
+    "objectai",
+    "observa",
+    "observai",
+    "remarqua",
+    "remarquai",
+    "nota",
+    "constata",
+    "avoua",
+    "avouai",
+    "reconnut",
+    "reconnus",
+    "confirma",
+    "promit",
+    "jura",
+    "jurai",
+    // ordonner / supplier / implorer / appeler / interroger / répéter
+    "ordonna",
+    "ordonnai",
+    "commanda",
+    "supplia",
+    "suppliai",
+    "suppliait",
+    "implora",
+    "implorai",
+    "implorait",
+    "appela",
+    "appelai",
+    "appelait",
+    "interpella",
+    "questionna",
+    "questionnai",
+    "interrogea",
+    "interrogeai",
+    "plaisanta",
+    "railla",
+    "ironisa",
+    "bégaya",
+    "bégayai",
+    "bégayait",
+    "balbutia",
+    "balbutiai",
+    "balbutiait",
+    "articula",
+    "prononça",
+    "répéta",
+    "répétai",
+    "répétais",
+    "répétait",
+    "répétèrent",
+    "conclut",
+    "conclus",
+    "acheva",
+    "achevai",
+    "termina",
+    "glissa",
+    "lâcha",
+    "hasarda",
+    "hasardai",
+    "risqua",
+    "risquai",
+    "suggéra",
+    "suggérai",
+    "répliqua",
+    "répliquai",
+    "rétorqua",
+    "rétorquai",
+    "gémis",
+    "gémit",
+    "sanglota",
+];
+
+const FR_THOUGHT_VERBS: &[&str] = &[
+    "pensa",
+    "pensai",
+    "pensais",
+    "pensait",
+    "pensèrent",
+    "songea",
+    "songeai",
+    "songeait",
+    "se dit",
+    "me dis",
+    "se demandait",
+    "se demanda",
+    "me demandai",
+    "me demandais",
+    "réfléchit",
+    "réfléchis",
+    "comprit",
+    "compris",
+    "estima",
+    "jugea",
+    "imagina",
+];
+
+/// Object clitics that can immediately precede a French inverted speech verb (`lui répondis-je`,
+/// `leur dis-je`, `me dit-il`, `nous demanda-t-elle`).
+const FR_PREVERB_CLITICS: &[&str] = &["lui", "leur", "me", "te", "nous", "vous", "le", "la", "les"];
+
+const EN_SPEECH_VERBS: &[&str] = &[
+    "said",
+    "cried",
+    "called",
+    "asked",
+    "replied",
+    "answered",
+    "whispered",
+    "murmured",
+    "muttered",
+    "shouted",
+    "yelled",
+    "screamed",
+    "exclaimed",
+    "added",
+    "continued",
+    "resumed",
+    "interrupted",
+    "explained",
+    "declared",
+    "stated",
+    "observed",
+    "remarked",
+    "insisted",
+    "protested",
+    "demanded",
+    "inquired",
+    "began",
+    "finished",
+    "concluded",
+    "snapped",
+    "growled",
+    "sighed",
+    "laughed",
+    "stammered",
+    "stuttered",
+    "repeated",
+    "warned",
+    "urged",
+    "implored",
+    "begged",
+    "pleaded",
+    "retorted",
+    "groaned",
+    "sobbed",
+    "gasped",
+    "went",
+];
+
+const EN_THOUGHT_VERBS: &[&str] = &["thought", "wondered", "mused", "reflected", "realized"];
+
+/// Structured hint extracted from an incise (`s'écria Ogilvy`, `fit-il`, `demandai-je`, `said Henderson`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InciseInfo {
+    pub verb: String,
+    pub is_thought: bool,
+    pub explicit_name: Option<String>,
+    pub pronoun_gender: GenderHint,
+    /// True when the incise explicitly attributes speech to the 1st-person narrator (`dis-je`,
+    /// `demandai-je`, `I said`, `said I`).
+    pub is_first_person: bool,
+}
+
+/// One atomic sub-segment produced by splitting a `ProjectedUnit`'s French text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedAtom {
+    pub fr_text: String,
+    pub segment_kind: SegmentKind,
+    pub incise: Option<InciseInfo>,
+    /// Leading vocative name inside a dialogue line (e.g. `"Henderson"` in `--Henderson! cria-t-il`),
+    /// which identifies the `addressee` rather than the `speaker`.
+    pub vocative_addressee: Option<String>,
+}
+
+/// Parse one aligned EN+FR unit into 1..N atomic segments (`Dialogue` / `Attribution` /
+/// `InternalMonologue` / `Narration`), taking into account whether the parent paragraph is
+/// already an active dialogue turn.
+pub fn parse_unit_atoms(
+    fr_text: &str,
+    en_text: &str,
+    in_dialogue_paragraph: bool,
+) -> Vec<ParsedAtom> {
+    let fr_trim = fr_text.trim();
+    if fr_trim.is_empty() {
+        return Vec::new();
+    }
+
+    // 1. Check EPUB/Markdown-style full-clause italics (`<i>...</i>`, `<em>...</em>`, `*...*`)
+    //    for deterministic `InternalMonologue` detection.
+    if let Some(inner) = strip_full_italics(fr_trim) {
+        if inner.split_whitespace().count() >= 3 {
+            return vec![ParsedAtom {
+                fr_text: inner,
+                segment_kind: SegmentKind::InternalMonologue,
+                incise: None,
+                vocative_addressee: None,
+            }];
+        }
+    }
+
+    // 2. Determine whether this unit belongs to direct dialogue.
+    let starts_fr_dash = starts_with_dialogue_dash(fr_trim);
+    let starts_fr_guillemet = fr_trim.starts_with('«');
+    let en_is_dialogue = is_en_dialogue_unit(en_text);
+    let is_dialogue =
+        starts_fr_dash || starts_fr_guillemet || in_dialogue_paragraph || en_is_dialogue;
+
+    if !is_dialogue {
+        // Pure narration (handles inline scare quotes like `pour voir “les hommes morts”`
+        // and inline parenthetical `--car j'aimais...--` without false positives!).
+        return vec![ParsedAtom {
+            fr_text: fr_trim.to_string(),
+            segment_kind: SegmentKind::Narration,
+            incise: None,
+            vocative_addressee: None,
+        }];
+    }
+
+    // 3. Inside a dialogue unit: first check for trailing `.--` narrative resumption
+    //    (e.g. `--Comment? fit-il.--Il est sourd d’une oreille.`).
+    let (dialogue_part, trailing_narration) = split_trailing_narration(fr_trim);
+    let en_incise = extract_en_incise(en_text);
+    let en_reopens_quote = en_reopens_quote_after_incise(en_text);
+
+    let mut atoms =
+        split_fr_dialogue_and_incise(dialogue_part, en_incise.as_ref(), en_reopens_quote);
+
+    if let Some(narr) = trailing_narration {
+        let narr_clean = narr.trim();
+        if !narr_clean.is_empty() {
+            atoms.push(ParsedAtom {
+                fr_text: narr_clean.to_string(),
+                segment_kind: SegmentKind::Narration,
+                incise: None,
+                vocative_addressee: None,
+            });
+        }
+    }
+
+    // If a thought verb was detected in the incise (`pensa-t-il` / `thought he`),
+    // upgrade the spoken atoms to `InternalMonologue`.
+    let is_thought = atoms
+        .iter()
+        .any(|a| a.incise.as_ref().is_some_and(|i| i.is_thought));
+    if is_thought {
+        for atom in &mut atoms {
+            if atom.segment_kind == SegmentKind::Dialogue {
+                atom.segment_kind = SegmentKind::InternalMonologue;
+            }
+        }
+    }
+
+    atoms
+}
+
+/// Detect whether the English text opens or consists primarily of quoted direct speech
+/// (ignoring short inline scare-quotes embedded deep inside narration, and never matching
+/// plain unquoted narrative sentences containing verbs like `"he called over the palings"`).
+fn is_en_dialogue_unit(en_text: &str) -> bool {
+    let t = en_text.trim();
+    if t.starts_with('“') || t.starts_with('"') {
+        return true;
+    }
+    // Only treat unquoted EN as dialogue if it is an ALL-CAPS CP-split word sequence
+    // containing an explicit speech incise (e.g. `GOOD HEAVENS SAID OGILVY`).
+    let has_lowercase = t.chars().any(char::is_lowercase);
+    if !has_lowercase && extract_en_incise(t).is_some() {
+        return true;
+    }
+    false
+}
+
+fn starts_with_dialogue_dash(s: &str) -> bool {
+    s.starts_with("--") || s.starts_with('—') || s.starts_with('–') || s.starts_with("- ")
+}
+
+fn strip_leading_dialogue_marker(s: &str) -> &str {
+    let s = s.trim_start();
+    if let Some(rest) = s.strip_prefix("--") {
+        rest.trim_start()
+    } else if let Some(rest) = s.strip_prefix('—') {
+        rest.trim_start()
+    } else if let Some(rest) = s.strip_prefix('–') {
+        rest.trim_start()
+    } else if let Some(rest) = s.strip_prefix('«') {
+        rest.trim_start()
+    } else {
+        s
+    }
+}
+
+fn strip_full_italics(s: &str) -> Option<String> {
+    for (open, close) in [("<i>", "</i>"), ("<em>", "</em>"), ("*", "*")] {
+        if s.starts_with(open) && s.ends_with(close) && s.len() > open.len() + close.len() {
+            let inner = s[open.len()..s.len() - close.len()].trim();
+            if !inner.is_empty() && !inner.contains(open) {
+                return Some(inner.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Split French `--Comment? fit-il.--Il est sourd d'une oreille.` into
+/// `("--Comment? fit-il.", Some("Il est sourd d'une oreille."))`.
+fn split_trailing_narration(s: &str) -> (&str, Option<&str>) {
+    for pat in [".--", ".—", ".–", "!--", "?--"] {
+        if let Some(pos) = s.find(pat) {
+            // Ensure this isn't at the very beginning and follows a speech verb incise.
+            if pos >= 6 {
+                let left = &s[..pos + 1]; // include `.` / `!` / `?`
+                let right = &s[pos + pat.len()..];
+                if extract_fr_incise(left).is_some() && !right.trim().is_empty() {
+                    return (left, Some(right));
+                }
+            }
+        }
+    }
+    (s, None)
+}
+
+/// Split a French dialogue unit around an inline/trailing incise:
+/// - `--Ciel! s’écria Ogilvy,` -> `[Dialogue("Ciel!"), Attribution("s’écria Ogilvy,")]`
+/// - `--Henderson! cria-t-il, avez-vous vu le météore?` ->
+///   `[Dialogue("Henderson!"), Attribution("cria-t-il,"), Dialogue("avez-vous vu le météore?")]`
+/// - `--Halte! cria-t-il, quand je fus à dix mètres de lui. Je m’arrêtai.` (EN has no 2nd quote) ->
+///   `[Dialogue("Halte!"), Attribution("cria-t-il,"), Narration("quand je fus à dix mètres de lui. Je m’arrêtai.")]`
+/// - `--Eh bien? demanda Henderson.` -> `[Dialogue("Eh bien?"), Attribution("demanda Henderson.")]`
+fn split_fr_dialogue_and_incise(
+    raw: &str,
+    en_incise: Option<&InciseInfo>,
+    en_reopens_quote: Option<bool>,
+) -> Vec<ParsedAtom> {
+    let body = strip_leading_dialogue_marker(raw)
+        .trim_end_matches('»')
+        .trim();
+
+    // Candidate split points right after `!`, `?`, or `,` where a French speech verb starts.
+    for (idx, ch) in body.char_indices() {
+        if !matches!(ch, '!' | '?' | ',') {
+            continue;
+        }
+        let after_punct = idx + ch.len_utf8();
+        let rest = body[after_punct..].trim_start();
+        if rest.is_empty() {
+            continue;
+        }
+        let Some((mut incise_len, mut incise_info)) = match_fr_incise_prefix(rest) else {
+            continue;
+        };
+
+        // Enrich with English incise if FR only had a pronoun or vice-versa.
+        if !incise_info.is_first_person && incise_info.explicit_name.is_none() {
+            if let Some(en) = en_incise {
+                if en.is_first_person {
+                    incise_info.is_first_person = true;
+                } else if en.explicit_name.is_some() {
+                    incise_info.explicit_name = en.explicit_name.clone();
+                }
+                if incise_info.pronoun_gender == GenderHint::Unknown {
+                    incise_info.pronoun_gender = en.pronoun_gender;
+                }
+            }
+        }
+
+        let before = body[..after_punct].trim();
+        let mut incise_str = rest[..incise_len].trim();
+        let mut after = rest[incise_len..].trim();
+
+        // If the incise stopped at `,` and is immediately followed by a descriptive narrator modifier
+        // (`hurla-t-il, sur un ton qui dut parvenir jusqu'au cylindre. Maintenant...`) before a
+        // resumed quote, fold the descriptive sentence into the `Attribution` node!
+        if en_reopens_quote == Some(true)
+            && incise_str.ends_with(',')
+            && starts_with_narrative_modifier(after)
+        {
+            if let Some(dot_pos) = after.find(". ") {
+                let extra_end = incise_len + (rest[incise_len..].len() - after.len()) + dot_pos + 1;
+                if extra_end <= rest.len() {
+                    incise_len = extra_end;
+                    incise_str = rest[..incise_len].trim();
+                    after = rest[incise_len..].trim();
+                }
+            }
+        }
+
+        let vocative = detect_vocative_addressee(before);
+
+        let mut atoms = Vec::new();
+        if !before.is_empty() {
+            atoms.push(ParsedAtom {
+                fr_text: before.to_string(),
+                segment_kind: SegmentKind::Dialogue,
+                incise: Some(incise_info.clone()),
+                vocative_addressee: vocative.clone(),
+            });
+        }
+        if !incise_str.is_empty() {
+            atoms.push(ParsedAtom {
+                fr_text: incise_str.to_string(),
+                segment_kind: SegmentKind::Attribution,
+                incise: Some(incise_info.clone()),
+                vocative_addressee: None,
+            });
+        }
+        if !after.is_empty() {
+            let after_is_narration = classify_post_incise_tail(incise_str, after, en_reopens_quote);
+            atoms.push(ParsedAtom {
+                fr_text: after.to_string(),
+                segment_kind: if after_is_narration {
+                    SegmentKind::Narration
+                } else {
+                    SegmentKind::Dialogue
+                },
+                incise: if after_is_narration {
+                    None
+                } else {
+                    Some(incise_info)
+                },
+                vocative_addressee: None,
+            });
+        }
+        return atoms;
+    }
+
+    // No inline FR incise found — keep single Dialogue atom, carrying EN incise if present.
+    vec![ParsedAtom {
+        fr_text: body.to_string(),
+        segment_kind: SegmentKind::Dialogue,
+        incise: en_incise.cloned(),
+        vocative_addressee: detect_vocative_addressee(body),
+    }]
+}
+
+/// Decide whether the French text immediately following an incise (`after`) is a narrative
+/// resumption (`Narration`) or a resumed quotation (`Dialogue`), using aligned English
+/// quotation marks as a deterministic zero-LLM oracle whenever available.
+fn classify_post_incise_tail(
+    incise_str: &str,
+    after: &str,
+    en_reopens_quote: Option<bool>,
+) -> bool {
+    let after_lower = after.to_ascii_lowercase();
+    let starts_explicit_narr = starts_with_explicit_narration(&after_lower);
+    if starts_explicit_narr {
+        return true;
+    }
+
+    match en_reopens_quote {
+        Some(false) => {
+            // Aligned EN clearly does NOT open a second quotation after the incise -> Narration!
+            true
+        }
+        Some(true) => {
+            // Aligned EN DOES reopen a second quotation after the incise -> Dialogue!
+            false
+        }
+        None => {
+            // No EN quote structure available: a period-terminated incise usually resumes narration
+            // unless the tail starts with a dialogue marker.
+            incise_str.ends_with('.')
+                && !starts_with_dialogue_dash(after)
+                && !after.starts_with('«')
+        }
+    }
+}
+
+/// Inspect the aligned English sentence to determine whether a second quotation opens AFTER
+/// the speech incise (returns `None` when EN has no standard quotation marks to judge from).
+fn en_reopens_quote_after_incise(en_text: &str) -> Option<bool> {
+    let mut quote_spans: Vec<(usize, usize)> = Vec::new();
+    let mut open_pos: Option<usize> = None;
+    for (idx, ch) in en_text.char_indices() {
+        match ch {
+            '“' => {
+                if open_pos.is_none() {
+                    open_pos = Some(idx);
+                }
+            }
+            '”' => {
+                if let Some(start) = open_pos.take() {
+                    quote_spans.push((start, idx + ch.len_utf8()));
+                }
+            }
+            '"' => {
+                if let Some(start) = open_pos.take() {
+                    quote_spans.push((start, idx + 1));
+                } else {
+                    open_pos = Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    // Unclosed trailing quote (multi-sentence paragraph continuation in EN, e.g. `“...”, I said; “...`)
+    if let Some(start) = open_pos {
+        quote_spans.push((start, en_text.len()));
+    }
+
+    if quote_spans.is_empty() {
+        return None;
+    }
+    if quote_spans.len() == 1 {
+        // Only one quoted span in the entire EN unit -> anything after the incise is narration!
+        return Some(false);
+    }
+
+    // Multiple quoted spans: check whether the LAST span actually reaches near the end of EN
+    // (if substantial unquoted narrative follows the last quote, e.g. `“Thenks;” and all three of them laughed.`,
+    // the trailing French clause is narration).
+    let last_end = quote_spans.last().unwrap().1;
+    let trailing_en = en_text[last_end..].trim();
+    if trailing_en.split_whitespace().count() >= 4 {
+        return Some(false);
+    }
+    Some(true)
+}
+
+fn starts_with_explicit_narration(after_lower: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "et il ",
+        "et ils ",
+        "et elle ",
+        "et elles ",
+        "et je ",
+        "et nous ",
+        "et tous ",
+        "puis il ",
+        "puis elle ",
+        "puis je ",
+        "quand je ",
+        "quand il ",
+        "quand elle ",
+        "alors il ",
+        "alors elle ",
+        "alors je ",
+    ];
+    PREFIXES.iter().any(|p| after_lower.starts_with(p))
+}
+
+fn starts_with_narrative_modifier(after: &str) -> bool {
+    let lower = after.to_ascii_lowercase();
+    const MODS: &[&str] = &[
+        "en ",
+        "sur un ",
+        "sur le ",
+        "d'une ",
+        "d’une ",
+        "d'un ",
+        "d’un ",
+        "avec ",
+        "sans ",
+        "pour ",
+        "toussant",
+        "fronçant",
+        "pendant ",
+    ];
+    MODS.iter().any(|m| lower.starts_with(m))
+}
+
+/// Match a French incise at the start of `s`, e.g.:
+/// - `s’écria Ogilvy,`
+/// - `cria-t-il,`
+/// - `demandai-je.` / `demandai-je?`
+/// - `lui répondis-je,` / `leur dis-je en me remettant en route.`
+/// - `dit la femme en se penchant par-dessus la barrière.`
+///
+/// Returns `(byte_len_of_incise_clause, InciseInfo)`.
+fn match_fr_incise_prefix(s: &str) -> Option<(usize, InciseInfo)> {
+    // End of the incise clause is the first `,`, `.`, `;`, `:`, `?`, `!`, or end-of-string.
+    let end_byte = s
+        .char_indices()
+        .find(|(_, c)| matches!(c, ',' | '.' | ';' | ':' | '?' | '!'))
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(s.len());
+
+    let clause = s[..end_byte].trim();
+    // An incise clause with participial/prepositional stage directions (`dit la femme en se penchant
+    // par-dessus la barrière.`) can legitimately reach ~20 words.
+    let words: Vec<&str> = clause.split_whitespace().collect();
+    if words.is_empty() || words.len() > 22 {
+        return None;
+    }
+
+    // Optional leading object clitic (`lui répondis-je`, `leur dis-je`, `me dit-il`)
+    let mut verb_word_idx = 0usize;
+    let first_raw =
+        words[0].trim_matches(|c: char| !c.is_alphabetic() && c != '-' && c != '\'' && c != '’');
+    let first_lower = first_raw.to_ascii_lowercase();
+
+    let mut is_reflexive_thought = false;
+    let (verb_token_lower, is_thought_pre) =
+        if matches!(first_lower.as_str(), "se" | "me") && words.len() >= 2 {
+            let second = words[1]
+                .trim_matches(|c: char| !c.is_alphabetic() && c != '-' && c != '\'' && c != '’')
+                .to_ascii_lowercase();
+            let base_second = second.split('-').next().unwrap_or("");
+            let two = format!("{first_lower} {base_second}");
+            if FR_THOUGHT_VERBS.contains(&two.as_str()) {
+                verb_word_idx = 1;
+                is_reflexive_thought = true;
+                (second, true)
+            } else if FR_PREVERB_CLITICS.contains(&first_lower.as_str()) {
+                verb_word_idx = 1;
+                (second, false)
+            } else {
+                return None;
+            }
+        } else if FR_PREVERB_CLITICS.contains(&first_lower.as_str()) && words.len() >= 2 {
+            verb_word_idx = 1;
+            let second = words[1]
+                .trim_matches(|c: char| !c.is_alphabetic() && c != '-' && c != '\'' && c != '’')
+                .to_ascii_lowercase();
+            (second, false)
+        } else {
+            (first_lower.clone(), false)
+        };
+
+    // Check hyphenated clitic inversion: `cria-t-il`, `fit-il`, `dit-elle`, `demandai-je`, `dis-je`
+    let (verb_part, clitic_part) = if let Some((v, rest)) = verb_token_lower.split_once("-t-") {
+        (v.to_string(), Some(rest.to_string()))
+    } else if let Some((v, rest)) = verb_token_lower.split_once('-') {
+        if matches!(rest, "il" | "elle" | "ils" | "elles" | "je" | "on" | "nous") {
+            (v.to_string(), Some(rest.to_string()))
+        } else {
+            (verb_token_lower.clone(), None)
+        }
+    } else {
+        (verb_token_lower.clone(), None)
+    };
+
+    let name_start_idx = verb_word_idx + 1;
+    let (matched_verb, is_thought) = if is_reflexive_thought {
+        (format!("{first_lower} {verb_part}"), is_thought_pre)
+    } else if FR_SPEECH_VERBS.contains(&verb_part.as_str()) {
+        (verb_part, false)
+    } else if FR_THOUGHT_VERBS.contains(&verb_part.as_str()) {
+        (verb_part, true)
+    } else {
+        return None;
+    };
+
+    let mut is_first_person = false;
+    let mut pronoun_gender = GenderHint::Unknown;
+    if let Some(ref clitic) = clitic_part {
+        match clitic.as_str() {
+            "il" | "ils" => pronoun_gender = GenderHint::Male,
+            "elle" | "elles" => pronoun_gender = GenderHint::Female,
+            "je" => is_first_person = true,
+            _ => {}
+        }
+    }
+    if matched_verb.starts_with("m'") || matched_verb.starts_with("m’") {
+        is_first_person = true;
+    }
+
+    let mut explicit_name: Option<String> = None;
+    if !is_first_person && clitic_part.is_none() && words.len() > name_start_idx {
+        let tail = words[name_start_idx..].join(" ");
+        // Extract first capitalized name token(s) in the subject position
+        let name_tokens: Vec<&str> = tail
+            .split_whitespace()
+            .take_while(|tok| {
+                let c = tok.trim_matches(|ch: char| !ch.is_alphabetic() && ch != '\'' && ch != '’');
+                c.chars().next().is_some_and(char::is_uppercase)
+                    || matches!(c.to_ascii_lowercase().as_str(), "m" | "mme" | "mlle" | "mr")
+            })
+            .collect();
+        if !name_tokens.is_empty() {
+            explicit_name = Some(name_tokens.join(" "));
+        }
+    }
+
+    Some((
+        end_byte,
+        InciseInfo {
+            verb: matched_verb,
+            is_thought,
+            explicit_name,
+            pronoun_gender,
+            is_first_person,
+        },
+    ))
+}
+
+fn extract_fr_incise(s: &str) -> Option<InciseInfo> {
+    for (idx, ch) in s.char_indices() {
+        if matches!(ch, '!' | '?' | ',') {
+            let rest = s[idx + ch.len_utf8()..].trim_start();
+            if let Some((_, info)) = match_fr_incise_prefix(rest) {
+                return Some(info);
+            }
+        }
+    }
+    None
+}
+
+/// Extract speaker info from the aligned English sentence (e.g. `said Ogilvy`, `he called`,
+/// `said Henderson`, `GOOD HEAVENS SAID OGILVY`).
+pub fn extract_en_incise(en_text: &str) -> Option<InciseInfo> {
+    // Strip quoted portions when standard quotes are present so we only scan the attribution frame!
+    let outside = strip_quoted_spans(en_text);
+    let scan = if outside.split_whitespace().count() >= 2 {
+        outside
+    } else {
+        en_text.to_string()
+    };
+
+    let tokens: Vec<&str> = scan.split_whitespace().collect();
+    for (i, tok) in tokens.iter().enumerate() {
+        let lower = tok
+            .trim_matches(|c: char| !c.is_alphabetic())
+            .to_ascii_lowercase();
+        let is_speech = EN_SPEECH_VERBS.contains(&lower.as_str());
+        let is_thought = EN_THOUGHT_VERBS.contains(&lower.as_str());
+        if !is_speech && !is_thought {
+            continue;
+        }
+
+        // Check `Name verb` (`he called`, `Ogilvy said`) or `verb Name` (`said Ogilvy`, `said Henderson`)
+        let prev = i.checked_sub(1).and_then(|p| tokens.get(p)).copied();
+        let next = tokens.get(i + 1).copied();
+
+        let mut explicit_name = None;
+        let mut pronoun_gender = GenderHint::Unknown;
+        let mut is_first_person = false;
+
+        for cand in [next, prev].into_iter().flatten() {
+            let clean = cand.trim_matches(|c: char| !c.is_alphabetic());
+            let cl = clean.to_ascii_lowercase();
+            match cl.as_str() {
+                "i" => {
+                    is_first_person = true;
+                }
+                "he" => {
+                    if pronoun_gender == GenderHint::Unknown {
+                        pronoun_gender = GenderHint::Male;
+                    }
+                }
+                "she" => {
+                    if pronoun_gender == GenderHint::Unknown {
+                        pronoun_gender = GenderHint::Female;
+                    }
+                }
+                "we" | "they" | "it" | "there" | "that" | "what" | "good" | "well" => {}
+                _ => {
+                    if explicit_name.is_none()
+                        && clean.chars().count() >= 3
+                        && clean.chars().next().is_some_and(char::is_uppercase)
+                    {
+                        // Handle ALL-CAPS aligned words (`SAID OGILVY`) by title-casing
+                        let formatted = if clean.chars().all(char::is_uppercase) {
+                            let mut chs = clean.chars();
+                            match chs.next() {
+                                Some(first) => {
+                                    format!("{}{}", first, chs.as_str().to_ascii_lowercase())
+                                }
+                                None => String::new(),
+                            }
+                        } else {
+                            clean.to_string()
+                        };
+                        explicit_name = Some(formatted);
+                    }
+                }
+            }
+        }
+
+        if is_first_person || explicit_name.is_some() || pronoun_gender != GenderHint::Unknown {
+            return Some(InciseInfo {
+                verb: lower,
+                is_thought,
+                explicit_name: if is_first_person { None } else { explicit_name },
+                pronoun_gender,
+                is_first_person,
+            });
+        }
+    }
+    None
+}
+
+fn strip_quoted_spans(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_quote = false;
+    for ch in s.chars() {
+        match ch {
+            '“' => in_quote = true,
+            '”' => {
+                in_quote = false;
+                out.push(' ');
+            }
+            '"' => {
+                in_quote = !in_quote;
+                out.push(' ');
+            }
+            _ if !in_quote => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Detect if a short opening dialogue utterance is purely a vocative name (`"Henderson!"`, `"Ogilvy,"`).
+fn detect_vocative_addressee(utterance: &str) -> Option<String> {
+    let words: Vec<&str> = utterance.split_whitespace().collect();
+    if words.len() == 1 {
+        let clean = words[0].trim_matches(|c: char| !c.is_alphabetic());
+        if clean.chars().count() >= 3 && clean.chars().next().is_some_and(char::is_uppercase) {
+            return Some(clean.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_french_dialogue_with_inline_incise_and_vocative() {
+        let atoms = parse_unit_atoms(
+            "--Henderson! cria-t-il, avez-vous vu le météore, cette nuit?",
+            "“Henderson,” he called, “you saw that shooting star last night?”",
+            false,
+        );
+        assert_eq!(atoms.len(), 3, "got: {atoms:?}");
+        assert_eq!(atoms[0].segment_kind, SegmentKind::Dialogue);
+        assert_eq!(atoms[0].fr_text, "Henderson!");
+        assert_eq!(atoms[0].vocative_addressee.as_deref(), Some("Henderson"));
+        assert_eq!(atoms[1].segment_kind, SegmentKind::Attribution);
+        assert_eq!(atoms[1].fr_text, "cria-t-il,");
+        assert_eq!(
+            atoms[1].incise.as_ref().unwrap().pronoun_gender,
+            GenderHint::Male
+        );
+        assert_eq!(atoms[2].segment_kind, SegmentKind::Dialogue);
+        assert_eq!(atoms[2].fr_text, "avez-vous vu le météore, cette nuit?");
+    }
+
+    #[test]
+    fn splits_french_dialogue_plus_incise_plus_trailing_narration() {
+        let atoms = parse_unit_atoms(
+            "--Comment? fit-il.--Il est sourd d’une oreille.",
+            "“What’s that?” he said. He was deaf in one ear.",
+            false,
+        );
+        assert_eq!(atoms.len(), 3, "got: {atoms:?}");
+        assert_eq!(atoms[0].segment_kind, SegmentKind::Dialogue);
+        assert_eq!(atoms[0].fr_text, "Comment?");
+        assert_eq!(atoms[1].segment_kind, SegmentKind::Attribution);
+        assert_eq!(atoms[1].fr_text, "fit-il.");
+        assert_eq!(atoms[2].segment_kind, SegmentKind::Narration);
+        assert_eq!(atoms[2].fr_text, "Il est sourd d’une oreille.");
+    }
+
+    #[test]
+    fn keeps_parenthetical_dashes_and_scare_quotes_as_narration() {
+        let a1 = parse_unit_atoms(
+            "Le cylindre était artificiel--creux--avec un sommet qui se dévissait!",
+            "The cylinder was artificial—hollow—with an end that screwed out!",
+            false,
+        );
+        assert_eq!(a1.len(), 1);
+        assert_eq!(a1[0].segment_kind, SegmentKind::Narration);
+
+        let a2 = parse_unit_atoms(
+            "Vers huit heures, des gamins partirent voir “les hommes morts tombés de Mars”.",
+            "By eight o’clock boys started for the common to see the “dead men from Mars.”",
+            false,
+        );
+        assert_eq!(a2.len(), 1);
+        assert_eq!(a2[0].segment_kind, SegmentKind::Narration);
+    }
+
+    #[test]
+    fn detects_epub_italics_as_internal_monologue() {
+        let atoms = parse_unit_atoms(
+            "<i>Non, impossible, ce cylindre n'a rien d'un météore ordinaire.</i>",
+            "No, impossible, this cylinder is no ordinary meteor.",
+            false,
+        );
+        assert_eq!(atoms.len(), 1);
+        assert_eq!(atoms[0].segment_kind, SegmentKind::InternalMonologue);
+    }
+
+    #[test]
+    fn splits_first_person_incises_and_preverb_clitics() {
+        let a1 = parse_unit_atoms(
+            "--Quelles nouvelles de la lande? demandai-je.",
+            "“What news from the common?” said I.",
+            false,
+        );
+        assert_eq!(a1.len(), 2, "got: {a1:?}");
+        assert_eq!(a1[0].segment_kind, SegmentKind::Dialogue);
+        assert_eq!(a1[1].segment_kind, SegmentKind::Attribution);
+        assert!(a1[1].incise.as_ref().unwrap().is_first_person);
+
+        let a2 = parse_unit_atoms(
+            "--Qui sommes-nous? lui répondis-je, toussant pour dégager ma gorge.",
+            "“What are we?” I answered, clearing my throat.",
+            false,
+        );
+        assert_eq!(a2.len(), 3, "got: {a2:?}");
+        assert_eq!(a2[0].segment_kind, SegmentKind::Dialogue);
+        assert_eq!(a2[1].segment_kind, SegmentKind::Attribution);
+        assert!(a2[1].incise.as_ref().unwrap().is_first_person);
+        assert_eq!(a2[2].segment_kind, SegmentKind::Narration);
+
+        let a3 = parse_unit_atoms(
+            "--Vous ne savez donc rien des hommes de Mars? demandai-je? des créatures tombées de Mars?",
+            "“Haven’t you heard of the men from Mars?” said I; “the creatures from Mars?”",
+            false,
+        );
+        assert_eq!(a3.len(), 3, "got: {a3:?}");
+        assert_eq!(a3[0].segment_kind, SegmentKind::Dialogue);
+        assert_eq!(a3[1].segment_kind, SegmentKind::Attribution);
+        assert_eq!(a3[2].segment_kind, SegmentKind::Dialogue);
+    }
+
+    #[test]
+    fn separates_post_incise_narration_using_en_quote_oracle() {
+        // Ch24 real failure: EN has only 1 quote -> FR tail after incise is Narration!
+        let a1 = parse_unit_atoms(
+            "--Halte! cria-t-il, quand je fus à dix mètres de lui. Je m’arrêtai.",
+            "“Stop!” he cried, when I was within ten yards of him, and I stopped.",
+            false,
+        );
+        assert_eq!(a1.len(), 3, "got: {a1:?}");
+        assert_eq!(a1[0].segment_kind, SegmentKind::Dialogue);
+        assert_eq!(a1[1].segment_kind, SegmentKind::Attribution);
+        assert_eq!(a1[2].segment_kind, SegmentKind::Narration);
+
+        // Ch24 real failure: period-terminated incise + narrative continuation
+        let a2 = parse_unit_atoms(
+            "--D’où venez-vous? demanda-t-il. Je réfléchis un instant, l’examinant avec attention.",
+            "“Where do you come from?” he said. I thought, surveying him.",
+            false,
+        );
+        assert_eq!(a2.len(), 3, "got: {a2:?}");
+        assert_eq!(a2[0].segment_kind, SegmentKind::Dialogue);
+        assert_eq!(a2[1].segment_kind, SegmentKind::Attribution);
+        assert_eq!(a2[2].segment_kind, SegmentKind::Narration);
+
+        // Ch07 real failure: long participial incise ending in period
+        let a3 = parse_unit_atoms(
+            "--Calme-toi, mon ami, dit ma femme en fronçant les sourcils et en posant sa main sur la mienne.",
+            "“Don’t, dear!” said my wife, knitting her brows and putting her hand on mine.",
+            false,
+        );
+        assert_eq!(a3.len(), 2, "got: {a3:?}");
+        assert_eq!(a3[0].segment_kind, SegmentKind::Dialogue);
+        assert_eq!(a3[1].segment_kind, SegmentKind::Attribution);
+
+        // Ch21 real edge case: descriptive modifier before resumed speech
+        let a4 = parse_unit_atoms(
+            "--Il y a trop longtemps que je reste tranquille! hurla-t-il, sur un ton qui dut parvenir jusqu’au cylindre. Maintenant je dois aller porter mon témoignage!",
+            "“I have been still too long,” he said, in a tone that must have reached the pit, “and now I must bear my witness.”",
+            false,
+        );
+        assert_eq!(a4.len(), 3, "got: {a4:?}");
+        assert_eq!(a4[0].segment_kind, SegmentKind::Dialogue);
+        assert_eq!(a4[1].segment_kind, SegmentKind::Attribution);
+        assert_eq!(a4[2].segment_kind, SegmentKind::Dialogue);
+        assert_eq!(
+            a4[2].fr_text,
+            "Maintenant je dois aller porter mon témoignage!"
+        );
+    }
+}

@@ -1,0 +1,22 @@
+[package]
+name = "audiobook-prosody"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust acoustic prosody extraction (F0, RMS, speaking rate, pauses, spectral tilt) and change-point detection over word-aligned audiobooks."
+
+[features]
+default = []
+ser-onnx = ["dep:ort"]
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+hound = "3.5"
+ort = { version = "=2.0.0-rc.11", default-features = false, features = ["std", "ndarray", "half", "load-dynamic", "download-binaries", "copy-dylibs", "tls-native"], optional = true }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[[bin]]
+name = "audiobook-prosody"
+path = "src/bin/audiobook_prosody.rs"

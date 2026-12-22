@@ -1,0 +1,71 @@
+# Secrets & local environment overrides (NEVER commit real keys)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Rust build artifacts & editor backups
+/target/
+**/target/
+**/*.rs.bk
+
+# Logs, temporary scratch files, and local experiment runs
+*.log
+/logs/
+/tmp/
+/.tmp/
+/scratch/
+/demo_out/
+/out/
+/output/
+/work/
+
+# Audio, voice anchors, speaker clones, and rendered audiobooks (NEVER commit voices)
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.m4a
+*.m4b
+*.opus
+*.aac
+*.pcm
+*.f32
+*.raw
+anchors*/
+/voices/
+**/blocks_*/
+**/nodes/
+
+# Local ML/LLM model weights, checkpoints, and caches
+*.safetensors
+*.onnx
+*.onnx.data
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.gguf
+*.npy
+*.npz
+/models/
+/hf_cache/
+
+# Ebooks and copyrighted source corpora
+*.epub
+*.mobi
+*.azw3
+*.pdf
+
+# Python caches & virtual environments
+**/__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS & IDE metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
