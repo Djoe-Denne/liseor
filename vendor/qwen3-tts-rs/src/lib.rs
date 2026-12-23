@@ -109,7 +109,7 @@ pub use audio::AudioBuffer;
 pub use hub::ModelPaths;
 pub use models::config::Qwen3TTSConfig;
 // StreamingSession is defined in this module, exported as top-level type
-pub use generation::SamplingContext;
+pub use generation::{SamplingContext, SubtalkerSamplingConfig};
 pub use models::talker::{codec_tokens, special_tokens, tts_tokens, Language, Speaker};
 pub use models::{
     CodePredictor, CodePredictorConfig, ModelType, ParsedModelConfig, SpeakerEncoderConfig,
@@ -645,6 +645,7 @@ impl Qwen3TTS {
 
         let all_codes = self.generate_codes(
             &gen_config,
+            &options.subtalker,
             &mut sampling_ctx,
             &mut kv_caches,
             offset,
@@ -717,6 +718,7 @@ impl Qwen3TTS {
     fn generate_codes(
         &self,
         gen_config: &generation::GenerationConfig,
+        subtalker_cfg: &generation::SubtalkerSamplingConfig,
         sampling_ctx: &mut generation::SamplingContext,
         kv_caches: &mut [AnyKVCache],
         mut offset: usize,
@@ -779,10 +781,12 @@ impl Qwen3TTS {
             #[cfg(feature = "profiling")]
             let _cp_span = tracing::info_span!("code_predictor", frame = frame_idx).entered();
 
-            let acoustic_codes_tensor = self.code_predictor.generate_acoustic_codes(
+            let acoustic_codes_tensor = self.code_predictor.generate_acoustic_codes_sampled(
                 &last_hidden,
                 &semantic_embed,
                 &mut cp_kv_caches,
+                subtalker_cfg,
+                sampling_ctx,
             )?;
 
             #[cfg(feature = "profiling")]
@@ -953,6 +957,7 @@ impl Qwen3TTS {
 
         let all_codes = self.generate_codes(
             &gen_config,
+            &options.subtalker,
             &mut sampling_ctx,
             &mut kv_caches,
             offset,
@@ -1067,6 +1072,7 @@ impl Qwen3TTS {
         let t_gen = Instant::now();
         let all_codes = self.generate_codes(
             &gen_config,
+            &options.subtalker,
             &mut sampling_ctx,
             &mut kv_caches,
             offset,
@@ -1282,6 +1288,7 @@ impl Qwen3TTS {
 
         let all_codes = self.generate_codes(
             &gen_config,
+            &options.subtalker,
             &mut sampling_ctx,
             &mut kv_caches,
             offset,
@@ -1853,6 +1860,7 @@ pub struct StreamingSession<'a> {
     suppression_mask: generation::SuppressionMask,
     // Pre-allocated code predictor KV caches (reused + reset each frame)
     cp_kv_caches: Vec<AnyKVCache>,
+    subtalker_cfg: generation::SubtalkerSamplingConfig,
 }
 
 impl<'a> StreamingSession<'a> {
@@ -1865,6 +1873,7 @@ impl<'a> StreamingSession<'a> {
     ) -> Result<Self> {
         let sampling_ctx = generation::SamplingContext::new(options.seed);
         let config = options.to_gen_config();
+        let subtalker_cfg = options.subtalker;
 
         let (trailing_text_hidden, trailing_text_len, tts_pad_embed) =
             model.build_trailing_text(input_ids)?;
@@ -1878,6 +1887,7 @@ impl<'a> StreamingSession<'a> {
         Self::from_prefill(
             model,
             config,
+            subtalker_cfg,
             sampling_ctx,
             kv_caches,
             prefill_result,
@@ -1901,6 +1911,7 @@ impl<'a> StreamingSession<'a> {
     ) -> Result<Self> {
         let sampling_ctx = generation::SamplingContext::new(options.seed);
         let config = options.to_gen_config();
+        let subtalker_cfg = options.subtalker;
 
         let (trailing_text_hidden, trailing_text_len, tts_pad_embed) =
             model.build_trailing_text(input_ids)?;
@@ -1914,6 +1925,7 @@ impl<'a> StreamingSession<'a> {
         Self::from_prefill(
             model,
             config,
+            subtalker_cfg,
             sampling_ctx,
             kv_caches,
             prefill_result,
@@ -1932,6 +1944,7 @@ impl<'a> StreamingSession<'a> {
     fn from_prefill(
         model: &'a Qwen3TTS,
         config: generation::GenerationConfig,
+        subtalker_cfg: generation::SubtalkerSamplingConfig,
         mut sampling_ctx: generation::SamplingContext,
         kv_caches: Vec<AnyKVCache>,
         prefill_result: (Tensor, Tensor),
@@ -1989,6 +2002,7 @@ impl<'a> StreamingSession<'a> {
             token_count: 1,
             suppression_mask,
             cp_kv_caches,
+            subtalker_cfg,
         })
     }
 
@@ -2026,11 +2040,13 @@ impl<'a> StreamingSession<'a> {
                 .talker
                 .get_codec_embedding_from_tensor(&token_tensor)?;
 
-            // Generate 15 acoustic codes (stays on GPU)
-            let acoustic_codes_tensor = self.model.code_predictor.generate_acoustic_codes(
+            // Generate 15 acoustic codes with stochastic subtalker sampling (stays on GPU)
+            let acoustic_codes_tensor = self.model.code_predictor.generate_acoustic_codes_sampled(
                 &self.last_hidden,
                 &semantic_embed,
                 &mut self.cp_kv_caches,
+                &self.subtalker_cfg,
+                &mut self.sampling_ctx,
             )?;
 
             // Build frame on GPU, then transfer for frame_buffer
@@ -2150,6 +2166,8 @@ pub struct SynthesisOptions {
     pub min_new_tokens: usize,
     /// Random seed for deterministic generation. `None` = non-deterministic.
     pub seed: Option<u64>,
+    /// Acoustic residual codebook (`subtalker` / `CodePredictor`) sampling controls.
+    pub subtalker: SubtalkerSamplingConfig,
 }
 
 impl SynthesisOptions {
@@ -2179,6 +2197,7 @@ impl Default for SynthesisOptions {
             chunk_frames: 10, // ~800ms per chunk at 12.5 Hz
             min_new_tokens: 2,
             seed: None,
+            subtalker: SubtalkerSamplingConfig::default(),
         }
     }
 }
@@ -2311,6 +2330,7 @@ mod tests {
             chunk_frames: 5,
             min_new_tokens: 0,
             seed: Some(42),
+            subtalker: SubtalkerSamplingConfig::default(),
         };
         assert_eq!(options.max_length, 512);
         assert!((options.temperature - 0.5).abs() < 1e-6);

@@ -12,7 +12,7 @@ pub mod tts;
 
 pub use sampling::{
     apply_repetition_penalty, apply_repetition_penalty_with_mask, greedy_sample, sample,
-    GenerationConfig, SamplingContext,
+    sample_subtalker_step, GenerationConfig, SamplingContext, SubtalkerSamplingConfig,
 };
 
 pub use tts::{

@@ -9,12 +9,13 @@
 //! - 15 lm_heads (one per acoustic group)
 
 use anyhow::Result;
-use candle_core::{IndexOp, Module, Tensor, D};
+use candle_core::{IndexOp, Module, Tensor};
 use candle_nn::{embedding, linear_no_bias, rms_norm, Embedding, Linear, RmsNorm, VarBuilder};
 
 use super::config::Qwen3TTSConfig;
 use super::kv_cache::{AnyKVCache, KVCache, PreAllocKVCache};
 use super::transformer::{DecoderLayer, QuantizeSource, RoPEType, RotaryEmbedding};
+use crate::generation::{sample_subtalker_step, SamplingContext, SubtalkerSamplingConfig};
 use candle_core::DType;
 
 /// Code predictor configuration
@@ -147,6 +148,10 @@ pub struct CodePredictor {
     config: CodePredictorConfig,
     /// Cached causal mask for prefill (always 2×2, created once)
     prefill_mask: Tensor,
+    /// Pre-allocated `[1, vocab_size]` position indices (`1..=vocab_size`) for on-GPU multinomial sampling
+    sample_positions: Tensor,
+    /// Pre-allocated `[1, vocab_size]` sentinel (`vocab_size + 1`) for on-GPU multinomial sampling
+    sample_large: Tensor,
     /// Device (needed for PreAllocKVCache creation)
     device: candle_core::Device,
     /// Compute dtype (needed for PreAllocKVCache creation)
@@ -229,6 +234,9 @@ impl CodePredictor {
 
         let device = vb.device().clone();
         let dtype = vb.dtype();
+        let pos_vals: Vec<f32> = (0..config.vocab_size).map(|i| i as f32 + 1.0).collect();
+        let sample_positions = Tensor::new(pos_vals.as_slice(), &device)?.unsqueeze(0)?;
+        let sample_large = Tensor::new(&[config.vocab_size as f32 + 1.0], &device)?.unsqueeze(0)?;
 
         Ok(Self {
             codec_embeddings,
@@ -239,6 +247,8 @@ impl CodePredictor {
             rope,
             config,
             prefill_mask,
+            sample_positions,
+            sample_large,
             device,
             dtype,
         })
@@ -314,25 +324,38 @@ impl CodePredictor {
             .collect()
     }
 
-    /// Generate all 15 acoustic tokens autoregressively.
-    ///
-    /// Each acoustic code is predicted conditioned on the talker hidden state,
-    /// the semantic token embedding, and all previously generated acoustic codes.
-    /// Uses KV caching for sequential generation.
-    ///
-    /// # Arguments
-    /// * `talker_hidden` - Hidden state from talker model, shape `[batch, 1, hidden]`
-    /// * `semantic_embed` - Embedding of semantic token, shape `[batch, 1, hidden]`
-    /// * `cp_kv_caches` - Reusable KV caches (created via [`CodePredictor::new_kv_caches`]). Reset internally each call.
-    ///
-    /// # Returns
-    /// GPU tensor of shape `[num_acoustic]` containing the 15 acoustic code IDs.
-    /// Stays on device to avoid GPU→CPU sync; callers should use tensor ops directly.
+    /// Generate all 15 acoustic tokens autoregressively using greedy argmax (legacy/test path).
     pub fn generate_acoustic_codes(
         &self,
         talker_hidden: &Tensor,
         semantic_embed: &Tensor,
         cp_kv_caches: &mut [AnyKVCache],
+    ) -> Result<Tensor> {
+        let greedy = SubtalkerSamplingConfig {
+            dosample: false,
+            ..Default::default()
+        };
+        let mut dummy_ctx = SamplingContext::new(Some(0));
+        self.generate_acoustic_codes_sampled(
+            talker_hidden,
+            semantic_embed,
+            cp_kv_caches,
+            &greedy,
+            &mut dummy_ctx,
+        )
+    }
+
+    /// Generate all 15 acoustic tokens autoregressively with configurable stochastic subtalker
+    /// sampling (matching official Python `subtalker_dosample=True`, `temp=0.9`, `top_k=50`).
+    ///
+    /// Stays 100% on device with zero GPU→CPU syncs per acoustic group.
+    pub fn generate_acoustic_codes_sampled(
+        &self,
+        talker_hidden: &Tensor,
+        semantic_embed: &Tensor,
+        cp_kv_caches: &mut [AnyKVCache],
+        subtalker_cfg: &SubtalkerSamplingConfig,
+        sampling_ctx: &mut SamplingContext,
     ) -> Result<Tensor> {
         #[cfg(feature = "profiling")]
         let _span = tracing::info_span!("code_predictor_inner").entered();
@@ -377,13 +400,17 @@ impl CodePredictor {
         }
         hidden = self.norm.forward(&hidden)?;
 
-        // Step 2: Predict first acoustic code from last position
-        // Keep codes as GPU tensors to avoid per-step GPU→CPU syncs.
-        // Pre-allocate a single [num_acoustic] tensor and write each code into it
-        // to avoid Tensor::cat overhead on many small tensors.
+        // Step 2: Predict first acoustic code from last position (stays on GPU)
         let last_hidden = hidden.i((.., seq_len - 1..seq_len, ..))?;
-        let logits = self.lm_heads[0].forward(&last_hidden)?;
-        let first_code = logits.argmax(D::Minus1)?.flatten_all()?; // [1] tensor on GPU
+        let logits = self.lm_heads[0].forward(&last_hidden)?.squeeze(1)?;
+        let first_code = sample_subtalker_step(
+            &logits,
+            subtalker_cfg,
+            &self.sample_positions,
+            &self.sample_large,
+            sampling_ctx,
+        )?
+        .flatten_all()?; // [1] U32 tensor on GPU
 
         let mut all_codes = Tensor::zeros(num_acoustic, candle_core::DType::U32, device)?;
         let range = 0..1;
@@ -414,9 +441,16 @@ impl CodePredictor {
             }
             h = self.norm.forward(&h)?;
 
-            // Predict next code (stays on GPU)
-            let logits = self.lm_heads[group_idx].forward(&h)?;
-            let next_code = logits.argmax(D::Minus1)?.flatten_all()?; // [1] tensor on GPU
+            // Sample next acoustic code (stays on GPU)
+            let logits = self.lm_heads[group_idx].forward(&h)?.squeeze(1)?;
+            let next_code = sample_subtalker_step(
+                &logits,
+                subtalker_cfg,
+                &self.sample_positions,
+                &self.sample_large,
+                sampling_ctx,
+            )?
+            .flatten_all()?; // [1] U32 tensor on GPU
             let range = group_idx..group_idx + 1;
             all_codes = all_codes.slice_assign(&[range], &next_code)?;
             prev_code = next_code;

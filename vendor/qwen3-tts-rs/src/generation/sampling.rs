@@ -95,6 +95,80 @@ impl SamplingContext {
     }
 }
 
+/// Sampling configuration for the 15 acoustic residual codebooks predicted by
+/// [`CodePredictor`](crate::models::CodePredictor) (`subtalker`).
+///
+/// Matches official Qwen3-TTS Python defaults (`subtalker_dosample=True`,
+/// `subtalker_temperature=0.9`, `subtalker_top_k=50`, `subtalker_top_p=1.0`).
+/// Using stochastic sampling rather than greedy `argmax` preserves fine vocal texture
+/// (gravel, vocal fry, high-frequency air) encoded in residual RVQ codebooks 1..15.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SubtalkerSamplingConfig {
+    /// Enable stochastic sampling on acoustic codebooks 1..15 (`false` = legacy greedy argmax).
+    pub dosample: bool,
+    /// Softmax temperature for acoustic codebooks (`0.9` official default).
+    pub temperature: f64,
+    /// Top-k cutoff (`50` official default; `0` = disabled).
+    pub top_k: usize,
+    /// Nucleus top-p cutoff (`1.0` official default = disabled).
+    pub top_p: f64,
+}
+
+impl Default for SubtalkerSamplingConfig {
+    fn default() -> Self {
+        Self {
+            dosample: true,
+            temperature: 0.9,
+            top_k: 50,
+            top_p: 1.0,
+        }
+    }
+}
+
+/// Sample one acoustic codebook step `[batch, vocab]` -> `[batch]` U32 using pre-allocated
+/// device position tensors (zero host Vec allocation per step, 100% on-device).
+pub fn sample_subtalker_step(
+    logits_2d: &Tensor,
+    cfg: &SubtalkerSamplingConfig,
+    positions: &Tensor,
+    large: &Tensor,
+    ctx: &mut SamplingContext,
+) -> Result<Tensor> {
+    if !cfg.dosample || cfg.temperature < 0.01 {
+        return Ok(logits_2d.argmax(D::Minus1)?);
+    }
+
+    let logits = logits_2d.to_dtype(DType::F32)?;
+    let logits = if (cfg.temperature - 1.0).abs() > 1e-6 {
+        (logits / cfg.temperature)?
+    } else {
+        logits
+    };
+    let logits = if cfg.top_k > 0 {
+        top_k_filter(&logits, cfg.top_k)?
+    } else {
+        logits
+    };
+    let logits = if cfg.top_p < 1.0 && cfg.top_p > 0.0 {
+        top_p_filter(&logits, cfg.top_p)?
+    } else {
+        logits
+    };
+
+    let probs = candle_nn::ops::softmax_last_dim(&logits)?;
+    let (batch, _vocab) = probs.dims2()?;
+    let cumsum = probs.cumsum(1)?;
+
+    let uniform: Vec<f32> = (0..batch).map(|_| ctx.rand_f32()).collect();
+    let uniform = Tensor::new(uniform.as_slice(), probs.device())?.unsqueeze(1)?;
+    let mask = cumsum.ge(&uniform.broadcast_as(cumsum.shape())?)?;
+
+    let pos_b = positions.broadcast_as(probs.shape())?;
+    let large_b = large.broadcast_as(probs.shape())?;
+    let masked_positions = mask.where_cond(&pos_b, &large_b)?;
+    Ok(masked_positions.argmin(D::Minus1)?)
+}
+
 /// Configuration for autoregressive generation
 #[derive(Debug, Clone)]
 pub struct GenerationConfig {
