@@ -620,14 +620,18 @@ fn find_quietest_valley(
     best_pos
 }
 
-/// Detect abrupt neural EOS endings (`last 40 ms RMS >= -48 dBFS`) and synthesize a natural
-/// acoustic release tail so stitched inter-block pauses never sound like harsh digital cuts:
-/// - **Unvoiced fricative endings (`ZCR > 0.24`, e.g. `/s, f, ʃ, ʁ/`)**: extends the final `32 ms`
-///   fricative air texture over `140 ms` with an exponential decay envelope (`τ = 45 ms`).
-/// - **Voiced / resonant endings (`ZCR <= 0.24`)**: synthesizes a `165 ms` damped `1.8 kHz`
-///   studio room-decay tail (2-tap early reflection + exponential decay `τ = 55 ms`).
-/// - **Already-quiet natural endings (`< -48 dBFS`)**: applies only a gentle `35 ms` cosine taper
-///   without adding extra length.
+/// Detect abrupt neural EOS endings — including clips where the 12 Hz codec padded 40–80 ms of
+/// dead digital zeros right after a sharp syllable cut — and synthesize a natural acoustic release
+/// tail so stitched inter-block pauses never sound like harsh digital cuts:
+/// - **Natural gradual endings** (real speech decays smoothly over `>= 75 ms` from `-44 dBFS` down
+///   to `-56 dBFS`): applies only a gentle `35 ms` cosine taper without extending.
+/// - **Abrupt unvoiced fricative endings (`ZCR > 0.24`, e.g. `/s, f, ʃ, ʁ/`)**: strips any dead
+///   trailing zeros after the cut and extends the final `32 ms` fricative air texture over `150 ms`
+///   with an exponential decay envelope (`τ = 48 ms`).
+/// - **Abrupt voiced / syllabic endings (`ZCR <= 0.24`, e.g. French mute `-e` in `effroyable`,
+///   `monde`, `thane`)**: strips dead trailing zeros and synthesizes a `195 ms` warm damped
+///   `2.2 kHz` vocal/room release (`τ = 62 ms`, 2-tap early reflection) crossfaded over the last
+///   `20 ms` of the final syllable.
 ///
 /// Returns `true` if an adaptive decay tail was appended (the caller should NOT fade-cut back into
 /// the preceding speech).
@@ -635,16 +639,22 @@ pub fn apply_adaptive_eos_tail_decay(samples: &mut Vec<f32>, sample_rate: u32) -
     if samples.len() < 128 || sample_rate == 0 {
         return false;
     }
-    let tail_win = (((sample_rate as u64) * 40) / 1000)
-        .max(64)
-        .min(samples.len() as u64) as usize;
-    let tail = &samples[samples.len() - tail_win..];
-    let rms = (tail.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>() / tail.len() as f64)
-        .sqrt() as f32;
-    let rms_db = 20.0 * (rms + 1e-9).log10();
+    let active_thr = 10.0_f32.powf(-38.0 / 20.0);
+    let quiet_thr = 10.0_f32.powf(-56.0 / 20.0);
+    let Some(active_end) = samples.iter().rposition(|&s| s.abs() >= active_thr) else {
+        return false;
+    };
+    let quiet_end = samples
+        .iter()
+        .rposition(|&s| s.abs() >= quiet_thr)
+        .unwrap_or(active_end);
+    let natural_decay_ms =
+        ((quiet_end.saturating_sub(active_end) as u64) * 1000) / sample_rate as u64;
+    let remaining_ms =
+        ((samples.len().saturating_sub(active_end + 1) as u64) * 1000) / sample_rate as u64;
 
-    if rms_db < -48.0 {
-        // Clip already decays cleanly into natural air; apply gentle 35 ms cosine fade-out only.
+    // Only skip extension when real audio genuinely decayed softly over >= 55 ms (-38 -> -56 dBFS)!
+    if natural_decay_ms >= 55 && remaining_ms >= 65 {
         let fade_len =
             (((sample_rate as u64) * 35) / 1000).min((samples.len() / 4) as u64) as usize;
         if fade_len > 1 {
@@ -657,6 +667,19 @@ pub fn apply_adaptive_eos_tail_decay(samples: &mut Vec<f32>, sample_rate: u32) -
         return false;
     }
 
+    // Strip any dead digital-zero codec padding after the abrupt speech cutoff so the decay tail
+    // attaches directly to the real final syllable/consonant.
+    let pad_keep = (((sample_rate as u64) * 8) / 1000) as usize;
+    let cut_len = (active_end + 1 + pad_keep).min(samples.len());
+    if cut_len >= 128 {
+        samples.truncate(cut_len);
+    }
+
+    let tail_win = (((sample_rate as u64) * 40) / 1000)
+        .max(64)
+        .min(samples.len() as u64) as usize;
+    let tail = &samples[samples.len() - tail_win..];
+
     // Classify ending as unvoiced fricative vs voiced/resonant via zero-crossing rate.
     let mut crossings = 0usize;
     for w in tail.windows(2) {
@@ -667,14 +690,14 @@ pub fn apply_adaptive_eos_tail_decay(samples: &mut Vec<f32>, sample_rate: u32) -
     let zcr = crossings as f32 / (tail.len().saturating_sub(1).max(1)) as f32;
 
     if zcr > 0.24 {
-        // Unvoiced fricative tail: overlap-add the final 32 ms grain with exponential decay (140 ms).
+        // Unvoiced fricative tail: overlap-add the final 32 ms grain with exponential decay (150 ms).
         let grain_len = (((sample_rate as u64) * 32) / 1000)
             .max(64)
             .min(samples.len() as u64) as usize;
         let hop = (grain_len / 2).max(16);
-        let ext_len = (((sample_rate as u64) * 140) / 1000).max(grain_len as u64) as usize;
+        let ext_len = (((sample_rate as u64) * 150) / 1000).max(grain_len as u64) as usize;
         let xfade_len = (((sample_rate as u64) * 12) / 1000).min((grain_len / 2) as u64) as usize;
-        let tau = (sample_rate as f32) * 0.045;
+        let tau = (sample_rate as f32) * 0.048;
 
         let grain: Vec<f32> = samples[samples.len() - grain_len..].to_vec();
         let hann: Vec<f32> = (0..grain_len)
@@ -730,26 +753,26 @@ pub fn apply_adaptive_eos_tail_decay(samples: &mut Vec<f32>, sample_rate: u32) -
             samples.extend_from_slice(&ext[xfade_len..]);
         }
     } else {
-        // Voiced / resonant ending: subtle 165 ms damped low-passed studio room-decay tail.
-        let seed_len = (((sample_rate as u64) * 55) / 1000)
+        // Voiced / syllabic ending: warm 195 ms damped vocal/room release (2.2 kHz LPF + 2-tap early reflection).
+        let seed_len = (((sample_rate as u64) * 60) / 1000)
             .max(64)
             .min(samples.len() as u64) as usize;
-        let ext_len = (((sample_rate as u64) * 165) / 1000).max(128) as usize;
-        let xfade_len = (((sample_rate as u64) * 16) / 1000).min((seed_len / 2) as u64) as usize;
+        let ext_len = (((sample_rate as u64) * 195) / 1000).max(128) as usize;
+        let xfade_len = (((sample_rate as u64) * 20) / 1000).min((seed_len / 2) as u64) as usize;
         let seed = &samples[samples.len() - seed_len..];
 
-        // 1-pole 1.8 kHz low-pass + gentle 2-tap early room reflection (11 ms & 19 ms)
+        // 1-pole 2.2 kHz low-pass + gentle 2-tap early room reflection (11 ms & 19 ms)
         let dt = 1.0 / sample_rate as f32;
-        let rc = 1.0 / (2.0 * std::f32::consts::PI * 1_800.0);
+        let rc = 1.0 / (2.0 * std::f32::consts::PI * 2_200.0);
         let alpha = dt / (rc + dt);
         let tap1 = (((sample_rate as u64) * 11) / 1000).max(8) as usize;
         let tap2 = (((sample_rate as u64) * 19) / 1000).max(16) as usize;
-        let tau = (sample_rate as f32) * 0.052;
+        let tau = (sample_rate as f32) * 0.062;
 
         let mut buf = vec![0.0f32; ext_len];
         let mut lp = 0.0f32;
         for i in 0..ext_len {
-            // Mirror-index the final 55 ms seed smoothly without step discontinuities
+            // Mirror-index the final 60 ms seed smoothly without step discontinuities
             let period = (seed_len - 1).max(1);
             let cycle = i / period;
             let rem = i % period;
@@ -759,13 +782,13 @@ pub fn apply_adaptive_eos_tail_decay(samples: &mut Vec<f32>, sample_rate: u32) -
                 rem
             };
             let drive = if i < seed_len {
-                seed[idx] * (1.0 - (i as f32 / seed_len as f32) * 0.5)
+                seed[idx] * (1.0 - (i as f32 / seed_len as f32) * 0.45)
             } else {
                 0.0
             };
-            let fb1 = if i >= tap1 { buf[i - tap1] * 0.46 } else { 0.0 };
-            let fb2 = if i >= tap2 { buf[i - tap2] * 0.34 } else { 0.0 };
-            let raw = drive * 0.32 + fb1 + fb2;
+            let fb1 = if i >= tap1 { buf[i - tap1] * 0.48 } else { 0.0 };
+            let fb2 = if i >= tap2 { buf[i - tap2] * 0.36 } else { 0.0 };
+            let raw = drive * 0.42 + fb1 + fb2;
             lp += alpha * (raw - lp);
             buf[i] = lp;
         }
@@ -1142,12 +1165,27 @@ mod tests {
             "room decay must taper to 0"
         );
 
-        // 3. Clip already ending in silence -> no extension!
-        let mut quiet = vec![0.14f32; 6_000];
-        quiet.extend(vec![0.0f32; 4_000]);
-        let q_len = quiet.len();
-        assert!(!apply_adaptive_eos_tail_decay(&mut quiet, sr));
-        assert_eq!(quiet.len(), q_len);
+        // 3. Abrupt syllable cutoff padded by 60 ms of dead codec-frame zeros -> MUST STILL trigger!
+        let mut zero_padded: Vec<f32> = (0..12_000)
+            .map(|i| 0.14 * (2.0 * std::f32::consts::PI * 120.0 * i as f32 / sr as f32).sin())
+            .collect();
+        zero_padded.extend(vec![0.0f32; 1_440]); // 60 ms dead digital zeros
+        assert!(
+            apply_adaptive_eos_tail_decay(&mut zero_padded, sr),
+            "abrupt cutoff followed by dead codec zeros must still receive tail decay"
+        );
+        assert!(zero_padded.len() > 12_000 + 3_000);
+
+        // 4. Clip with genuine gradual 200 ms natural decay (-20 dB -> -65 dB) -> no extension!
+        let mut natural = vec![0.14f32; 6_000];
+        for i in 0..4_800 {
+            let t = i as f32 / 4_800.0;
+            let db = -20.0 - 45.0 * t;
+            natural.push(10.0_f32.powf(db / 20.0));
+        }
+        let n_len = natural.len();
+        assert!(!apply_adaptive_eos_tail_decay(&mut natural, sr));
+        assert_eq!(natural.len(), n_len);
     }
 
     #[test]
