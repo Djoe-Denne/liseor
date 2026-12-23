@@ -14,7 +14,7 @@ use candle_nn::{embedding, linear_no_bias, rms_norm, Embedding, Linear, RmsNorm,
 
 use super::config::Qwen3TTSConfig;
 use super::kv_cache::{AnyKVCache, KVCache, PreAllocKVCache};
-use super::transformer::{DecoderLayer, RoPEType, RotaryEmbedding};
+use super::transformer::{DecoderLayer, QuantizeSource, RoPEType, RotaryEmbedding};
 use candle_core::DType;
 
 /// Code predictor configuration
@@ -156,6 +156,15 @@ pub struct CodePredictor {
 impl CodePredictor {
     /// Create new code predictor
     pub fn new(config: CodePredictorConfig, vb: VarBuilder) -> Result<Self> {
+        Self::new_quantized(config, vb, None)
+    }
+
+    /// Create new code predictor with optional on-the-fly quantization on its 5 transformer layers
+    pub fn new_quantized(
+        config: CodePredictorConfig,
+        vb: VarBuilder,
+        quantize: Option<&QuantizeSource>,
+    ) -> Result<Self> {
         let layer_config = config.to_layer_config();
         let num_acoustic_groups = config.num_code_groups - 1;
         let codec_embed_dim = config.codec_embed_dim();
@@ -185,9 +194,11 @@ impl CodePredictor {
         // Create transformer layers
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for i in 0..config.num_hidden_layers {
-            layers.push(DecoderLayer::new(
+            let layer_qsrc = quantize.map(|q| q.pp(format!("model.layers.{}", i)));
+            layers.push(DecoderLayer::new_quantized(
                 &layer_config,
                 vb.pp(format!("model.layers.{}", i)),
+                layer_qsrc.as_ref(),
             )?);
         }
 

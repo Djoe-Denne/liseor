@@ -4,8 +4,78 @@
 //! and `DecoderLayer` — used by both `TalkerModel` and `CodePredictor`.
 
 use anyhow::Result;
-use candle_core::{Device, IndexOp, Module, Tensor, D};
+use candle_core::quantized::{GgmlDType, QMatMul, QTensor};
+use candle_core::{DType, Device, IndexOp, Module, Tensor, D};
 use candle_nn::{linear_no_bias, rms_norm, Linear, RmsNorm, VarBuilder};
+
+/// CPU-backed weight source for direct CPU → target-device on-the-fly quantization.
+///
+/// Reading each linear weight from a CPU `VarBuilder` and calling [`QTensor::quantize_onto`]
+/// quantizes tensor-by-tensor directly onto the target device without copying uncompressed
+/// BF16/F32 weight matrices onto GPU VRAM during load.
+#[derive(Clone)]
+pub struct QuantizeSource<'a> {
+    pub cpu_vb: VarBuilder<'a>,
+    pub dtype: GgmlDType,
+}
+
+impl<'a> QuantizeSource<'a> {
+    pub fn new(cpu_vb: VarBuilder<'a>, dtype: GgmlDType) -> Self {
+        Self { cpu_vb, dtype }
+    }
+
+    pub fn pp<S: ToString>(&self, s: S) -> Self {
+        Self {
+            cpu_vb: self.cpu_vb.pp(s),
+            dtype: self.dtype,
+        }
+    }
+}
+
+/// Dense or on-the-fly quantized linear projection (zero bias).
+///
+/// When quantized (`Q8_0` or `Q4K`), weights are compressed tensor-by-tensor at load time via
+/// `QTensor::quantize_onto` directly from CPU RAM onto the target device so peak VRAM never
+/// exceeds the compressed footprint.
+pub enum LinearLayer {
+    Dense(Linear),
+    Quantized(QMatMul),
+}
+
+impl LinearLayer {
+    pub fn load_no_bias(
+        in_dim: usize,
+        out_dim: usize,
+        vb: VarBuilder,
+        quantize: Option<&QuantizeSource>,
+    ) -> Result<Self> {
+        match quantize {
+            None => Ok(Self::Dense(linear_no_bias(in_dim, out_dim, vb)?)),
+            Some(qsrc) => {
+                let target_dev = vb.device();
+                let w_cpu = qsrc.cpu_vb.get((out_dim, in_dim), "weight")?;
+                let qt = QTensor::quantize_onto(&w_cpu, qsrc.dtype, target_dev)?;
+                drop(w_cpu);
+                Ok(Self::Quantized(QMatMul::from_qtensor(qt)?))
+            }
+        }
+    }
+
+    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Dense(l) => Ok(l.forward(x)?),
+            Self::Quantized(q) => {
+                let orig_dtype = x.dtype();
+                if orig_dtype == DType::F32 {
+                    Ok(q.forward(x)?)
+                } else {
+                    let x_f32 = x.to_dtype(DType::F32)?;
+                    Ok(q.forward(&x_f32)?.to_dtype(orig_dtype)?)
+                }
+            }
+        }
+    }
+}
 
 use super::fused_ops::FusedRmsNorm;
 
@@ -202,10 +272,10 @@ impl RoPEType {
 
 /// Multi-head attention with grouped-query attention and QK normalization
 pub struct Attention {
-    q_proj: Linear,
-    k_proj: Linear,
-    v_proj: Linear,
-    o_proj: Linear,
+    q_proj: LinearLayer,
+    k_proj: LinearLayer,
+    v_proj: LinearLayer,
+    o_proj: LinearLayer,
     q_norm: RmsNorm,
     k_norm: RmsNorm,
     num_heads: usize,
@@ -216,15 +286,48 @@ pub struct Attention {
 
 impl Attention {
     pub fn new(config: &Qwen3TTSConfig, vb: VarBuilder) -> Result<Self> {
+        Self::new_quantized(config, vb, None)
+    }
+
+    pub fn new_quantized(
+        config: &Qwen3TTSConfig,
+        vb: VarBuilder,
+        quantize: Option<&QuantizeSource>,
+    ) -> Result<Self> {
         let hidden_size = config.hidden_size;
         let num_heads = config.num_attention_heads;
         let num_kv_heads = config.num_kv_heads();
         let head_dim = config.head_dim();
 
-        let q_proj = linear_no_bias(hidden_size, num_heads * head_dim, vb.pp("q_proj"))?;
-        let k_proj = linear_no_bias(hidden_size, num_kv_heads * head_dim, vb.pp("k_proj"))?;
-        let v_proj = linear_no_bias(hidden_size, num_kv_heads * head_dim, vb.pp("v_proj"))?;
-        let o_proj = linear_no_bias(num_heads * head_dim, hidden_size, vb.pp("o_proj"))?;
+        let q_qsrc = quantize.map(|q| q.pp("q_proj"));
+        let k_qsrc = quantize.map(|q| q.pp("k_proj"));
+        let v_qsrc = quantize.map(|q| q.pp("v_proj"));
+        let o_qsrc = quantize.map(|q| q.pp("o_proj"));
+
+        let q_proj = LinearLayer::load_no_bias(
+            hidden_size,
+            num_heads * head_dim,
+            vb.pp("q_proj"),
+            q_qsrc.as_ref(),
+        )?;
+        let k_proj = LinearLayer::load_no_bias(
+            hidden_size,
+            num_kv_heads * head_dim,
+            vb.pp("k_proj"),
+            k_qsrc.as_ref(),
+        )?;
+        let v_proj = LinearLayer::load_no_bias(
+            hidden_size,
+            num_kv_heads * head_dim,
+            vb.pp("v_proj"),
+            v_qsrc.as_ref(),
+        )?;
+        let o_proj = LinearLayer::load_no_bias(
+            num_heads * head_dim,
+            hidden_size,
+            vb.pp("o_proj"),
+            o_qsrc.as_ref(),
+        )?;
 
         // QK normalization: RMSNorm applied per-head after projection
         let q_norm = rms_norm(head_dim, config.rms_norm_eps, vb.pp("q_norm"))?;
@@ -388,20 +491,47 @@ impl Attention {
 
 /// MLP block with SwiGLU activation
 pub struct MLP {
-    gate_proj: Linear,
-    up_proj: Linear,
-    down_proj: Linear,
+    gate_proj: LinearLayer,
+    up_proj: LinearLayer,
+    down_proj: LinearLayer,
 }
 
 impl MLP {
     pub fn new(config: &Qwen3TTSConfig, vb: VarBuilder) -> Result<Self> {
+        Self::new_quantized(config, vb, None)
+    }
+
+    pub fn new_quantized(
+        config: &Qwen3TTSConfig,
+        vb: VarBuilder,
+        quantize: Option<&QuantizeSource>,
+    ) -> Result<Self> {
         let hidden_size = config.hidden_size;
         let intermediate_size = config.intermediate_size;
 
+        let gate_qsrc = quantize.map(|q| q.pp("gate_proj"));
+        let up_qsrc = quantize.map(|q| q.pp("up_proj"));
+        let down_qsrc = quantize.map(|q| q.pp("down_proj"));
+
         Ok(Self {
-            gate_proj: linear_no_bias(hidden_size, intermediate_size, vb.pp("gate_proj"))?,
-            up_proj: linear_no_bias(hidden_size, intermediate_size, vb.pp("up_proj"))?,
-            down_proj: linear_no_bias(intermediate_size, hidden_size, vb.pp("down_proj"))?,
+            gate_proj: LinearLayer::load_no_bias(
+                hidden_size,
+                intermediate_size,
+                vb.pp("gate_proj"),
+                gate_qsrc.as_ref(),
+            )?,
+            up_proj: LinearLayer::load_no_bias(
+                hidden_size,
+                intermediate_size,
+                vb.pp("up_proj"),
+                up_qsrc.as_ref(),
+            )?,
+            down_proj: LinearLayer::load_no_bias(
+                intermediate_size,
+                hidden_size,
+                vb.pp("down_proj"),
+                down_qsrc.as_ref(),
+            )?,
         })
     }
 
@@ -409,7 +539,7 @@ impl MLP {
         let gate = self.gate_proj.forward(x)?;
         let gate = candle_nn::ops::silu(&gate)?;
         let up = self.up_proj.forward(x)?;
-        Ok(self.down_proj.forward(&(gate * up)?)?)
+        self.down_proj.forward(&(gate * up)?)
     }
 }
 
@@ -423,9 +553,19 @@ pub struct DecoderLayer {
 
 impl DecoderLayer {
     pub fn new(config: &Qwen3TTSConfig, vb: VarBuilder) -> Result<Self> {
+        Self::new_quantized(config, vb, None)
+    }
+
+    pub fn new_quantized(
+        config: &Qwen3TTSConfig,
+        vb: VarBuilder,
+        quantize: Option<&QuantizeSource>,
+    ) -> Result<Self> {
+        let attn_qsrc = quantize.map(|q| q.pp("self_attn"));
+        let mlp_qsrc = quantize.map(|q| q.pp("mlp"));
         Ok(Self {
-            self_attn: Attention::new(config, vb.pp("self_attn"))?,
-            mlp: MLP::new(config, vb.pp("mlp"))?,
+            self_attn: Attention::new_quantized(config, vb.pp("self_attn"), attn_qsrc.as_ref())?,
+            mlp: MLP::new_quantized(config, vb.pp("mlp"), mlp_qsrc.as_ref())?,
             input_layernorm: rms_norm(
                 config.hidden_size,
                 config.rms_norm_eps,
@@ -715,5 +855,49 @@ mod tests {
 
         // Should expand to [1, 8, 10, 16]
         assert_eq!(repeated.dims(), &[1, 8, 10, 16]);
+    }
+
+    #[test]
+    fn test_linear_layer_quantize_onto_q8_and_q4k() {
+        use std::collections::HashMap;
+        let device = Device::Cpu;
+        let (in_dim, out_dim) = (256usize, 32usize);
+        let w_data: Vec<f32> = (0..(out_dim * in_dim))
+            .map(|i| ((i % 97) as f32 - 48.0) * 0.01)
+            .collect();
+        let w = Tensor::from_vec(w_data, (out_dim, in_dim), &device).unwrap();
+        let mut tensors = HashMap::new();
+        tensors.insert("weight".to_string(), w);
+
+        let vb_dense = VarBuilder::from_tensors(tensors.clone(), DType::F32, &device);
+        let dense = LinearLayer::load_no_bias(in_dim, out_dim, vb_dense, None).unwrap();
+
+        let x_data: Vec<f32> = (0..(2 * in_dim))
+            .map(|i| ((i % 31) as f32 - 15.0) * 0.05)
+            .collect();
+        let x = Tensor::from_vec(x_data, (1, 2, in_dim), &device).unwrap();
+        let y_dense = dense.forward(&x).unwrap();
+
+        for (qdtype, max_mae) in [(GgmlDType::Q8_0, 0.03f32), (GgmlDType::Q4K, 0.20f32)] {
+            let vb_target = VarBuilder::from_tensors(HashMap::new(), DType::F32, &device);
+            let cpu_vb = VarBuilder::from_tensors(tensors.clone(), DType::F32, &Device::Cpu);
+            let qsrc = QuantizeSource::new(cpu_vb, qdtype);
+            let q_layer =
+                LinearLayer::load_no_bias(in_dim, out_dim, vb_target, Some(&qsrc)).unwrap();
+            let y_q = q_layer.forward(&x).unwrap();
+            assert_eq!(y_q.dims(), &[1, 2, out_dim]);
+            let mae = (&y_dense - &y_q)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .mean_all()
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap();
+            assert!(
+                mae < max_mae,
+                "{qdtype:?} MAE too high: {mae:.5} >= {max_mae}"
+            );
+        }
     }
 }

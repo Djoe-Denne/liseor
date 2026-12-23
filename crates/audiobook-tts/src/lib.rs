@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 pub use qwen3_tts::{
-    AudioBuffer, Language, ModelType, Qwen3TTS, SynthesisOptions, SynthesisTiming,
+    AudioBuffer, Language, ModelType, QuantizeMode, Qwen3TTS, SynthesisOptions, SynthesisTiming,
 };
 use serde::{Deserialize, Serialize};
 
@@ -150,8 +150,22 @@ impl SynthesizedClip {
 /// Shared loader converting a [`ModelSource`] + device string (`"auto"`, `"cuda"`, `"cpu"`)
 /// into an initialized [`Qwen3TTS`] instance.
 pub(crate) fn load_qwen3_model(source: &ModelSource, device_spec: &str) -> Result<Qwen3TTS> {
+    load_qwen3_model_quantized(source, device_spec, QuantizeMode::None)
+}
+
+pub(crate) fn load_qwen3_model_quantized(
+    source: &ModelSource,
+    device_spec: &str,
+    quantize: QuantizeMode,
+) -> Result<Qwen3TTS> {
     let device = qwen3_tts::parse_device(device_spec)?;
-    tracing::info!("Target device: {}", qwen3_tts::device_info(&device));
+    tracing::info!(
+        "Target device: {} (quantize={})",
+        qwen3_tts::device_info(&device),
+        quantize.as_str()
+    );
+    let free_before = qwen3_tts::cuda_memory_info(&device).map(|(f, _)| f);
+    let t0 = std::time::Instant::now();
 
     let model = match source {
         ModelSource::LocalDir {
@@ -160,13 +174,26 @@ pub(crate) fn load_qwen3_model(source: &ModelSource, device_spec: &str) -> Resul
         } => {
             let model_str = model_dir.to_string_lossy();
             let tok_str = tokenizer_dir.as_ref().map(|p| p.to_string_lossy());
-            Qwen3TTS::from_pretrained_with_tokenizer(&model_str, tok_str.as_deref(), device)?
+            Qwen3TTS::from_pretrained_quantized(&model_str, tok_str.as_deref(), device, quantize)?
         }
         ModelSource::HuggingFace { repo_id } => {
             #[cfg(feature = "hub")]
             {
                 let paths = qwen3_tts::ModelPaths::download(Some(repo_id))?;
-                Qwen3TTS::from_paths(&paths, device)?
+                if quantize != QuantizeMode::None {
+                    let dir = paths
+                        .model_weights
+                        .parent()
+                        .context("Downloaded model path has no parent directory")?;
+                    Qwen3TTS::from_pretrained_quantized(
+                        &dir.to_string_lossy(),
+                        None,
+                        device,
+                        quantize,
+                    )?
+                } else {
+                    Qwen3TTS::from_paths(&paths, device)?
+                }
             }
             #[cfg(not(feature = "hub"))]
             {
@@ -178,8 +205,14 @@ pub(crate) fn load_qwen3_model(source: &ModelSource, device_spec: &str) -> Resul
         }
     };
     if let Some((free_b, total_b)) = qwen3_tts::cuda_memory_info(model.device()) {
-        tracing::info!(
-            "CUDA VRAM after load: free={:.2} GiB / total={:.2} GiB",
+        let delta_mb = free_before
+            .map(|fb| (fb as i64 - free_b as i64) as f64 / (1024.0 * 1024.0))
+            .unwrap_or(0.0);
+        println!(
+            "Qwen3-TTS loaded (quantize={}) in {:.2}s | VRAM delta={:+.0} MiB (free={:.2} / {:.2} GiB)",
+            quantize.as_str(),
+            t0.elapsed().as_secs_f64(),
+            delta_mb,
             free_b as f64 / (1024.0 * 1024.0 * 1024.0),
             total_b as f64 / (1024.0 * 1024.0 * 1024.0)
         );

@@ -6,12 +6,12 @@ use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use qwen3_tts::{AudioBuffer, Language, Qwen3TTS, VoiceClonePrompt};
+use qwen3_tts::{AudioBuffer, Language, QuantizeMode, Qwen3TTS, VoiceClonePrompt};
 
 use crate::emotion::EmotionBucket;
 use crate::postprocess::time_scale_wsola;
 use crate::voice_registry::{PersonaVoiceSpec, VoiceLibrary};
-use crate::{load_qwen3_model, ModelSource, SynthesisConfig, SynthesizedClip};
+use crate::{load_qwen3_model_quantized, ModelSource, SynthesisConfig, SynthesizedClip};
 
 /// Default HuggingFace repo ID for 1.7B Base (voice cloning).
 pub const DEFAULT_VOICE_CLONE_MODEL_ID: &str = "Qwen/Qwen3-TTS-12Hz-1.7B-Base";
@@ -47,7 +47,16 @@ pub struct VoiceCloneEngine {
 impl VoiceCloneEngine {
     /// Load a `Base` checkpoint (with ECAPA-TDNN speaker encoder) from disk or HuggingFace Hub.
     pub fn load(source: &ModelSource, device_spec: &str) -> Result<Self> {
-        let model = load_qwen3_model(source, device_spec)?;
+        Self::load_quantized(source, device_spec, QuantizeMode::None)
+    }
+
+    /// Load a `Base` checkpoint with optional on-the-fly quantization (`Q8_0` / `Q4K`).
+    pub fn load_quantized(
+        source: &ModelSource,
+        device_spec: &str,
+        quantize: QuantizeMode,
+    ) -> Result<Self> {
+        let model = load_qwen3_model_quantized(source, device_spec, quantize)?;
         if !model.supports_voice_cloning() {
             anyhow::bail!(
                 "VoiceCloneEngine requires a Base checkpoint with a speaker encoder (e.g. '{}').",

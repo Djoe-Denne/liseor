@@ -53,7 +53,7 @@ use audiobook_prosody::{
     load_wav_mono_f32, summarize_word_span, ChapterProsodyReport, ProsodyConfig,
 };
 use audiobook_tts::{
-    EmotionBucket, ModelSource, PersonaVoiceSpec, VoiceAnchorClip, VoiceCloneEngine,
+    EmotionBucket, ModelSource, PersonaVoiceSpec, QuantizeMode, VoiceAnchorClip, VoiceCloneEngine,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
@@ -412,6 +412,10 @@ struct RenderCmd {
     #[arg(long, default_value = "cuda")]
     device: String,
 
+    /// On-the-fly weight quantization for local Qwen3-TTS (`none`, `q8`, `q4`).
+    #[arg(long, default_value = "none")]
+    quantize: String,
+
     /// Reuse cached per-block WAVs when present.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     resume: bool,
@@ -547,6 +551,10 @@ struct ChapterCmd {
     #[arg(long, default_value = "cuda")]
     device: String,
 
+    /// On-the-fly weight quantization for local Qwen3-TTS (`none`, `q8`, `q4`).
+    #[arg(long, default_value = "none")]
+    quantize: String,
+
     /// Reuse existing stage checkpoints in `--out-dir` when present.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     resume: bool,
@@ -678,6 +686,10 @@ struct BookCmd {
     /// Execution device (`cuda` or `cpu`).
     #[arg(long, default_value = "cuda")]
     device: String,
+
+    /// On-the-fly weight quantization for local Qwen3-TTS (`none`, `q8`, `q4`).
+    #[arg(long, default_value = "none")]
+    quantize: String,
 
     /// Reuse completed checkpoints across chapters.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -1313,12 +1325,18 @@ fn run_render(cmd: &RenderCmd) -> Result<()> {
             default_temperature: 0.75,
             anchors,
         };
+        let quantize: QuantizeMode = cmd.quantize.parse()?;
         println!(
-            "  Local Engine A (Qwen3-TTS Base ICL, {} anchors, device={})...",
+            "  Local Engine A (Qwen3-TTS Base ICL, {} anchors, device={}, quantize={})...",
             narrator.anchors.len(),
-            cmd.device
+            cmd.device,
+            quantize.as_str()
         );
-        let mut engine = VoiceCloneEngine::load(&ModelSource::local(model_dir), &cmd.device)?;
+        let mut engine = VoiceCloneEngine::load_quantized(
+            &ModelSource::local(model_dir),
+            &cmd.device,
+            quantize,
+        )?;
         let manifest = render_single_narrator_clone(
             &blocks,
             &narrator,
@@ -1521,6 +1539,7 @@ fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
         lora_inline_tags: cmd.lora_inline_tags,
         audio_arousal_weight: cmd.audio_arousal_weight,
         device: cmd.device.clone(),
+        quantize: cmd.quantize.clone(),
         resume: cmd.resume,
     })?;
 
@@ -1769,6 +1788,7 @@ fn run_book(cmd: &BookCmd) -> Result<()> {
             lora_inline_tags: false,
             audio_arousal_weight: 1.0,
             device: cmd.device.clone(),
+            quantize: cmd.quantize.clone(),
             resume: cmd.resume,
             force: false,
         })?;

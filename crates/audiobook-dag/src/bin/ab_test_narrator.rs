@@ -21,7 +21,7 @@ use audiobook_dag::{
 };
 use audiobook_prosody::{ensure_rhythm_baseline, summarize_word_span, ChapterProsodyReport};
 use audiobook_tts::{
-    EmotionBucket, ModelSource, PersonaVoiceSpec, VoiceAnchorClip, VoiceCloneEngine,
+    EmotionBucket, ModelSource, PersonaVoiceSpec, QuantizeMode, VoiceAnchorClip, VoiceCloneEngine,
 };
 use clap::Parser;
 
@@ -158,7 +158,11 @@ struct Cli {
     #[arg(long, default_value = "cuda")]
     device: String,
 
-    #[arg(long, default_value_t = true)]
+    /// On-the-fly weight quantization for local Qwen3-TTS (`none`, `q8`, `q4`).
+    #[arg(long, default_value = "none")]
+    quantize: String,
+
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     resume: bool,
 }
 
@@ -411,12 +415,18 @@ fn main() -> Result<()> {
             anchors,
         };
 
+        let quantize: QuantizeMode = cli.quantize.parse()?;
         println!(
-            "=== Engine A: Qwen3-TTS-12Hz-1.7B-Base ICL ({} emotion anchors, device={}) ===",
+            "=== Engine A: Qwen3-TTS-12Hz-1.7B-Base ICL ({} emotion anchors, device={}, quantize={}) ===",
             narrator.anchors.len(),
-            cli.device
+            cli.device,
+            quantize.as_str()
         );
-        let mut engine = VoiceCloneEngine::load(&ModelSource::local(model_dir), &cli.device)?;
+        let mut engine = VoiceCloneEngine::load_quantized(
+            &ModelSource::local(model_dir),
+            &cli.device,
+            quantize,
+        )?;
         let man_a = render_single_narrator_clone(
             &blocks,
             &narrator,

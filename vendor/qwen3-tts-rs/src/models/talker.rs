@@ -17,6 +17,7 @@
 //! - Codec BOS: `[codec_pad, codec_bos]`
 
 use anyhow::Result;
+use candle_core::quantized::GgmlDType;
 use candle_core::{DType, Device, IndexOp, Module, Tensor};
 use candle_nn::{embedding, linear_no_bias, rms_norm, Embedding, Linear, RmsNorm, VarBuilder};
 use std::collections::HashMap;
@@ -24,7 +25,7 @@ use std::str::FromStr;
 
 use super::config::Qwen3TTSConfig;
 use super::kv_cache::{AnyKVCache, KVCache, PreAllocKVCache};
-use super::transformer::{DecoderLayer, MRoPE, RoPEType, RotaryEmbedding};
+use super::transformer::{DecoderLayer, MRoPE, QuantizeSource, RoPEType, RotaryEmbedding};
 
 /// ChatML special token IDs
 pub mod special_tokens {
@@ -377,16 +378,39 @@ impl TalkerModel {
         device: &Device,
         dtype: DType,
     ) -> Result<Self> {
+        Self::from_weights_with_config_dtype_quantized(weights, config, device, dtype, None)
+    }
+
+    /// Load model with optional on-the-fly quantization (`Q8_0`/`Q4K`) on all 28 transformer layers
+    /// and CPU residency for the 622 MB `text_embedding` table (zero quality loss, `-622 MB` VRAM).
+    pub fn from_weights_with_config_dtype_quantized(
+        weights: &HashMap<String, Tensor>,
+        config: TalkerConfig,
+        device: &Device,
+        dtype: DType,
+        quantize: Option<GgmlDType>,
+    ) -> Result<Self> {
         let vb = VarBuilder::from_tensors(weights.clone(), dtype, device);
         let talker = vb.pp("talker");
         let model = talker.pp("model");
         let layer_config = config.to_layer_config();
 
-        let text_embedding = embedding(
-            config.text_vocab_size,
-            config.text_embed_dim,
-            model.pp("text_embedding"),
-        )?;
+        // When quantized mode is active on GPU, keep the huge `[151936, 2048]` text_embedding table
+        // on CPU (`0 MB` VRAM, ~0.05 ms lookup at prefill only, zero precision loss).
+        let text_embedding = if quantize.is_some() && !device.is_cpu() {
+            let mut emb_map = HashMap::new();
+            if let Some(t) = weights.get("talker.model.text_embedding.weight") {
+                emb_map.insert("weight".to_string(), t.clone());
+            }
+            let cpu_vb = VarBuilder::from_tensors(emb_map, dtype, &Device::Cpu);
+            embedding(config.text_vocab_size, config.text_embed_dim, cpu_vb)?
+        } else {
+            embedding(
+                config.text_vocab_size,
+                config.text_embed_dim,
+                model.pp("text_embedding"),
+            )?
+        };
         let text_projection = TextProjection::new(&config, talker.pp("text_projection"))?;
         let codec_embedding = embedding(
             config.codec_vocab_size,
@@ -400,8 +424,20 @@ impl TalkerModel {
             talker.pp("codec_head"),
         )?;
 
+        let qsrc_model = quantize.map(|qdtype| {
+            let cpu_vb = VarBuilder::from_tensors(weights.clone(), DType::F32, &Device::Cpu);
+            QuantizeSource::new(cpu_vb.pp("talker").pp("model"), qdtype)
+        });
+
         let layers = (0..config.num_hidden_layers)
-            .map(|i| DecoderLayer::new(&layer_config, model.pp(format!("layers.{}", i))))
+            .map(|i| {
+                let layer_qsrc = qsrc_model.as_ref().map(|q| q.pp(format!("layers.{}", i)));
+                DecoderLayer::new_quantized(
+                    &layer_config,
+                    model.pp(format!("layers.{}", i)),
+                    layer_qsrc.as_ref(),
+                )
+            })
             .collect::<Result<Vec<_>>>()?;
 
         // RoPE - use MRoPE if mrope_section is configured
@@ -756,13 +792,29 @@ impl TalkerModel {
         Ok((hidden, logits))
     }
 
+    /// Device-agnostic `text_embedding` lookup supporting CPU-offloaded embedding tables.
+    fn lookup_text_embedding(&self, ids: &Tensor) -> Result<Tensor> {
+        let emb_dev = self.text_embedding.embeddings().device();
+        let ids_on_dev = if ids.device().same_device(emb_dev) {
+            ids.clone()
+        } else {
+            ids.to_device(emb_dev)?
+        };
+        let out = self.text_embedding.forward(&ids_on_dev)?;
+        if out.device().same_device(&self.device) {
+            Ok(out)
+        } else {
+            Ok(out.to_device(&self.device)?)
+        }
+    }
+
     /// Build the role prefix embeddings: text_proj([im_start, assistant, newline]).
     ///
     /// Returns a `[1, 3, hidden_size]` tensor used at the start of every prefill variant.
     fn build_role_prefix(&self) -> Result<Tensor> {
         use special_tokens::*;
         let role_prefix_ids = Tensor::new(&[IM_START, ASSISTANT, NEWLINE], &self.device)?;
-        let role_prefix_embed = self.text_embedding.forward(&role_prefix_ids)?;
+        let role_prefix_embed = self.lookup_text_embedding(&role_prefix_ids)?;
         let role_prefix_embed = role_prefix_embed.unsqueeze(0)?;
         self.text_projection.forward(&role_prefix_embed)
     }
@@ -774,11 +826,11 @@ impl TalkerModel {
     fn build_tts_pad_bos(&self, pad_count: usize) -> Result<Tensor> {
         use tts_tokens::*;
         let tts_pad_id = Tensor::new(&[TTS_PAD], &self.device)?;
-        let tts_pad_embed = self.text_embedding.forward(&tts_pad_id)?.unsqueeze(0)?;
+        let tts_pad_embed = self.lookup_text_embedding(&tts_pad_id)?.unsqueeze(0)?;
         let tts_pad_proj = self.text_projection.forward(&tts_pad_embed)?;
 
         let tts_bos_id = Tensor::new(&[TTS_BOS], &self.device)?;
-        let tts_bos_embed = self.text_embedding.forward(&tts_bos_id)?.unsqueeze(0)?;
+        let tts_bos_embed = self.lookup_text_embedding(&tts_bos_id)?.unsqueeze(0)?;
         let tts_bos_proj = self.text_projection.forward(&tts_bos_embed)?;
 
         let tts_pad_expanded =
@@ -798,7 +850,7 @@ impl TalkerModel {
             return Ok(None);
         }
         let first_text_id = Tensor::new(&[text_tokens[0]], &self.device)?;
-        let first_text_embed = self.text_embedding.forward(&first_text_id)?.unsqueeze(0)?;
+        let first_text_embed = self.lookup_text_embedding(&first_text_id)?.unsqueeze(0)?;
         let first_text_proj = self.text_projection.forward(&first_text_embed)?;
         Ok(Some(first_text_proj.add(codec_bos_embed)?))
     }
@@ -809,7 +861,7 @@ impl TalkerModel {
     /// This is a low-level method for reference validation; prefer the
     /// mode-specific prefill methods for actual generation.
     pub fn forward(&self, input_ids: &Tensor) -> Result<Tensor> {
-        let embed = self.text_embedding.forward(input_ids)?;
+        let embed = self.lookup_text_embedding(input_ids)?;
         let projected = self.text_projection.forward(&embed)?;
 
         let seq_len = projected.dim(1)?;
@@ -833,7 +885,7 @@ impl TalkerModel {
         input_ids: &Tensor,
         kv_caches: &mut [AnyKVCache],
     ) -> Result<(Tensor, Tensor)> {
-        let embed = self.text_embedding.forward(input_ids)?;
+        let embed = self.lookup_text_embedding(input_ids)?;
         let projected = self.text_projection.forward(&embed)?;
         self.run_prefill_layers(projected, kv_caches)
     }
@@ -866,7 +918,7 @@ impl TalkerModel {
     /// Returns a `[1, 1, hidden_size]` tensor.
     fn get_projected_special_embed(&self, token_id: u32) -> Result<Tensor> {
         let id = Tensor::new(&[token_id], &self.device)?;
-        let embed = self.text_embedding.forward(&id)?.unsqueeze(0)?;
+        let embed = self.lookup_text_embedding(&id)?.unsqueeze(0)?;
         self.text_projection.forward(&embed)
     }
 
@@ -899,7 +951,7 @@ impl TalkerModel {
         }
 
         let ids_tensor = Tensor::new(token_ids, &self.device)?;
-        let embeds = self.text_embedding.forward(&ids_tensor)?;
+        let embeds = self.lookup_text_embedding(&ids_tensor)?;
         let embeds = embeds.unsqueeze(0)?; // [1, seq_len, text_embed_dim]
         self.text_projection.forward(&embeds)
     }

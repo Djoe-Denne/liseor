@@ -146,6 +146,50 @@ pub struct SynthesisTiming {
     pub decode_ms: f64,
 }
 
+/// On-the-fly weight quantization mode for Talker & CodePredictor transformer linear layers.
+///
+/// Audio codec layers (`Decoder12Hz`, `Encoder12Hz`, `SpeakerEncoder`) always remain full precision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QuantizeMode {
+    /// Full native precision (`BF16` on CUDA, `F32` on CPU).
+    #[default]
+    None,
+    /// On-the-fly 8-bit `Q8_0` quantization + CPU `text_embedding` offload (~2.3 GiB VRAM on 1.7B).
+    Q8_0,
+    /// On-the-fly 4-bit `Q4_K` quantization + CPU `text_embedding` offload (~1.8 GiB VRAM on 1.7B).
+    Q4K,
+}
+
+impl QuantizeMode {
+    pub fn ggml_dtype(self) -> Option<candle_core::quantized::GgmlDType> {
+        match self {
+            Self::None => None,
+            Self::Q8_0 => Some(candle_core::quantized::GgmlDType::Q8_0),
+            Self::Q4K => Some(candle_core::quantized::GgmlDType::Q4K),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Q8_0 => "q8",
+            Self::Q4K => "q4",
+        }
+    }
+}
+
+impl std::str::FromStr for QuantizeMode {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_lowercase().as_str() {
+            "none" | "bf16" | "fp16" | "f32" | "off" => Ok(Self::None),
+            "q8" | "q8_0" | "int8" => Ok(Self::Q8_0),
+            "q4" | "q4k" | "q4_k" | "int4" => Ok(Self::Q4K),
+            other => anyhow::bail!("Unknown quantize mode '{other}' (expected: none, q8, q4)"),
+        }
+    }
+}
+
 /// Main TTS interface using proper autoregressive pipeline.
 ///
 /// Supports all 5 Qwen3-TTS model variants. Use [`model_type()`](Self::model_type)
@@ -194,7 +238,26 @@ impl Qwen3TTS {
         tokenizer_id: Option<&str>,
         device: Device,
     ) -> Result<Self> {
-        tracing::info!("Loading Qwen3-TTS from: {}", model_id);
+        Self::from_pretrained_quantized(model_id, tokenizer_id, device, QuantizeMode::None)
+    }
+
+    /// Load a model with explicit tokenizer source and optional on-the-fly quantization (`Q8_0`/`Q4K`).
+    ///
+    /// When `quantize != QuantizeMode::None`, `model.safetensors` is loaded on CPU first so GPU VRAM
+    /// never spikes to BF16 size; each transformer linear projection is compressed tensor-by-tensor
+    /// into `QTensor` and `text_embedding` stays on CPU while the 12Hz audio codec remains full F32.
+    pub fn from_pretrained_quantized(
+        model_id: &str,
+        tokenizer_id: Option<&str>,
+        device: Device,
+        quantize: QuantizeMode,
+    ) -> Result<Self> {
+        let t_load = Instant::now();
+        tracing::info!(
+            "Loading Qwen3-TTS from: {} (quantize={})",
+            model_id,
+            quantize.as_str()
+        );
         tracing::info!("Compute dtype: {:?}", compute_dtype_for_device(&device));
 
         // Try to parse config.json for auto-detection
@@ -221,7 +284,7 @@ impl Qwen3TTS {
         let tok_source = tokenizer_id.unwrap_or(model_id);
         let text_tokenizer = tokenizer::TextTokenizer::from_pretrained(tok_source)?;
 
-        // Load model weights
+        // Load model weights (on CPU first when quantizing so GPU never sees uncompressed BF16 peak!)
         let model_path = Path::new(model_id).join("model.safetensors");
         if !model_path.exists() {
             anyhow::bail!(
@@ -229,9 +292,14 @@ impl Qwen3TTS {
                 model_path.display()
             );
         }
-        let weights = Self::load_weights(&model_path, &device)?;
+        let load_dev = if quantize != QuantizeMode::None {
+            Device::Cpu
+        } else {
+            device.clone()
+        };
+        let weights = Self::load_weights(&model_path, &load_dev)?;
 
-        // Load speech tokenizer for decoder
+        // Load speech tokenizer for decoder (always full precision directly on target device)
         let st_path = Path::new(model_id).join("speech_tokenizer/model.safetensors");
         let st_weights = if st_path.exists() {
             Self::load_weights(&st_path, &device)?
@@ -251,16 +319,22 @@ impl Qwen3TTS {
             }
         };
 
-        let model = Self::build_from_components(
+        let model = Self::build_from_components_quantized(
             &weights,
             &st_weights,
             text_tokenizer,
             parsed_config.as_ref(),
             &device,
+            quantize,
         )?;
         drop(weights);
         drop(st_weights);
         trim_cuda_mempool(&device);
+        tracing::info!(
+            "Qwen3-TTS ready (quantize={}) in {:.2}s",
+            quantize.as_str(),
+            t_load.elapsed().as_secs_f64()
+        );
         Ok(model)
     }
 
@@ -340,7 +414,26 @@ impl Qwen3TTS {
         parsed_config: Option<&ParsedModelConfig>,
         device: &Device,
     ) -> Result<Self> {
+        Self::build_from_components_quantized(
+            model_weights,
+            decoder_weights,
+            text_tokenizer,
+            parsed_config,
+            device,
+            QuantizeMode::None,
+        )
+    }
+
+    fn build_from_components_quantized(
+        model_weights: &HashMap<String, Tensor>,
+        decoder_weights: &HashMap<String, Tensor>,
+        text_tokenizer: tokenizer::TextTokenizer,
+        parsed_config: Option<&ParsedModelConfig>,
+        device: &Device,
+        quantize: QuantizeMode,
+    ) -> Result<Self> {
         let compute_dtype = compute_dtype_for_device(device);
+        let qdtype = quantize.ggml_dtype();
 
         // Build TalkerModel
         let talker_config = if let Some(cfg) = parsed_config {
@@ -348,11 +441,12 @@ impl Qwen3TTS {
         } else {
             Self::detect_talker_config(model_weights)?
         };
-        let talker = TalkerModel::from_weights_with_config_dtype(
+        let talker = TalkerModel::from_weights_with_config_dtype_quantized(
             model_weights,
             talker_config,
             device,
             compute_dtype,
+            qdtype,
         )?;
 
         // Build CodePredictor
@@ -370,8 +464,13 @@ impl Qwen3TTS {
             }
         };
         let cp_weights = Self::filter_weights(model_weights, "talker.code_predictor.");
+        let cp_qsrc = qdtype.map(|qd| {
+            let cpu_vb =
+                candle_nn::VarBuilder::from_tensors(cp_weights.clone(), DType::F32, &Device::Cpu);
+            models::transformer::QuantizeSource::new(cpu_vb, qd)
+        });
         let cp_vb = candle_nn::VarBuilder::from_tensors(cp_weights, compute_dtype, device);
-        let code_predictor = CodePredictor::new(cp_config, cp_vb)?;
+        let code_predictor = CodePredictor::new_quantized(cp_config, cp_vb, cp_qsrc.as_ref())?;
 
         // Decoder (always F32 — convolutional, no attention)
         let decoder = Decoder12Hz::from_weights(decoder_weights, Default::default())?;

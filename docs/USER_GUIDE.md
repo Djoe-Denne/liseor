@@ -2,14 +2,14 @@
 
 This guide walks through installing prerequisites, downloading external models, preparing Triple-Source chapter inputs, and running **Liseor** either via the unified `liseor chapter` command or manually stage by stage.
 
-> **Status:** Liseor is a **Work in Progress (WIP)**. Stages 0–5 are stitched into `liseor`, and `examples/wotw_ch02/` + `scripts/run_wotw_ch02_oneshot.py` provide a reproducible Public Domain one-shot test; EPUB splitting and `.m4b` packaging remain manual steps.
+> **Status:** Liseor is a **Work in Progress (WIP)**. Stages 0–5, DRM-free EPUB chapter extraction (`liseor ingest-epub`), whole-book orchestration (`liseor book`), `.m4b` packaging (`liseor package-m4b`), and on-the-fly low-VRAM quantization (`--quantize q8|q4`) are stitched into `liseor`, and `examples/wotw_ch02/` + `scripts/run_wotw_ch02_oneshot.py` provide a reproducible Public Domain one-shot test.
 
 ---
 
 ## 1. Prerequisites
 
 ### Hardware
-- **GPU (recommended for local TTS & LaBSE):** NVIDIA CUDA GPU with at least **8–12 GiB free VRAM** (tested on RTX 3090 24 GiB; local `Qwen3-TTS-12Hz-1.7B-Base` uses ~5–6 GiB peak VRAM).
+- **GPU (recommended for local TTS & LaBSE):** NVIDIA CUDA GPU with at least **8–12 GiB free VRAM** for full BF16 rendering (`Qwen3-TTS-12Hz-1.7B-Base` uses `~5.5–6.0 GiB` peak VRAM). When sharing a busy GPU (`~4.5–5.5 GiB` free), pass **`--quantize q8`** to run in **`+3.68 GiB`** real VRAM (see [Low-VRAM Quantization](#low-vram-quantization---quantize-q8q4)).
 - **CPU / RAM:** Multi-core CPU with 16+ GiB RAM (32–64 GiB comfortable for whole-book processing). CPU-only mode works for all alignment/DAG/arbitration stages, though autoregressive Qwen3-TTS rendering on CPU is very slow.
 
 ### Software
@@ -135,6 +135,7 @@ $env:ORT_DYLIB_PATH = (Resolve-Path '.\target\release\onnxruntime.dll').Path
 **Useful workflow flags on `liseor chapter`:**
 - `--stop-after blocks`: Runs Stages 1–4 + Classic ML micro-pause injection and writes `blocks.json` without loading Qwen3-TTS (`0` TTS synthesis). Inspect `blocks.json`, then re-run without `--stop-after` to synthesize audio immediately from cached checkpoints.
 - `--start-node 24 --end-node 27`: Render only a short scene preview before committing to a full chapter.
+- `--quantize <none|q8|q4>`: On-the-fly weight quantization for local `Qwen3-TTS` (`none` = default BF16; `q8` = `+3.68 GiB` real VRAM via `Q8_0` transformer layers + CPU `text_embedding` offload while keeping the 12 Hz audio codec in full F32; `q4` = smallest footprint). Available on `liseor render`, `liseor chapter`, `liseor book`, and `ab-test-narrator`.
 - `--ml-micropauses=false`: Disable the embedded Classic ML French micro-pause predictor for A/B comparison.
 - `--force`: Recompute every stage even if checkpoint JSON files already exist in `--out-dir`.
 - `--gemini-tts-model gemini-3.8-flash-tts --env-file .env.local`: Optionally render a Cloud Gemini TTS studio reference WAV alongside (or instead of) local Qwen3-TTS.
@@ -223,6 +224,16 @@ You can open and hand-edit `work\cast_bible\cast_vocal_sheets.json` before runni
   --out-dir work\ch02_render
 ```
 
+#### Low-VRAM Quantization (`--quantize q8|q4`)
+
+When your GPU is shared with other workloads (`< 6 GiB` free VRAM), pass `--quantize q8` (or `--quantize q4`) to `liseor render`, `liseor chapter`, `liseor book`, or `ab-test-narrator`:
+
+- **How it works:** Loads `model.safetensors` on CPU RAM first, quantizes the 28 Talker + 5 CodePredictor transformer linear projections tensor-by-tensor directly onto CUDA (`QTensor::quantize_onto`), keeps the 622 MB `text_embedding` table on CPU, and preserves the entire 12 Hz audio decoder/encoder in full F32 precision.
+- **Measured trade-off (empirically verified on Chapter 2):**
+  - **VRAM & speed:** `+3.68 GiB` real VRAM (`RTF ~0.87–1.00`, virtually identical throughput to BF16).
+  - **Audio quality:** Identical vocal timbre, spectral balance, and `-76 dB` studio noise floor (thanks to the intact F32 codec).
+  - **Acting expressiveness:** Mild reduction in emotion/acting tag dynamic range on high-drama dialogue shifts (e.g., softer pitch excursion on `tense`/`fear` blocks). Use `--quantize q8` for low-VRAM development, regression checks, and A/B testing; switch back to `--quantize none` (BF16) when rendering final audiobook masters.
+
 ---
 
 ## 5.5 Zero-VRAM Utilities & Whole-Book Commands
@@ -285,7 +296,7 @@ None of these scripts are needed for normal `liseor` execution, but they support
 ## 7. Troubleshooting
 
 - **`nvcc` / Candle preprocessor compile errors on Windows:** Set `$env:CL = '/Zc:preprocessor'` in the same PowerShell session before running `cargo build`.
-- **CUDA allocation error / `CUDA_ERROR_ILLEGAL_ADDRESS` on Windows WDDM:** Check `nvidia-smi` for free VRAM. Close or pause competing GPU processes (local LLM servers, vector indexers) so at least `~7 GiB` VRAM is free before running `Qwen3-TTS-12Hz-1.7B-Base`.
+- **CUDA allocation error / `CUDA_ERROR_ILLEGAL_ADDRESS` on Windows WDDM:** Check `nvidia-smi` for free VRAM. Full BF16 rendering needs `~6–7 GiB` free VRAM; if your GPU only has `~4.5–5.5 GiB` free, add **`--quantize q8`** (`+3.68 GiB` VRAM, test mode) or close competing GPU workloads before rendering final masters.
 - **`ser-onnx` fails to locate `onnxruntime.dll`:** Set `$env:ORT_DYLIB_PATH = "path\to\target\release\onnxruntime.dll"`.
 - **Cloud Gemini HTTP 429 quota limits:** Per-model daily quotas apply to Gemini TTS endpoints. Use local `--anchors-dir` so local rendering makes **zero** cloud requests.
 - **Inspecting ML micro-pauses before rendering:** Run `liseor render ...` without `--base-model-dir` (or `liseor chapter --stop-after blocks`) and inspect `ml_micropauses` inside `blocks.json`.
