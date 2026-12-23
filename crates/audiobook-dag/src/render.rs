@@ -1217,6 +1217,66 @@ pub fn block_pitch_bounds_st(
     }
 }
 
+/// Detect artificial TTS dead-silence dropouts (`>= 260 ms` below `-48 dBFS`) that cut off a short
+/// orphaned word tail (`40..=480 ms`) at the end of a block with no punctuation in the last 24
+/// characters (e.g. `"Henderson et Ogilvy n'étaient [350ms DEAD] pas là."`).
+///
+/// Returns `Some(gap_ms)` when a spurious dropout is detected so `synthesize_clone_guarded`
+/// automatically re-rolls with the next deterministic seed (`0 VRAM`, `< 0.3 ms`).
+pub fn detect_orphan_tail_dropout_ms(
+    samples: &[f32],
+    sample_rate: u32,
+    spoken_text: &str,
+) -> Option<u32> {
+    if samples.is_empty() || sample_rate == 0 {
+        return None;
+    }
+    let body = spoken_text
+        .trim()
+        .trim_end_matches(['.', '!', '?', '…', ' ']);
+    let tail_chars: Vec<char> = body.chars().rev().take(24).collect();
+    if tail_chars
+        .iter()
+        .any(|c| matches!(c, ',' | ';' | ':' | '.' | '!' | '?' | '—' | '…'))
+    {
+        return None;
+    }
+
+    let trimmed = trim_silence(samples, sample_rate, -42.0, 15);
+    let hop = ((sample_rate as f32 * 0.020).round() as usize).max(16);
+    let n_frames = trimmed.len() / hop;
+    if n_frames < 50 {
+        return None;
+    }
+    let mut silent = vec![false; n_frames];
+    for (idx, flag) in silent.iter_mut().enumerate() {
+        let frame = &trimmed[idx * hop..(idx + 1) * hop];
+        let rms = compute_rms(frame);
+        let db = 20.0 * (rms + 1e-9).log10();
+        *flag = db < -48.0;
+    }
+
+    let mut i = 0usize;
+    while i < n_frames {
+        if !silent[i] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < n_frames && silent[i] {
+            i += 1;
+        }
+        let end = i;
+        let pre_ms = (start * 20) as u32;
+        let gap_ms = ((end - start) * 20) as u32;
+        let tail_ms = ((n_frames - end) * 20) as u32;
+        if pre_ms >= 500 && gap_ms >= 260 && (40..=480).contains(&tail_ms) {
+            return Some(gap_ms);
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn synthesize_clone_guarded(
     engine: &mut VoiceCloneEngine,
@@ -1311,20 +1371,24 @@ fn synthesize_clone_guarded(
             }
         }
 
+        let orphan_gap_ms =
+            detect_orphan_tail_dropout_ms(&clip.audio.samples, clip.audio.sample_rate, spoken_text);
         let in_window = clip.duration_secs >= min_secs
             && clip.duration_secs <= max_secs
             && !hit_ceiling
             && rms > 0.004
-            && pitch_ok;
+            && pitch_ok
+            && orphan_gap_ms.is_none();
         if in_window {
             return Ok((clip, attempt + 1));
         }
         let err = (clip.duration_secs - expected_secs).abs()
             + pitch_excursion * 3.0
             + if hit_ceiling { 20.0 } else { 0.0 }
-            + if rms <= 0.004 { 50.0 } else { 0.0 };
+            + if rms <= 0.004 { 50.0 } else { 0.0 }
+            + if orphan_gap_ms.is_some() { 15.0 } else { 0.0 };
         tracing::warn!(
-            "Clone retry {}/{} for '{}': dur={:.2}s (expected ~{:.2}s, frames={}/{}, pitch_exc={:.1}st)",
+            "Clone retry {}/{} for '{}': dur={:.2}s (expected ~{:.2}s, frames={}/{}, pitch_exc={:.1}st, orphan_gap={}ms)",
             attempt + 1,
             attempts,
             spoken_text.chars().take(36).collect::<String>(),
@@ -1332,7 +1396,8 @@ fn synthesize_clone_guarded(
             expected_secs,
             clip.timing.generation_frames,
             max_frames,
-            pitch_excursion
+            pitch_excursion,
+            orphan_gap_ms.unwrap_or(0),
         );
         if best.as_ref().is_none_or(|(_, e, _)| err < *e) {
             best = Some((clip, err, attempt + 1));
@@ -1563,5 +1628,41 @@ mod tests {
         let mut slow_para = vec![mk(0, 1, 0.78), mk(1, 1, 0.79), mk(2, 1, 0.80)];
         smooth_calm_narration_pace(&mut slow_para);
         assert_eq!(slow_para[1].icl_pace_multiplier, 0.94);
+    }
+
+    #[test]
+    fn detects_orphan_tail_dropout_only_without_nearby_punctuation() {
+        let sr = 24_000u32;
+        let tone = |ms: usize| -> Vec<f32> {
+            let n = (sr as usize * ms) / 1000;
+            (0..n)
+                .map(|i| 0.25 * (2.0 * std::f32::consts::PI * 120.0 * i as f32 / sr as f32).sin())
+                .collect()
+        };
+        let silence = |ms: usize| -> Vec<f32> { vec![0.0f32; (sr as usize * ms) / 1000] };
+
+        let mut glitched = tone(1800);
+        glitched.extend(silence(340));
+        glitched.extend(tone(280));
+
+        // Unpunctuated tail ("n'étaient [340ms DEAD] pas là.") -> caught!
+        let detected =
+            detect_orphan_tail_dropout_ms(&glitched, sr, "Henderson et Ogilvy n’étaient pas là.");
+        assert!(
+            detected.is_some_and(|ms| ms >= 300),
+            "expected orphan dropout >= 300ms, got {detected:?}"
+        );
+
+        // Punctuated final clause ("Il se précipita. Ciel !") -> legitimate pause, NOT flagged!
+        assert_eq!(
+            detect_orphan_tail_dropout_ms(&glitched, sr, "Il se précipita. Ciel !"),
+            None
+        );
+
+        // Clean continuous speech -> NOT flagged!
+        assert_eq!(
+            detect_orphan_tail_dropout_ms(&tone(2400), sr, "Henderson et Ogilvy n’étaient pas là."),
+            None
+        );
     }
 }

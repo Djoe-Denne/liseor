@@ -577,6 +577,26 @@ pub fn inject_ml_micropauses(
             continue;
         }
 
+        // 7. Never split tight shared-subject verb doublets (`"qui pullulent et se multiplient"`,
+        //    `"s'agitent et s'éloignent"`): French grammar omits the comma before `et`/`ou` inside
+        //    a paired `qui + V et V` or reflexive `V et se/s' V` doublet, while preserving genuine
+        //    clause-turn commas (`"saisit vivement sa jaquette, et sortit sur la route"`).
+        if matches!(w2.as_str(), "et" | "ou") {
+            let prev_is_qui = *idx >= 1
+                && !has_trailing_punct(raw_tokens[*idx - 1])
+                && norm_fr(raw_tokens[*idx - 1]) == "qui";
+            let w3_base = if idx + 2 < raw_tokens.len() {
+                stem_before_apostrophe(raw_tokens[idx + 2])
+            } else {
+                String::new()
+            };
+            let w1_norm = norm_fr(raw_tokens[*idx]);
+            let w1_verbish = is_verb_like(&w1_norm, false) || w1_norm.ends_with("ent");
+            if prev_is_qui || (matches!(w3_base.as_str(), "se" | "s") && w1_verbish) {
+                continue;
+            }
+        }
+
         let prob = (model.predict_prob(fv) + en_boost).clamp(0.0, 1.0);
         if prob >= cfg.prob_threshold {
             candidates.push((prob, *idx, ","));
@@ -720,6 +740,19 @@ mod tests {
         assert!(
             !out_rel.contains("gens, qui"),
             "must NOT insert unbalanced comma before subject relative (got: {out_rel})"
+        );
+
+        // Regression: never split `"qui pullulent et se multiplient"` (shared-subject verb doublet)
+        let (out_doublet, rec_doublet) = inject_ml_micropauses(
+            "les créatures transitoires qui pullulent et se multiplient dans une goutte d’eau.",
+            false,
+            1,
+            300,
+            &cfg,
+        );
+        assert!(
+            !out_doublet.contains("pullulent, et"),
+            "must not split tight verb doublet 'qui pullulent et se multiplient': {out_doublet} ({rec_doublet:?})"
         );
     }
 }
