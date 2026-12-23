@@ -786,7 +786,7 @@ pub fn arbitrate_dag_emotions(
             )
         );
 
-        let (mut emotion, mut intensity, mut rule, mut note, conflict) = resolve_node_arbitration(
+        let (emotion, intensity, mut rule, mut note, conflict) = resolve_node_arbitration(
             node.segment_kind,
             node.prosody.as_ref(),
             arousal,
@@ -796,11 +796,12 @@ pub fn arbitrate_dag_emotions(
             hostile_temperament,
         );
 
-        // Epistemic / Dubitative detection (`Neutral` -> `Ironic` skeptical/puzzled cadence):
-        // `emotion2vec+` has no "dubitative/puzzled" Ekman class and collapses it into `neutral`.
-        // When a declarative sentence combines epistemic doubt lexemes with a suspended final F0
-        // slope + sustained tail energy in the source audiobook (or strong epistemic cue in FR-only),
-        // route cleanly to `EmotionBucket::Ironic` so ICL selects the narrator's dubitative anchor.
+        // Epistemic / Dubitative detection: annotate `free_note` & rule trace without forcing a
+        // mid-paragraph ICL anchor swap on plain calm narration (switching to a lower-pitched
+        // `ironic` anchor between adjacent sentences of a single paragraph creates audible stitch
+        // cliffs on Base ICL; reserve `EmotionBucket::Ironic` for explicit sarcastic verbs or SER
+        // `disgusted` votes, while keeping the dubitative prosody features available for instruct
+        // models and diagnostics).
         if emotion == EmotionBucket::Neutral
             && matches!(
                 node.segment_kind,
@@ -808,11 +809,8 @@ pub fn arbitrate_dag_emotions(
             )
             && !conflict
             && has_epistemic_doubt_cue(&node.fr_text, &node.en_text)
-            && (node.prosody.is_none()
-                || is_acoustic_dubitative(node.prosody.as_ref(), &node.fr_text, &node.en_text))
+            && is_acoustic_dubitative(node.prosody.as_ref(), &node.fr_text, &node.en_text)
         {
-            emotion = EmotionBucket::Ironic;
-            intensity = 0.58;
             rule = ArbitrationRule::AudioDubitativeOverride;
             note = Some(
                 "dubitative/skeptical cadence (suspended declarative tail + epistemic cue)"
@@ -1916,10 +1914,15 @@ mod tests {
         arbitrate_dag_emotions(&mut dag, None, None, &ArbitrationConfig::default());
 
         assert_eq!(dag.nodes[0].directive.emotion, EmotionBucket::Neutral);
-        assert_eq!(dag.nodes[1].directive.emotion, EmotionBucket::Ironic);
+        assert_eq!(dag.nodes[1].directive.emotion, EmotionBucket::Neutral);
         assert_eq!(
             dag.nodes[1].arbitration.as_ref().unwrap().rule,
             ArbitrationRule::AudioDubitativeOverride
         );
+        assert!(dag.nodes[1]
+            .directive
+            .free_note
+            .as_deref()
+            .is_some_and(|n| n.contains("dubitative")));
     }
 }

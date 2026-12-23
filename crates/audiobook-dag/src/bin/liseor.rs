@@ -39,7 +39,8 @@ use audiobook_dag::modern_qa::ModernBookNlpQa;
 use audiobook_dag::reconcile::{smooth_dag_emotions, SmoothingConfig};
 use audiobook_dag::render::{
     apply_glossary_to_blocks, apply_ml_micropauses_to_blocks, attach_cast_vocal_cues,
-    build_single_narrator_blocks, render_single_narrator_clone,
+    build_single_narrator_blocks_with_profile, render_single_narrator_clone_with_profile,
+    MasteringPreset, ReadingProfile, ReadingStyle,
 };
 use audiobook_dag::{
     arbitrate_dag_emotions, build_chapter_dag, build_fr_only_chapter_dag, normalize_fr_for_tts,
@@ -433,6 +434,16 @@ struct RenderCmd {
     #[arg(long, default_value_t = false)]
     lora_inline_tags: bool,
 
+    /// Reading delivery profile (`neutral`, `literary`, `theatrical`, `faithful`) controlling
+    /// pause budgets, block-split thresholds, per-anchor expressivity, and dynamic range.
+    #[arg(long, default_value = "literary")]
+    style: String,
+
+    /// Voice mastering preset (`defizz-clean` for synthetic/noisy anchors, `studio-raw` to
+    /// preserve natural 8-12 kHz grain on clean human studio voices).
+    #[arg(long, default_value = "defizz-clean")]
+    mastering: String,
+
     /// Cultural/narrator expressiveness gain (`1.0` default).
     #[arg(long, default_value_t = 1.0)]
     audio_arousal_weight: f32,
@@ -580,6 +591,14 @@ struct ChapterCmd {
 
     #[arg(long, default_value_t = false)]
     lora_inline_tags: bool,
+
+    /// Reading delivery profile (`neutral`, `literary`, `theatrical`, `faithful`).
+    #[arg(long, default_value = "literary")]
+    style: String,
+
+    /// Voice mastering preset (`defizz-clean` or `studio-raw`).
+    #[arg(long, default_value = "defizz-clean")]
+    mastering: String,
 
     #[arg(long, default_value_t = 1.0)]
     audio_arousal_weight: f32,
@@ -758,6 +777,14 @@ struct BookCmd {
     /// Optional comma-separated chapter IDs to process (e.g. `ch01,ch02,ch03`); omit for all paired chapters.
     #[arg(long)]
     chapters: Option<String>,
+
+    /// Reading delivery profile (`neutral`, `literary`, `theatrical`, `faithful`).
+    #[arg(long, default_value = "literary")]
+    style: String,
+
+    /// Voice mastering preset (`defizz-clean` or `studio-raw`).
+    #[arg(long, default_value = "defizz-clean")]
+    mastering: String,
 
     /// Execution device (`cuda` or `cpu`).
     #[arg(long, default_value = "cuda")]
@@ -1353,7 +1380,22 @@ fn run_render(cmd: &RenderCmd) -> Result<()> {
         );
     }
 
-    let mut blocks = build_single_narrator_blocks(&dag, cmd.start_node, cmd.end_node);
+    let reading_style: ReadingStyle = cmd.style.parse()?;
+    let mastering_preset: MasteringPreset = cmd.mastering.parse()?;
+    let profile = ReadingProfile::from_style(reading_style);
+    println!(
+        "  Reading Profile: style={} | mastering={} | pause caps={}/{}/{}ms (split>={}ms, scale={:.2}x)",
+        profile.style.as_str(),
+        mastering_preset.as_str(),
+        profile.max_dialogue_pause_ms,
+        profile.max_sentence_pause_ms,
+        profile.max_para_pause_ms,
+        profile.split_pause_threshold_ms,
+        profile.pause_scale
+    );
+
+    let mut blocks =
+        build_single_narrator_blocks_with_profile(&dag, cmd.start_node, cmd.end_node, &profile);
     if cmd.ml_micropauses {
         let injected = apply_ml_micropauses_to_blocks(&mut blocks, &MicroPauseConfig::default());
         println!(
@@ -1419,7 +1461,7 @@ fn run_render(cmd: &RenderCmd) -> Result<()> {
             &cmd.device,
             quantize,
         )?;
-        let manifest = render_single_narrator_clone(
+        let manifest = render_single_narrator_clone_with_profile(
             &blocks,
             &narrator,
             None,
@@ -1430,6 +1472,8 @@ fn run_render(cmd: &RenderCmd) -> Result<()> {
             cmd.breath,
             cmd.lora_inline_tags,
             cmd.resume,
+            &profile,
+            mastering_preset,
         )?;
         drop(engine);
         println!(
@@ -1553,6 +1597,8 @@ fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
             ml_micropauses: cmd.ml_micropauses,
             breath: cmd.breath,
             lora_inline_tags: cmd.lora_inline_tags,
+            style: cmd.style.clone(),
+            mastering: cmd.mastering.clone(),
             audio_arousal_weight: cmd.audio_arousal_weight,
             device: cmd.device.clone(),
             quantize: cmd.quantize.clone(),
@@ -1721,6 +1767,8 @@ fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
         ml_micropauses: cmd.ml_micropauses,
         breath: cmd.breath,
         lora_inline_tags: cmd.lora_inline_tags,
+        style: cmd.style.clone(),
+        mastering: cmd.mastering.clone(),
         audio_arousal_weight: cmd.audio_arousal_weight,
         device: cmd.device.clone(),
         quantize: cmd.quantize.clone(),
@@ -2033,6 +2081,8 @@ fn run_book(cmd: &BookCmd) -> Result<()> {
             ml_micropauses: true,
             breath: false,
             lora_inline_tags: false,
+            style: cmd.style.clone(),
+            mastering: cmd.mastering.clone(),
             audio_arousal_weight: 1.0,
             device: cmd.device.clone(),
             quantize: cmd.quantize.clone(),

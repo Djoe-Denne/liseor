@@ -40,6 +40,290 @@ use crate::normalize_fr::PronunciationGlossary;
 use crate::reconcile::emotion_arousal_level;
 use crate::schema::{ChapterDag, DagEdge, DeliveryNode, GenderHint, TransitionKind};
 
+/// Voice mastering preset controlling high-frequency filtering and noise gating.
+///
+/// Separate from [`ReadingProfile`] so clean human studio voices (e.g. gravelly or airy narrators)
+/// keep their natural `8-12 kHz` vocal grain (`StudioRaw`), while noisy or synthetic reference
+/// voices keep aggressive vocoder de-fizzing (`DefizzClean`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum MasteringPreset {
+    /// 4th-order `8.4 kHz` Butterworth defizz LPF + `-33 dBFS` split-band de-esser + `-44 dBFS`
+    /// soft noise expander (ideal for synthetic/cloud anchors with high-frequency vocoder fizz).
+    #[default]
+    DefizzClean,
+    /// Preserves full `8-12 kHz` natural studio vocal grain and organic breath tails; applies
+    /// only a gentle `-24 dBFS` safety de-esser above `4.8 kHz` for extreme sibilant spikes.
+    StudioRaw,
+}
+
+impl MasteringPreset {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DefizzClean => "defizz-clean",
+            Self::StudioRaw => "studio-raw",
+        }
+    }
+}
+
+impl std::str::FromStr for MasteringPreset {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "defizz-clean" | "defizz" | "clean" => Ok(Self::DefizzClean),
+            "studio-raw" | "studio" | "raw" => Ok(Self::StudioRaw),
+            other => anyhow::bail!(
+                "Unknown mastering preset '{other}'. Expected 'defizz-clean' or 'studio-raw'."
+            ),
+        }
+    }
+}
+
+/// High-level narrator delivery style orthogonal to voice identity (same 8 audio anchors,
+/// different per-anchor thresholds, pause ceilings, block-split rules, and dynamic range).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReadingStyle {
+    /// Sober, steady cadence: stays on the `neutral` anchor unless intensity is very high,
+    /// tight pauses, narrow pitch/RMS/tempo variance, zero synthetic breaths.
+    Neutral,
+    /// Balanced literary audiobook default: natural beats up to `1.35 s`, moderate expressivity.
+    #[default]
+    Literary,
+    /// Vivid dramatic performance: activates expressive anchors earlier, preserves long
+    /// theatrical silences up to `2.0 s`, wider loudness/tempo/pitch range, subtle breaths.
+    Theatrical,
+    /// Maximum source-actor rhythm fidelity (`EN -> FR` or `FR -> FR` transfer): follows measured
+    /// source pauses up to `2.2 s` and splits blocks on long intra-paragraph beats (`>= 600 ms`).
+    Faithful,
+}
+
+impl ReadingStyle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Neutral => "neutral",
+            Self::Literary => "literary",
+            Self::Theatrical => "theatrical",
+            Self::Faithful => "faithful",
+        }
+    }
+}
+
+impl std::str::FromStr for ReadingStyle {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "neutral" | "sober" => Ok(Self::Neutral),
+            "literary" | "balanced" | "default" => Ok(Self::Literary),
+            "theatrical" | "dramatic" => Ok(Self::Theatrical),
+            "faithful" | "dubbing" => Ok(Self::Faithful),
+            other => anyhow::bail!(
+                "Unknown reading style '{other}'. Expected 'neutral', 'literary', 'theatrical', or 'faithful'."
+            ),
+        }
+    }
+}
+
+/// Per-anchor delivery parameters associated with one [`EmotionBucket`] inside a [`ReadingProfile`].
+///
+/// The underlying voice bank uses the exact same 8 WAV anchors across all profiles; each profile
+/// governs when an anchor activates, how loud/wide it can get, and how much pause precedes it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct AnchorProfileRule {
+    /// Minimum block intensity required to leave `EmotionBucket::Neutral` for this anchor.
+    pub min_intensity: f32,
+    /// Extra loudness offset in dB added on top of the arousal baseline for this anchor.
+    pub rms_offset_db: f32,
+    /// Allowed `(min_med_st, max_med_st, max_p95_st)` pitch excursion vs the narrator's neutral F0.
+    pub pitch_bounds_st: (f32, f32, f32),
+    /// Multiplier applied to the inter-block pause before a block rendered with this anchor.
+    pub pause_multiplier: f32,
+}
+
+/// Complete narrator delivery profile controlling pause budgets, block splitting, per-anchor
+/// expressivity thresholds, loudness/tempo dynamics, and synthetic breaths.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadingProfile {
+    pub style: ReadingStyle,
+    /// Global scale factor applied to measured source `en_pause_before_ms`.
+    pub pause_scale: f32,
+    /// Upper clamp (ms) for pauses before/after dialogue turn switches.
+    pub max_dialogue_pause_ms: u32,
+    /// Upper clamp (ms) for pauses between sentences inside the same paragraph.
+    pub max_sentence_pause_ms: u32,
+    /// Upper clamp (ms) for pauses at paragraph breaks.
+    pub max_para_pause_ms: u32,
+    /// Minimum measured source pause (ms) between two complete sentences in the same paragraph
+    /// that triggers a block split (preserving the exact same anchor while honoring the silence).
+    pub split_pause_threshold_ms: u32,
+    /// Max ±dB continuous loudness modulation from source `en_z_rms`.
+    pub rms_dynamic_range_db: f32,
+    /// Lower/upper bounds for calm-narration `icl_pace_multiplier`.
+    pub pace_min: f32,
+    pub pace_max: f32,
+    /// Minimum rising arousal jump `|ΔL|` required to insert a soft studio breath (`None` = off).
+    pub breath_delta_l_threshold: Option<u8>,
+    /// Air-pad silence subtracted from inter-block silence to compensate for `trim_silence_asymmetric`
+    /// head+tail padding (`110 ms` preserves acoustic decay without over-crushing short pauses).
+    pub air_pad_compensation_ms: u32,
+}
+
+impl Default for ReadingProfile {
+    fn default() -> Self {
+        Self::from_style(ReadingStyle::Literary)
+    }
+}
+
+impl ReadingProfile {
+    pub fn from_style(style: ReadingStyle) -> Self {
+        match style {
+            ReadingStyle::Neutral => Self {
+                style,
+                pause_scale: 0.85,
+                max_dialogue_pause_ms: 580,
+                max_sentence_pause_ms: 700,
+                max_para_pause_ms: 950,
+                split_pause_threshold_ms: 1_150,
+                rms_dynamic_range_db: 1.5,
+                pace_min: 0.96,
+                pace_max: 1.04,
+                breath_delta_l_threshold: None,
+                air_pad_compensation_ms: 110,
+            },
+            ReadingStyle::Literary => Self {
+                style,
+                pause_scale: 0.95,
+                max_dialogue_pause_ms: 920,
+                max_sentence_pause_ms: 1_050,
+                max_para_pause_ms: 1_400,
+                split_pause_threshold_ms: 820,
+                rms_dynamic_range_db: 2.4,
+                pace_min: 0.92,
+                pace_max: 1.08,
+                breath_delta_l_threshold: Some(2),
+                air_pad_compensation_ms: 110,
+            },
+            ReadingStyle::Theatrical => Self {
+                style,
+                pause_scale: 1.00,
+                max_dialogue_pause_ms: 1_450,
+                max_sentence_pause_ms: 1_350,
+                max_para_pause_ms: 2_000,
+                split_pause_threshold_ms: 650,
+                rms_dynamic_range_db: 3.6,
+                pace_min: 0.86,
+                pace_max: 1.14,
+                breath_delta_l_threshold: Some(1),
+                air_pad_compensation_ms: 110,
+            },
+            ReadingStyle::Faithful => Self {
+                style,
+                pause_scale: 1.00,
+                max_dialogue_pause_ms: 1_650,
+                max_sentence_pause_ms: 1_550,
+                max_para_pause_ms: 2_200,
+                split_pause_threshold_ms: 600,
+                rms_dynamic_range_db: 3.0,
+                pace_min: 0.85,
+                pace_max: 1.15,
+                breath_delta_l_threshold: Some(2),
+                air_pad_compensation_ms: 110,
+            },
+        }
+    }
+
+    /// Resolve per-anchor activation threshold, loudness offset, pitch bounds, and pause multiplier
+    /// for the given emotion anchor under this reading profile.
+    pub fn anchor_rule(&self, emotion: EmotionBucket, has_dialogue: bool) -> AnchorProfileRule {
+        let base_bounds = block_pitch_bounds_st(emotion, has_dialogue).unwrap_or((-3.2, 1.5, 7.5));
+        match self.style {
+            ReadingStyle::Neutral => {
+                let (min_i, rms_off, bounds) = match emotion {
+                    EmotionBucket::Neutral => (0.0, 0.0, (-2.8, 1.4, 6.5)),
+                    EmotionBucket::Ominous
+                    | EmotionBucket::Sad
+                    | EmotionBucket::Warm
+                    | EmotionBucket::Ironic
+                    | EmotionBucket::Cold => (0.86, 0.0, (-3.0, 1.8, 7.0)),
+                    EmotionBucket::Whisper => (0.80, -0.8, (-3.2, 2.2, 7.0)),
+                    EmotionBucket::Tense => (0.82, 0.2, (-2.2, 2.8, 7.5)),
+                    EmotionBucket::Fear | EmotionBucket::Anger => (0.78, 0.4, (-1.0, 3.6, 8.5)),
+                };
+                AnchorProfileRule {
+                    min_intensity: min_i,
+                    rms_offset_db: rms_off,
+                    pitch_bounds_st: bounds,
+                    pause_multiplier: 1.0,
+                }
+            }
+            ReadingStyle::Literary => {
+                let (min_i, rms_off, pause_m) = match emotion {
+                    EmotionBucket::Neutral => (0.0, 0.0, 1.0),
+                    EmotionBucket::Ominous => (0.58, -0.3, 1.12),
+                    EmotionBucket::Sad => (0.62, -0.4, 1.10),
+                    EmotionBucket::Ironic => (0.72, 0.0, 1.00),
+                    EmotionBucket::Warm | EmotionBucket::Cold => (0.65, 0.0, 1.00),
+                    EmotionBucket::Whisper => (0.58, -1.2, 1.08),
+                    EmotionBucket::Tense => (0.56, 0.3, 0.96),
+                    EmotionBucket::Fear | EmotionBucket::Anger => (0.60, 0.6, 0.92),
+                };
+                AnchorProfileRule {
+                    min_intensity: min_i,
+                    rms_offset_db: rms_off,
+                    pitch_bounds_st: base_bounds,
+                    pause_multiplier: pause_m,
+                }
+            }
+            ReadingStyle::Theatrical => {
+                let (min_i, rms_off, pause_m, widen) = match emotion {
+                    EmotionBucket::Neutral => (0.0, 0.0, 1.00, 0.6),
+                    EmotionBucket::Ominous => (0.45, -0.8, 1.22, 1.0),
+                    EmotionBucket::Sad => (0.48, -0.9, 1.20, 1.0),
+                    EmotionBucket::Ironic => (0.50, 0.1, 1.08, 1.0),
+                    EmotionBucket::Warm | EmotionBucket::Cold => (0.50, 0.0, 1.05, 0.8),
+                    EmotionBucket::Whisper => (0.45, -2.0, 1.18, 1.0),
+                    EmotionBucket::Tense => (0.45, 0.6, 0.94, 1.2),
+                    EmotionBucket::Fear | EmotionBucket::Anger => (0.48, 1.0, 0.85, 1.5),
+                };
+                AnchorProfileRule {
+                    min_intensity: min_i,
+                    rms_offset_db: rms_off,
+                    pitch_bounds_st: (
+                        base_bounds.0 - widen,
+                        base_bounds.1 + widen,
+                        base_bounds.2 + widen,
+                    ),
+                    pause_multiplier: pause_m,
+                }
+            }
+            ReadingStyle::Faithful => {
+                let (min_i, rms_off) = match emotion {
+                    EmotionBucket::Neutral => (0.0, 0.0),
+                    EmotionBucket::Ominous | EmotionBucket::Sad => (0.52, -0.4),
+                    EmotionBucket::Whisper => (0.52, -1.4),
+                    EmotionBucket::Ironic | EmotionBucket::Warm | EmotionBucket::Cold => {
+                        (0.58, 0.0)
+                    }
+                    EmotionBucket::Tense => (0.50, 0.4),
+                    EmotionBucket::Fear | EmotionBucket::Anger => (0.54, 0.7),
+                };
+                AnchorProfileRule {
+                    min_intensity: min_i,
+                    rms_offset_db: rms_off,
+                    pitch_bounds_st: (
+                        base_bounds.0 - 0.6,
+                        base_bounds.1 + 0.8,
+                        base_bounds.2 + 0.8,
+                    ),
+                    pause_multiplier: 1.0,
+                }
+            }
+        }
+    }
+}
+
 /// Configuration controlling chapter audio rendering and mastering.
 #[derive(Debug, Clone)]
 pub struct ChapterRenderConfig {
@@ -434,6 +718,18 @@ pub fn build_single_narrator_blocks(
     start_node: Option<usize>,
     end_node: Option<usize>,
 ) -> Vec<SingleNarratorBlock> {
+    build_single_narrator_blocks_with_profile(dag, start_node, end_node, &ReadingProfile::default())
+}
+
+/// Fuse atomic DAG `DeliveryNode`s into smooth single-narrator spoken blocks parameterized by a
+/// [`ReadingProfile`] (pause ceilings, pause-triggered block splits, per-anchor expressivity
+/// thresholds, RMS dynamic range, and breath cadence).
+pub fn build_single_narrator_blocks_with_profile(
+    dag: &ChapterDag,
+    start_node: Option<usize>,
+    end_node: Option<usize>,
+    profile: &ReadingProfile,
+) -> Vec<SingleNarratorBlock> {
     let mut incoming_transition: HashMap<usize, TransitionKind> = HashMap::new();
     for edge in &dag.edges {
         if let DagEdge::NextDelivery {
@@ -464,6 +760,12 @@ pub fn build_single_narrator_blocks(
             .get(&node.node_id)
             .copied()
             .unwrap_or(TransitionKind::SmoothContinuation);
+        let measured_pause_ms = node
+            .prosody
+            .as_ref()
+            .map(|p| p.pause_before_ms as u32)
+            .filter(|&v| v > 0)
+            .unwrap_or(node.pause_before_ms);
 
         let should_split = match groups.last() {
             None => true,
@@ -497,12 +799,10 @@ pub fn build_single_narrator_blocks(
                 } else if (cur_l as i32 - prev_l as i32).abs() >= 2 && !prev_ends_comma {
                     // Never weld two complete sentences with a large arousal gap
                     true
-                } else if !prev_ends_comma
-                    && ((prev.directive.emotion == EmotionBucket::Ironic)
-                        != (node.directive.emotion == EmotionBucket::Ironic))
+                } else if measured_pause_ms >= profile.split_pause_threshold_ms && !prev_ends_comma
                 {
-                    // Keep dubitative/skeptical sentences in their own block so ICL switches
-                    // cleanly to the narrator's `ironic` anchor on the puzzled observation!
+                    // Honor genuine long intra-paragraph silences from the source actor by
+                    // splitting cleanly on the sentence boundary (same voice anchor -> zero cliff).
                     true
                 } else {
                     // Split long multi-sentence narration paragraphs cleanly between sentences
@@ -609,7 +909,7 @@ pub fn build_single_narrator_blocks(
         // 2D Emotion x Tempo routing: slow heavy English tension (`art_rate_ratio <= 0.86`) on
         // NARRATION maps to `EmotionBucket::Ominous`; keep Dialogue exclamations (e.g. `"Ciel!"`)
         // crisp on `Tense` so they never sound dragged or muted!
-        let resolved_emotion = if !has_dialogue
+        let candidate_emotion = if !has_dialogue
             && dominant.directive.emotion == EmotionBucket::Tense
             && en_art_rate_ratio <= 0.86
         {
@@ -618,10 +918,24 @@ pub fn build_single_narrator_blocks(
             dominant.directive.emotion
         };
 
+        // Per-anchor intensity gate from the active ReadingProfile (same 8 audio anchors,
+        // different activation thresholds & dynamic rules per reader style).
+        let candidate_rule = profile.anchor_rule(candidate_emotion, has_dialogue);
+        let (resolved_emotion, anchor_rule) = if candidate_emotion != EmotionBucket::Neutral
+            && dominant.directive.intensity < candidate_rule.min_intensity
+        {
+            (
+                EmotionBucket::Neutral,
+                profile.anchor_rule(EmotionBucket::Neutral, has_dialogue),
+            )
+        } else {
+            (candidate_emotion, candidate_rule)
+        };
+
         let arousal_level = emotion_arousal_level(resolved_emotion, dominant.directive.intensity);
 
         // Initial ICL pace multiplier (`1.00` default; refined below via intra-paragraph calm
-        // tempo smoothing so isolated calm sentences never wobble while sustained shifts glide).
+        // tempo smoothing bounded by `profile.pace_min..=profile.pace_max`).
         let icl_pace_multiplier = 1.00f32;
 
         let mut speaker_roles: Vec<String> = Vec::new();
@@ -661,27 +975,28 @@ pub fn build_single_narrator_blocks(
         let is_sudden_shift = prev_ended_mid_sentence
             || (trans == TransitionKind::SuddenShift && arousal_level >= 3 && rising);
 
-        // Single clean inter-block pause budget (no double-counting with `pause_after_ms`!):
-        // - Dialogue turn exchanges stay snappy (`340..660 ms`) instead of sluggish 1.5–2.2 s gaps.
-        // - Paragraph breaks sit in the natural audiobook band (`560..920 ms`).
-        // - Same-paragraph sentence breaks sit in `380..780 ms`.
+        // Profile-governed inter-block pause budget (no double-counting with `pause_after_ms`!):
+        // respects genuine source-actor beats up to the profile's dialogue/sentence/paragraph caps.
         let prev_had_dialogue = blocks.last().is_some_and(|p| p.has_dialogue);
         let is_dialogue_turn_switch = b_idx > 0 && (has_dialogue || prev_had_dialogue);
+        let scaled_en_pause =
+            ((en_pause_before_ms as f32) * profile.pause_scale * anchor_rule.pause_multiplier)
+                .round() as u32;
         let pause_before_ms = if b_idx == 0 {
             200
         } else if is_sudden_shift {
             75
         } else if is_dialogue_turn_switch {
-            let floor = (340 + delta_l * 90).min(560);
-            let en_real = en_pause_before_ms.clamp(280, 660);
+            let floor = (300 + delta_l * 80).min(profile.max_dialogue_pause_ms);
+            let en_real = scaled_en_pause.clamp(240, profile.max_dialogue_pause_ms);
             floor.max(en_real)
         } else if is_para_break {
-            let floor = (540 + delta_l * 120).min(860);
-            let en_real = en_pause_before_ms.clamp(460, 920);
+            let floor = (500 + delta_l * 110).min(profile.max_para_pause_ms);
+            let en_real = scaled_en_pause.clamp(420, profile.max_para_pause_ms);
             floor.max(en_real)
         } else {
-            let floor = (360 + delta_l * 110).min(620);
-            let en_real = en_pause_before_ms.clamp(320, 780);
+            let floor = (340 + delta_l * 100).min(profile.max_sentence_pause_ms);
+            let en_real = scaled_en_pause.clamp(280, profile.max_sentence_pause_ms);
             floor.max(en_real)
         };
 
@@ -689,14 +1004,19 @@ pub fn build_single_narrator_blocks(
         // already owns the full inter-block silence budget (plus asymmetric trim pads).
         let pause_after_ms = if b_idx + 1 == total_blocks { 420 } else { 0 };
 
-        // Reserve synthetic breaths strictly for large sudden rising shocks (`delta_l >= 2`)
-        // since neural ICL synthesis already produces natural intra-sentence breathing.
-        let insert_soft_breath = b_idx > 0 && !is_sudden_shift && delta_l >= 2 && rising;
+        // Synthetic inhalation breaths controlled by `profile.breath_delta_l_threshold`
+        let insert_soft_breath = b_idx > 0
+            && !is_sudden_shift
+            && rising
+            && profile
+                .breath_delta_l_threshold
+                .is_some_and(|thr| delta_l >= thr as u32);
 
-        // Continuous English-guided loudness contour (±2.2 dB around arousal baseline)
+        // Continuous source-guided loudness contour bounded by `profile.rms_dynamic_range_db`
         let target_rms_db = (arousal_target_rms_db(arousal_level)
-            + (en_z_rms * 1.0).clamp(-2.2, 2.2))
-        .clamp(-24.5, -17.0);
+            + anchor_rule.rms_offset_db
+            + (en_z_rms * 1.0).clamp(-profile.rms_dynamic_range_db, profile.rms_dynamic_range_db))
+        .clamp(-25.0, -16.5);
 
         blocks.push(SingleNarratorBlock {
             block_id: b_idx,
@@ -728,7 +1048,7 @@ pub fn build_single_narrator_blocks(
         });
     }
 
-    smooth_calm_narration_pace(&mut blocks);
+    smooth_calm_narration_pace_with_bounds(&mut blocks, profile.pace_min, profile.pace_max);
 
     blocks
 }
@@ -737,7 +1057,16 @@ pub fn build_single_narrator_blocks(
 /// within the same paragraph so isolated single-sentence English rate jitter stays rock-steady at
 /// `1.00x`, while genuinely sustained slow/fast passages glide smoothly into `0.94x`/`1.06x` (or
 /// `0.88x`/`1.12x` only on strong sustained shifts) without creating flat/erratic contrast.
+#[cfg_attr(not(test), allow(dead_code))]
 fn smooth_calm_narration_pace(blocks: &mut [SingleNarratorBlock]) {
+    smooth_calm_narration_pace_with_bounds(blocks, 0.88, 1.12);
+}
+
+fn smooth_calm_narration_pace_with_bounds(
+    blocks: &mut [SingleNarratorBlock],
+    pace_min: f32,
+    pace_max: f32,
+) {
     let n = blocks.len();
     if n == 0 {
         return;
@@ -768,7 +1097,7 @@ fn smooth_calm_narration_pace(blocks: &mut [SingleNarratorBlock]) {
             (false, true) => 0.65 * raw_ratios[i] + 0.35 * raw_ratios[i + 1],
             (false, false) => raw_ratios[i],
         };
-        blocks[i].icl_pace_multiplier = if smoothed <= 0.74 {
+        let raw_pace: f32 = if smoothed <= 0.74 {
             0.88
         } else if smoothed <= 0.82 {
             0.94
@@ -779,6 +1108,7 @@ fn smooth_calm_narration_pace(blocks: &mut [SingleNarratorBlock]) {
         } else {
             1.00
         };
+        blocks[i].icl_pace_multiplier = raw_pace.clamp(pace_min, pace_max);
     }
 }
 
@@ -1014,6 +1344,22 @@ pub fn lora_inline_tag_for_block(blk: &SingleNarratorBlock) -> &'static str {
     }
 }
 
+/// Apply the selected [`MasteringPreset`] to a normalized mono speech block.
+pub fn apply_mastering_preset(samples: &mut [f32], sample_rate: u32, preset: MasteringPreset) {
+    match preset {
+        MasteringPreset::DefizzClean => {
+            apply_vocoder_defizz_lpf(samples, sample_rate, 8_400.0);
+            apply_split_band_deesser(samples, sample_rate, 3_900.0, -33.0, -7.5);
+            apply_soft_noise_expander(samples, sample_rate, -44.0, 2.6, -18.0);
+        }
+        MasteringPreset::StudioRaw => {
+            // Preserve natural 8-12 kHz studio vocal grain & organic breath tails;
+            // only tame extreme > -24 dBFS harsh sibilant spikes gently.
+            apply_split_band_deesser(samples, sample_rate, 4_800.0, -24.0, -3.5);
+        }
+    }
+}
+
 /// Render fused single-narrator blocks through `Qwen3-TTS-12Hz-1.7B-Base` ICL (`VoiceCloneEngine`),
 /// locking 100% identical narrator voice across narration, incises, and character dialogue,
 /// with automatic Anchor QC (Rule #3) and `|ΔL|` pause + subtle breath transitions (Rule #4).
@@ -1029,6 +1375,39 @@ pub fn render_single_narrator_clone(
     breath_enabled: bool,
     use_lora_inline_tags: bool,
     resume: bool,
+) -> Result<ChapterRenderManifest> {
+    render_single_narrator_clone_with_profile(
+        blocks,
+        narrator,
+        library_base_dir,
+        engine,
+        out_dir,
+        clips_subdir,
+        out_wav_name,
+        breath_enabled,
+        use_lora_inline_tags,
+        resume,
+        &ReadingProfile::default(),
+        MasteringPreset::DefizzClean,
+    )
+}
+
+/// Render fused single-narrator blocks using an explicit [`ReadingProfile`] (per-anchor pitch
+/// guard bounds & air-pad pause compensation) and [`MasteringPreset`] (`DefizzClean` vs `StudioRaw`).
+#[allow(clippy::too_many_arguments)]
+pub fn render_single_narrator_clone_with_profile(
+    blocks: &[SingleNarratorBlock],
+    narrator: &PersonaVoiceSpec,
+    library_base_dir: Option<&Path>,
+    engine: &mut VoiceCloneEngine,
+    out_dir: &Path,
+    clips_subdir: &str,
+    out_wav_name: &str,
+    breath_enabled: bool,
+    use_lora_inline_tags: bool,
+    resume: bool,
+    profile: &ReadingProfile,
+    mastering: MasteringPreset,
 ) -> Result<ChapterRenderManifest> {
     let t_total = Instant::now();
     let clips_dir = out_dir.join(clips_subdir);
@@ -1082,9 +1461,11 @@ pub fn render_single_narrator_clone(
                 cached_reused += 1;
                 (buf, true, 0, 0.0, 0.0, "cached".to_string())
             } else {
-                let pitch_guard = neutral_f0_hz.and_then(|nf0| {
-                    block_pitch_bounds_st(blk.emotion, blk.has_dialogue)
-                        .map(|(lo, hi, p95_hi)| (nf0, lo, hi, p95_hi))
+                let pitch_guard = neutral_f0_hz.map(|nf0| {
+                    let (lo, hi, p95_hi) = profile
+                        .anchor_rule(blk.emotion, blk.has_dialogue)
+                        .pitch_bounds_st;
+                    (nf0, lo, hi, p95_hi)
                 });
                 let synth_text = if use_lora_inline_tags {
                     format!("{} {}", lora_inline_tag_for_block(blk), blk.text)
@@ -1111,12 +1492,16 @@ pub fn render_single_narrator_clone(
             };
 
         sample_rate = raw_audio.sample_rate;
-        // Compensate for the 180 ms of natural air pad (`135 ms` tail of prev + `45 ms` head of cur)
-        // preserved by `trim_silence_asymmetric` so true acoustic silence matches `pause_before_ms`.
+        // Compensate for the natural air pad preserved by `trim_silence_asymmetric` without
+        // crushing short pauses down to zero.
         let effective_pre_ms = if idx == 0 {
             blk.pause_before_ms
+        } else if blk.pause_before_ms == 0 {
+            0
         } else {
-            blk.pause_before_ms.saturating_sub(170)
+            blk.pause_before_ms
+                .saturating_sub(profile.air_pad_compensation_ms)
+                .max(35)
         };
         let pre_zeros = ((sample_rate as u64 * effective_pre_ms as u64) / 1000) as usize;
         if breath_enabled && blk.insert_soft_breath && blk.pause_before_ms >= 240 {
@@ -1135,9 +1520,7 @@ pub fn render_single_narrator_clone(
 
         let trimmed = trim_silence_asymmetric(&raw_audio.samples, sample_rate, -54.0, 45, 135);
         let mut mastered = normalize_rms_db(&trimmed, blk.target_rms_db, -1.0);
-        apply_vocoder_defizz_lpf(&mut mastered, sample_rate, 8_400.0);
-        apply_split_band_deesser(&mut mastered, sample_rate, 3_900.0, -33.0, -7.5);
-        apply_soft_noise_expander(&mut mastered, sample_rate, -44.0, 2.6, -18.0);
+        apply_mastering_preset(&mut mastered, sample_rate, mastering);
         if let Some(ref aside) = blk.parenthetical_aside {
             if let Some((sr_ratio, er_ratio)) = parenthetical_aside_char_ratios(&blk.text, aside) {
                 mastered =
@@ -1761,6 +2144,220 @@ mod tests {
         assert!(
             detect_hf_vocoder_spike(&speech, sr).is_some_and(|d| d > 0.65),
             "severe HF codec snap must trigger reroll"
+        );
+    }
+
+    #[test]
+    fn reading_style_and_mastering_preset_parse_cleanly() {
+        assert_eq!(
+            "neutral".parse::<ReadingStyle>().unwrap(),
+            ReadingStyle::Neutral
+        );
+        assert_eq!(
+            "sober".parse::<ReadingStyle>().unwrap(),
+            ReadingStyle::Neutral
+        );
+        assert_eq!(
+            "literary".parse::<ReadingStyle>().unwrap(),
+            ReadingStyle::Literary
+        );
+        assert_eq!(
+            "theatrical".parse::<ReadingStyle>().unwrap(),
+            ReadingStyle::Theatrical
+        );
+        assert_eq!(
+            "faithful".parse::<ReadingStyle>().unwrap(),
+            ReadingStyle::Faithful
+        );
+        assert!("unknown".parse::<ReadingStyle>().is_err());
+
+        assert_eq!(
+            "defizz-clean".parse::<MasteringPreset>().unwrap(),
+            MasteringPreset::DefizzClean
+        );
+        assert_eq!(
+            "studio-raw".parse::<MasteringPreset>().unwrap(),
+            MasteringPreset::StudioRaw
+        );
+        assert_eq!(
+            "raw".parse::<MasteringPreset>().unwrap(),
+            MasteringPreset::StudioRaw
+        );
+        assert!("bogus".parse::<MasteringPreset>().is_err());
+    }
+
+    #[test]
+    fn reading_profiles_differentiate_pauses_splits_and_anchor_thresholds() {
+        use crate::schema::{AttributionSource, DagCoverageStats};
+        use audiobook_tts::DeliveryDirective;
+
+        let mk_node = |id: usize,
+                       para: usize,
+                       kind: SegmentKind,
+                       text: &str,
+                       emotion: EmotionBucket,
+                       intensity: f32,
+                       pause_ms: u32| DeliveryNode {
+            node_id: id,
+            paragraph_id: para,
+            source_unit_index: id,
+            fr_text: text.to_string(),
+            en_text: text.to_string(),
+            segment_kind: kind,
+            speaker_id: if kind == SegmentKind::Dialogue {
+                "speaker_a".to_string()
+            } else {
+                "narrator".to_string()
+            },
+            addressee_id: None,
+            attribution_source: AttributionSource::NarratorDefault,
+            attribution_confidence: 1.0,
+            speech_verb: None,
+            audio_voice_cluster: None,
+            narrator_voice_similarity: None,
+            prosody: None,
+            directive: DeliveryDirective {
+                segment_kind: kind,
+                emotion,
+                intensity,
+                pacing: Pacing::Normal,
+                free_note: None,
+            },
+            rhetorical_stance: None,
+            arbitration: None,
+            pause_before_ms: pause_ms,
+            pause_after_ms: 100,
+            needs_llm_escalation: false,
+            escalation_reasons: Vec::new(),
+        };
+
+        let dag = ChapterDag {
+            scenes: Vec::new(),
+            paragraphs: Vec::new(),
+            characters: Vec::new(),
+            audio_clusters: Vec::new(),
+            nodes: vec![
+                mk_node(
+                    0,
+                    0,
+                    SegmentKind::Narration,
+                    "La salle demeurait silencieuse.",
+                    EmotionBucket::Neutral,
+                    0.40,
+                    200,
+                ),
+                // Same paragraph, 900 ms dramatic pause, moderate 0.55 Ominous cue
+                mk_node(
+                    1,
+                    0,
+                    SegmentKind::Narration,
+                    "Une ombre glissa sous la porte.",
+                    EmotionBucket::Ominous,
+                    0.55,
+                    900,
+                ),
+                // Next paragraph, dialogue with 1500 ms theatrical beat and 0.62 Tense cue
+                mk_node(
+                    2,
+                    1,
+                    SegmentKind::Dialogue,
+                    "Qui va là ?",
+                    EmotionBucket::Tense,
+                    0.62,
+                    1_500,
+                ),
+            ],
+            edges: Vec::new(),
+            stats: DagCoverageStats {
+                total_nodes: 3,
+                narration_nodes: 2,
+                dialogue_nodes: 1,
+                attribution_nodes: 0,
+                internal_monologue_nodes: 0,
+                free_indirect_nodes: 0,
+                characters_discovered: 1,
+                dialogue_attributed_without_llm: 1,
+                dialogue_attribution_pct: 100.0,
+                total_resolved_without_llm: 3,
+                total_resolved_without_llm_pct: 100.0,
+                llm_escalation_count: 0,
+                llm_escalation_pct: 0.0,
+                audio_clusters_found: 0,
+                text_audio_conflicts: 0,
+            },
+        };
+
+        let neutral = build_single_narrator_blocks_with_profile(
+            &dag,
+            None,
+            None,
+            &ReadingProfile::from_style(ReadingStyle::Neutral),
+        );
+        let theatrical = build_single_narrator_blocks_with_profile(
+            &dag,
+            None,
+            None,
+            &ReadingProfile::from_style(ReadingStyle::Theatrical),
+        );
+        let faithful = build_single_narrator_blocks_with_profile(
+            &dag,
+            None,
+            None,
+            &ReadingProfile::from_style(ReadingStyle::Faithful),
+        );
+
+        // Neutral welds N0+N1 (900ms < 1150ms split threshold) and keeps dialogue neutral & tight
+        assert_eq!(neutral.len(), 2);
+        assert_eq!(neutral[1].emotion, EmotionBucket::Neutral);
+        assert!(neutral[1].pause_before_ms <= 580);
+
+        // Theatrical splits N0/N1 on the 900ms pause, activates Ominous & Tense, and preserves >1100ms beat
+        assert_eq!(theatrical.len(), 3);
+        assert_eq!(theatrical[1].emotion, EmotionBucket::Ominous);
+        assert_eq!(theatrical[2].emotion, EmotionBucket::Tense);
+        assert!(theatrical[2].pause_before_ms >= 1_200);
+
+        // Faithful splits N0/N1 and preserves the 1500ms dialogue pause verbatim
+        assert_eq!(faithful.len(), 3);
+        assert_eq!(faithful[2].pause_before_ms, 1_500);
+    }
+
+    #[test]
+    fn mastering_preset_studio_raw_preserves_high_frequency_grain() {
+        let sr = 24_000u32;
+        // Blend a 120 Hz vocal fundamental with subtle 10 kHz air/grain (-26 dB)
+        let make_sig = || -> Vec<f32> {
+            (0..sr as usize)
+                .map(|i| {
+                    let t = i as f32 / sr as f32;
+                    0.20 * (2.0 * std::f32::consts::PI * 120.0 * t).sin()
+                        + 0.015 * (2.0 * std::f32::consts::PI * 10_000.0 * t).sin()
+                })
+                .collect()
+        };
+        let hf_energy = |sig: &[f32]| -> f32 {
+            // High-pass difference energy proxy (strongly sensitive to 10 kHz air band)
+            let mid = &sig[sr as usize / 4..sr as usize * 3 / 4];
+            let sum_sq: f64 = mid
+                .windows(2)
+                .map(|w| {
+                    let d = (w[1] - w[0]) as f64;
+                    d * d
+                })
+                .sum();
+            (sum_sq / mid.len() as f64).sqrt() as f32
+        };
+
+        let mut defizz = make_sig();
+        let mut raw = make_sig();
+        apply_mastering_preset(&mut defizz, sr, MasteringPreset::DefizzClean);
+        apply_mastering_preset(&mut raw, sr, MasteringPreset::StudioRaw);
+
+        assert!(
+            hf_energy(&raw) > hf_energy(&defizz) * 1.35,
+            "StudioRaw must retain significantly more 10 kHz grain than DefizzClean ({} vs {})",
+            hf_energy(&raw),
+            hf_energy(&defizz)
         );
     }
 }

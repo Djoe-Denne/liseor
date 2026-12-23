@@ -55,6 +55,12 @@ pub use crate::normalize_fr::{
 };
 use crate::parser::parse_unit_atoms;
 use crate::reconcile::{check_audio_cluster_consistency, reconcile_node};
+pub use crate::render::{
+    apply_mastering_preset, build_single_narrator_blocks,
+    build_single_narrator_blocks_with_profile, render_single_narrator_clone,
+    render_single_narrator_clone_with_profile, AnchorProfileRule, MasteringPreset, ReadingProfile,
+    ReadingStyle,
+};
 pub use crate::schema::{
     AttributionSource, AudioVoiceCluster, ChapterDag, CharacterEntity, DagCoverageStats, DagEdge,
     DeliveryNode, EscalationReason, GenderHint, NarrativePerspective, ParagraphNode, SceneNode,
