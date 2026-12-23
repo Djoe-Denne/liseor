@@ -24,21 +24,38 @@ pub struct NormalizationAuditReport {
     pub residual_abbrev_tokens: BTreeMap<String, usize>,
 }
 
-/// Convert an unsigned integer (`0..=999_999_999_999`) to natural French cardinal words.
+/// Convert an unsigned integer (full `u64` range) to natural, unambiguous French cardinal words.
+///
+/// Uses unambiguous `"<N> milliards"` across `10^12..10^15` (avoiding English/French false-friend
+/// confusion on `"billion"`) and `"billiard(s)"` above `10^15`.
 pub fn fr_int_to_words(n: u64) -> String {
     if n == 0 {
         return "zéro".to_string();
     }
     let mut parts = Vec::new();
-    let billions = n / 1_000_000_000;
-    let rem_b = n % 1_000_000_000;
+    let quadrillions = n / 1_000_000_000_000_000;
+    let rem_q = n % 1_000_000_000_000_000;
+    let billions = rem_q / 1_000_000_000;
+    let rem_b = rem_q % 1_000_000_000;
     let millions = rem_b / 1_000_000;
     let rem_m = rem_b % 1_000_000;
     let thousands = rem_m / 1_000;
     let under_k = rem_m % 1_000;
 
+    if quadrillions > 0 {
+        parts.push(fr_int_to_words(quadrillions));
+        parts.push(if quadrillions == 1 {
+            "billiard".to_string()
+        } else {
+            "billiards".to_string()
+        });
+    }
     if billions > 0 {
-        parts.push(fr_under_1000(billions, false));
+        parts.push(if billions < 1000 {
+            fr_under_1000(billions, false)
+        } else {
+            fr_int_to_words(billions)
+        });
         parts.push(if billions == 1 {
             "milliard".to_string()
         } else {
@@ -926,8 +943,10 @@ pub fn normalize_fr_for_tts(raw: &str) -> String {
         .replace("St-", "Saint-")
         .replace("Ste-", "Sainte-");
 
-    // Strip numeric editorial footnote markers like `[12]` while keeping inline `[tag]` intact
+    // Strip numeric editorial footnote markers like `[12]`, `word.(1)`, `(2)Word`, split glued
+    // `1983.(Non` / `1erjanvier`, and normalize spaced/unspaced digital clocks (`11 : 03 : 17.154`).
     s = strip_numeric_bracket_footnotes(&s);
+    s = preprocess_epub_glues_and_clocks(&s);
 
     let raw_tokens: Vec<String> = s.split_whitespace().map(str::to_string).collect();
     let tokens = merge_french_thousands_tokens(raw_tokens);
@@ -1283,12 +1302,337 @@ pub fn normalize_fr_for_tts(raw: &str) -> String {
             continue;
         }
 
+        // 15. Hard Sci-Fi dimensions, manifolds, algebra, elided digits, and astro designations:
+        //     `3D`/`5D`, `2-sphère`/`3-sphère`, `n+1`, `d’1`, `G–1`/`G–1a`/`K5`/`B1534+12`, `A,25`.
+        if let Some(exp) = try_expand_hard_sf_token(core) {
+            out.push(format!("{lead}{exp}{dot}{trail}"));
+            i += 1;
+            continue;
+        }
+
         // Default: keep token verbatim
         out.push(tok.clone());
         i += 1;
     }
 
     out.join(" ")
+}
+
+fn preprocess_epub_glues_and_clocks(s: &str) -> String {
+    // 1. Strip parenthesized footnote numbers glued after punctuation (`gestalt.(1)` -> `gestalt.`)
+    //    or glued before an uppercase letter (`(2)La` -> `La`), and add space for `1983.(Non`.
+    let chars: Vec<char> = s.chars().collect();
+    let len = chars.len();
+    let mut step1 = String::with_capacity(s.len() + 32);
+    let mut i = 0usize;
+    while i < len {
+        // Glued `.(Non` -> `. (Non` (unless followed by `digits)` which is a footnote stripped below)
+        if chars[i] == '.' && i + 1 < len && chars[i + 1] == '(' {
+            // Check if `(` starts a footnote `(digits)`
+            let mut j = i + 2;
+            while j < len && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 2 && j < len && chars[j] == ')' {
+                step1.push('.');
+                i = j + 1;
+                continue;
+            }
+            step1.push_str(". (");
+            i += 2;
+            continue;
+        }
+        // Glued `(digits)Upper` -> `Upper`
+        if chars[i] == '(' && i + 2 < len && chars[i + 1].is_ascii_digit() {
+            let mut j = i + 1;
+            while j < len && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j < len && chars[j] == ')' && j + 1 < len && chars[j + 1].is_uppercase() {
+                i = j + 1;
+                continue;
+            }
+        }
+        // Glued `1erjanvier` / `1reclasse` -> `1er janvier` / `1re classe`
+        if chars[i] == '1'
+            && i + 3 < len
+            && ((chars[i + 1] == 'e' && chars[i + 2] == 'r')
+                || (chars[i + 1] == 'r' && chars[i + 2] == 'e'))
+            && chars[i + 3].is_lowercase()
+            && (i == 0 || !chars[i - 1].is_alphanumeric())
+        {
+            step1.push(chars[i]);
+            step1.push(chars[i + 1]);
+            step1.push(chars[i + 2]);
+            step1.push(' ');
+            i += 3;
+            continue;
+        }
+        step1.push(chars[i]);
+        i += 1;
+    }
+
+    // 2. Expand digital timestamps with or without French spaces around colons:
+    //    `11 : 03 : 17.154`, `11:03:17.154`, `14:30:05`, `08 : 15`, and compact `:10.390` / `:49`.
+    let c2: Vec<char> = step1.chars().collect();
+    let n2 = c2.len();
+    let mut out = String::with_capacity(step1.len() + 64);
+    let mut k = 0usize;
+    while k < n2 {
+        // Case A: `HH : MM (: SS(.mmm)?)?`
+        if c2[k].is_ascii_digit() && (k == 0 || !c2[k - 1].is_alphanumeric()) {
+            let mut p = k;
+            while p < n2 && c2[p].is_ascii_digit() && p - k < 2 {
+                p += 1;
+            }
+            let hh_str: String = c2[k..p].iter().collect();
+            let mut q = p;
+            while q < n2 && c2[q] == ' ' {
+                q += 1;
+            }
+            if q < n2 && c2[q] == ':' {
+                let mut r = q + 1;
+                while r < n2 && c2[r] == ' ' {
+                    r += 1;
+                }
+                if r + 2 <= n2
+                    && c2[r].is_ascii_digit()
+                    && c2[r + 1].is_ascii_digit()
+                    && (r + 2 == n2 || !c2[r + 2].is_ascii_digit())
+                {
+                    let mm_str: String = c2[r..r + 2].iter().collect();
+                    if let (Ok(hh), Ok(mm)) = (hh_str.parse::<u64>(), mm_str.parse::<u64>()) {
+                        if hh <= 24 && mm < 60 {
+                            let mut end = r + 2;
+                            let mut sec_part: Option<(u64, String)> = None;
+                            // Optional `: SS(.mmm)?`
+                            let mut s_scan = end;
+                            while s_scan < n2 && c2[s_scan] == ' ' {
+                                s_scan += 1;
+                            }
+                            if s_scan < n2 && c2[s_scan] == ':' {
+                                let mut s_dig = s_scan + 1;
+                                while s_dig < n2 && c2[s_dig] == ' ' {
+                                    s_dig += 1;
+                                }
+                                if s_dig + 2 <= n2
+                                    && c2[s_dig].is_ascii_digit()
+                                    && c2[s_dig + 1].is_ascii_digit()
+                                    && (s_dig + 2 == n2 || !c2[s_dig + 2].is_ascii_digit())
+                                {
+                                    let ss_str: String = c2[s_dig..s_dig + 2].iter().collect();
+                                    if let Ok(ss) = ss_str.parse::<u64>() {
+                                        if ss < 60 {
+                                            end = s_dig + 2;
+                                            let mut frac = String::new();
+                                            if end + 1 < n2
+                                                && matches!(c2[end], '.' | ',')
+                                                && c2[end + 1].is_ascii_digit()
+                                            {
+                                                let mut f_end = end + 1;
+                                                while f_end < n2 && c2[f_end].is_ascii_digit() {
+                                                    frac.push(c2[f_end]);
+                                                    f_end += 1;
+                                                }
+                                                end = f_end;
+                                            }
+                                            sec_part = Some((ss, frac));
+                                        }
+                                    }
+                                }
+                            }
+                            let h_txt = match hh {
+                                0 => "zéro heure".to_string(),
+                                1 => "une heure".to_string(),
+                                _ => format!("{} heures", fr_int_to_words(hh)),
+                            };
+                            if let Some((ss, frac)) = sec_part {
+                                let m_txt = if mm == 1 {
+                                    "une minute".to_string()
+                                } else {
+                                    format!("{} minutes", fr_int_to_words(mm))
+                                };
+                                let s_words = fr_decimal_to_words(false, ss, &frac);
+                                let s_unit = if ss >= 2 || !frac.is_empty() {
+                                    "secondes"
+                                } else {
+                                    "seconde"
+                                };
+                                out.push_str(&format!("{h_txt} {m_txt} {s_words} {s_unit}"));
+                            } else if mm == 0 {
+                                out.push_str(&h_txt);
+                            } else {
+                                out.push_str(&format!("{h_txt} {}", fr_int_to_words(mm)));
+                            }
+                            k = end;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        // Case B: compact standalone `:SS` or `:SS.mmm` (`:10.390`, `:49`) preceded by whitespace/start
+        if c2[k] == ':'
+            && (k == 0 || c2[k - 1].is_whitespace())
+            && k + 2 < n2
+            && c2[k + 1].is_ascii_digit()
+            && c2[k + 2].is_ascii_digit()
+            && (k + 3 == n2 || !c2[k + 3].is_ascii_digit())
+        {
+            let ss_str: String = c2[k + 1..k + 3].iter().collect();
+            if let Ok(ss) = ss_str.parse::<u64>() {
+                if ss < 60 {
+                    let mut end = k + 3;
+                    let mut frac = String::new();
+                    if end + 1 < n2 && matches!(c2[end], '.' | ',') && c2[end + 1].is_ascii_digit()
+                    {
+                        let mut f_end = end + 1;
+                        while f_end < n2 && c2[f_end].is_ascii_digit() {
+                            frac.push(c2[f_end]);
+                            f_end += 1;
+                        }
+                        end = f_end;
+                    }
+                    let s_words = fr_decimal_to_words(false, ss, &frac);
+                    let s_unit = if ss >= 2 || !frac.is_empty() {
+                        "secondes"
+                    } else {
+                        "seconde"
+                    };
+                    out.push_str(&format!("{s_words} {s_unit}"));
+                    k = end;
+                    continue;
+                }
+            }
+        }
+        out.push(c2[k]);
+        k += 1;
+    }
+    out
+}
+
+fn try_expand_hard_sf_token(core: &str) -> Option<String> {
+    if !core.chars().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+
+    // 1. French elision prefix glued to a number (`d’1`, `d'1`, `l’1`, `qu’2`, `d’50`)
+    for pref in [
+        "d’", "d'", "l’", "l'", "qu’", "qu'", "n’", "n'", "s’", "s'", "j’", "j'",
+    ] {
+        if let Some(rest) = core.strip_prefix(pref) {
+            if let Some((neg, int_v, frac)) = parse_signed_number(rest) {
+                return Some(format!("{pref}{}", fr_decimal_to_words(neg, int_v, &frac)));
+            }
+        }
+    }
+
+    // 2. Signed explicit `+N` (`+1` in `"5 +1"`)
+    if let Some(rest) = core.strip_prefix('+') {
+        if let Some((false, int_v, frac)) = parse_signed_number(rest) {
+            return Some(format!("plus {}", fr_decimal_to_words(false, int_v, &frac)));
+        }
+    }
+
+    // 3. Dimensional shorthand (`2D`, `3D`, `4D`, `5D`, ..., `26D`)
+    if let Some(num_s) = core.strip_suffix('D') {
+        if !num_s.is_empty() && num_s.chars().all(|c| c.is_ascii_digit()) {
+            if let Ok(d) = num_s.parse::<u64>() {
+                if (1..=26).contains(&d) {
+                    return Some(format!("{} D", fr_int_to_words(d)));
+                }
+            }
+        }
+    }
+
+    // 4. Manifold / geometry prefix (`2-sphère`, `3-sphère`, `4-vecteur`, `6-variété`, `3-tore`)
+    if let Some((lhs, rhs)) = core.split_once('-') {
+        if !lhs.is_empty()
+            && lhs.chars().all(|c| c.is_ascii_digit())
+            && rhs.chars().count() >= 3
+            && rhs.chars().all(|c| c.is_alphabetic() || c == '-')
+        {
+            if let Ok(n) = lhs.parse::<u64>() {
+                return Some(format!("{}-{rhs}", fr_int_to_words(n)));
+            }
+        }
+    }
+
+    // 5. Simple algebraic sum (`n+1`, `k+2`, `5+1`)
+    if let Some((lhs, rhs)) = core.split_once('+') {
+        if !lhs.is_empty() && !rhs.is_empty() && rhs.chars().all(|c| c.is_ascii_digit()) {
+            if let Ok(r_val) = rhs.parse::<u64>() {
+                if lhs.chars().count() <= 2 && lhs.chars().all(|c| c.is_alphabetic()) {
+                    return Some(format!("{lhs} plus {}", fr_int_to_words(r_val)));
+                }
+                if lhs.chars().all(|c| c.is_ascii_digit()) {
+                    if let Ok(l_val) = lhs.parse::<u64>() {
+                        return Some(format!(
+                            "{} plus {}",
+                            fr_int_to_words(l_val),
+                            fr_int_to_words(r_val)
+                        ));
+                    }
+                }
+                // Astronomical pulsar / catalog code (`B1534+12`)
+                let mut l_chars = lhs.chars();
+                if let Some(first) = l_chars.next() {
+                    let dig: String = l_chars.collect();
+                    if first.is_ascii_uppercase()
+                        && !dig.is_empty()
+                        && dig.chars().all(|c| c.is_ascii_digit())
+                    {
+                        if let Ok(l_val) = dig.parse::<u64>() {
+                            return Some(format!(
+                                "{first} {} plus {}",
+                                fr_int_to_words(l_val),
+                                fr_int_to_words(r_val)
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Catalog / spectral / star designations (`G–1`, `G–1a`, `G–1b`, `K5`, `M31`, `C-14`, `A,25`)
+    let mut cs = core.chars();
+    if let Some(first) = cs.next() {
+        if first.is_ascii_uppercase() {
+            let rest: String = cs.collect();
+            if let Some(after_comma) = rest.strip_prefix(',') {
+                if !after_comma.is_empty() && after_comma.chars().all(|c| c.is_ascii_digit()) {
+                    if let Ok(v) = after_comma.parse::<u64>() {
+                        return Some(format!("{first}, {}", fr_int_to_words(v)));
+                    }
+                }
+            }
+            let body = rest
+                .strip_prefix('–')
+                .or_else(|| rest.strip_prefix('—'))
+                .or_else(|| rest.strip_prefix('-'))
+                .unwrap_or(&rest);
+            if !body.is_empty() {
+                let dig_len = body.chars().take_while(|c| c.is_ascii_digit()).count();
+                if dig_len > 0 && dig_len <= 6 {
+                    let (dig_part, suffix) = body.split_at(dig_len);
+                    if suffix.is_empty()
+                        || (suffix.len() == 1 && suffix.chars().all(|c| c.is_ascii_alphabetic()))
+                    {
+                        if let Ok(v) = dig_part.parse::<u64>() {
+                            if suffix.is_empty() {
+                                return Some(format!("{first} {}", fr_int_to_words(v)));
+                            } else {
+                                return Some(format!("{first} {} {suffix}", fr_int_to_words(v)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
 }
 
 fn strip_numeric_bracket_footnotes(s: &str) -> String {
@@ -1386,7 +1730,81 @@ pub fn scan_french_tts_hazards(raw: &str) -> NormalizationAuditReport {
             && tok.chars().next().is_some_and(|c| c.is_alphabetic())
         {
             let stem = &tok[..tok.len() - 1];
-            if stem.chars().count() <= 3 && stem.chars().all(|c| c.is_alphabetic()) {
+            let stem_low = stem.to_lowercase();
+            let is_common_fr_word = matches!(
+                stem_low.as_str(),
+                "a" | "ah"
+                    | "air"
+                    | "al"
+                    | "an"
+                    | "ans"
+                    | "bas"
+                    | "bon"
+                    | "cas"
+                    | "dis"
+                    | "dit"
+                    | "dix"
+                    | "dos"
+                    | "eau"
+                    | "eh"
+                    | "est"
+                    | "eux"
+                    | "fer"
+                    | "fin"
+                    | "gel"
+                    | "ici"
+                    | "iel"
+                    | "il"
+                    | "jeu"
+                    | "lié"
+                    | "lui"
+                    | "lus"
+                    | "là"
+                    | "mal"
+                    | "moi"
+                    | "mot"
+                    | "nom"
+                    | "non"
+                    | "nus"
+                    | "oh"
+                    | "or"
+                    | "oui"
+                    | "où"
+                    | "pas"
+                    | "peu"
+                    | "pi"
+                    | "pur"
+                    | "rue"
+                    | "sec"
+                    | "si"
+                    | "six"
+                    | "soi"
+                    | "sol"
+                    | "sud"
+                    | "sûr"
+                    | "tau"
+                    | "tel"
+                    | "toi"
+                    | "tus"
+                    | "tut"
+                    | "tôt"
+                    | "un"
+                    | "une"
+                    | "va"
+                    | "vas"
+                    | "ver"
+                    | "vie"
+                    | "vif"
+                    | "vu"
+                    | "vue"
+                    | "âge"
+                    | "ça"
+                    | "œil"
+            );
+            if !is_common_fr_word
+                && stem.chars().count() <= 3
+                && stem.chars().all(|c| c.is_alphabetic())
+            {
                 *report
                     .residual_abbrev_tokens
                     .entry(tok.to_string())
@@ -1511,5 +1929,46 @@ mod tests {
             rep.residual_symbol_counts
         );
         assert_eq!(rep.acronyms_detected.get("NASA"), Some(&1));
+    }
+
+    #[test]
+    fn normalizes_trillions_clocks_dimensions_astro_and_epub_glues() {
+        assert_eq!(
+            fr_int_to_words(23_387_025_000_000),
+            "vingt-trois mille trois cent quatre-vingt-sept milliards vingt-cinq millions"
+        );
+        let s = "Le 1erjanvier à 11 : 03 : 17.154 TUC, la sonde en 5D traversa une 3-sphère vers G–1a, K5 et B1534+12 en espace n+1 à d’1 unité près.(1) (2)En 1995.(Note : :10.390).";
+        let out = normalize_fr_for_tts(s);
+        assert!(out.contains("premier janvier"), "got: {out}");
+        assert!(
+            out.contains(
+                "onze heures trois minutes dix-sept virgule cent cinquante-quatre secondes TUC"
+            ),
+            "got: {out}"
+        );
+        assert!(out.contains("cinq D"), "got: {out}");
+        assert!(out.contains("trois-sphère"), "got: {out}");
+        assert!(out.contains("G un a"), "got: {out}");
+        assert!(out.contains("K cinq"), "got: {out}");
+        assert!(
+            out.contains("B mille cinq cent trente-quatre plus douze"),
+            "got: {out}"
+        );
+        assert!(out.contains("n plus un"), "got: {out}");
+        assert!(out.contains("d’un unité"), "got: {out}");
+        assert!(
+            out.contains("près. En mille neuf cent quatre-vingt-quinze. (Note"),
+            "got: {out}"
+        );
+        assert!(
+            out.contains("dix virgule trois cent quatre-vingt-dix secondes"),
+            "got: {out}"
+        );
+        let rep = scan_french_tts_hazards(s);
+        assert!(
+            rep.residual_digit_tokens.is_empty(),
+            "unexpected residuals: {:?}",
+            rep.residual_digit_tokens
+        );
     }
 }
