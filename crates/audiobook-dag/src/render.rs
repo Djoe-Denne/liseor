@@ -99,9 +99,23 @@ pub struct ChapterRenderManifest {
 }
 
 /// Sanitize & normalize French literary and Hard Sci-Fi typography (`--`, `.....`, `_word_`,
-/// abbreviations, numbers, units, coordinates, Roman numerals, scientific notation) before TTS.
+/// abbreviations, numbers, units, coordinates, Roman numerals, scientific notation) before TTS,
+/// then strip decorative inline quotation marks (`“”«»"`) so scare-quoted words (e.g. `“chat”`)
+/// never trigger neural TTS pronunciation glitches.
 pub fn sanitize_fr_for_tts(raw: &str) -> String {
-    crate::normalize_fr::normalize_fr_for_tts(raw)
+    let norm = crate::normalize_fr::normalize_fr_for_tts(raw);
+    let mut stripped = String::with_capacity(norm.len());
+    for ch in norm.chars() {
+        if !matches!(ch, '“' | '”' | '«' | '»' | '"') {
+            stripped.push(ch);
+        }
+    }
+    stripped
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(" ,", ",")
+        .replace(" .", ".")
 }
 
 /// Build a complete `VoiceLibrary` for every speaking character in `dag`, merging an optional
@@ -553,6 +567,19 @@ pub fn build_single_narrator_blocks(
             .map(|n| sanitize_fr_for_tts(&n.fr_text))
             .collect::<Vec<_>>()
             .join(" ");
+
+        let has_dialogue = grp.iter().any(|n| n.segment_kind == SegmentKind::Dialogue);
+        let has_attribution = grp
+            .iter()
+            .any(|n| n.segment_kind == SegmentKind::Attribution);
+        // Detect em-dash / parenthetical asides ("La Boîte") BEFORE replacing ` — ` with `... `
+        // so French em-dash clauses like `— jusqu’à ce que je les eusse arrêtés —` are captured!
+        let parenthetical_aside = if !has_dialogue {
+            detect_parenthetical_aside(&text)
+        } else {
+            None
+        };
+
         // If the English actor inserted a genuine dramatic beat (>= 220ms) on em-dashes,
         // cue the TTS cleanly with ellipses so it honors the rhythmic beat natively.
         if en_max_internal_pause_ms >= 220 && text.contains(" — ") {
@@ -570,16 +597,6 @@ pub fn build_single_narrator_blocks(
             })
             .unwrap_or(&first);
 
-        let has_dialogue = grp.iter().any(|n| n.segment_kind == SegmentKind::Dialogue);
-        let has_attribution = grp
-            .iter()
-            .any(|n| n.segment_kind == SegmentKind::Attribution);
-        let parenthetical_aside = if !has_dialogue {
-            detect_parenthetical_aside(&text)
-        } else {
-            None
-        };
-
         // 2D Emotion x Tempo routing: slow heavy English tension (`art_rate_ratio <= 0.86`) on
         // NARRATION maps to `EmotionBucket::Ominous`; keep Dialogue exclamations (e.g. `"Ciel!"`)
         // crisp on `Tense` so they never sound dragged or muted!
@@ -594,21 +611,9 @@ pub fn build_single_narrator_blocks(
 
         let arousal_level = emotion_arousal_level(resolved_emotion, dominant.directive.intensity);
 
-        // Compute WSOLA ICL anchor pace multiplier safely:
-        // - Never speed-compress `Tense` (already brisk ~25 art_cps -> 1.12x caused `"cylindre"` stumble!)
-        // - Never slow/stretch `Ominous`, `Fear`, `Anger`, or short attribution blocks.
-        let icl_pace_multiplier = match resolved_emotion {
-            EmotionBucket::Neutral => {
-                if !has_dialogue && !has_attribution && en_art_rate_ratio <= 0.88 {
-                    0.88
-                } else if !has_dialogue && en_art_rate_ratio >= 1.12 {
-                    1.12
-                } else {
-                    1.00
-                }
-            }
-            _ => 1.00,
-        };
+        // Initial ICL pace multiplier (`1.00` default; refined below via intra-paragraph calm
+        // tempo smoothing so isolated calm sentences never wobble while sustained shifts glide).
+        let icl_pace_multiplier = 1.00f32;
 
         let mut speaker_roles: Vec<String> = Vec::new();
         for n in &grp {
@@ -714,7 +719,58 @@ pub fn build_single_narrator_blocks(
         });
     }
 
+    smooth_calm_narration_pace(&mut blocks);
+
     blocks
+}
+
+/// Smooth `icl_pace_multiplier` across calm low-intensity (`Neutral`, `L <= 1`) narration blocks
+/// within the same paragraph so isolated single-sentence English rate jitter stays rock-steady at
+/// `1.00x`, while genuinely sustained slow/fast passages glide smoothly into `0.94x`/`1.06x` (or
+/// `0.88x`/`1.12x` only on strong sustained shifts) without creating flat/erratic contrast.
+fn smooth_calm_narration_pace(blocks: &mut [SingleNarratorBlock]) {
+    let n = blocks.len();
+    if n == 0 {
+        return;
+    }
+    let is_calm_neutral = |b: &SingleNarratorBlock| -> bool {
+        b.emotion == EmotionBucket::Neutral
+            && !b.has_dialogue
+            && !b.has_attribution
+            && b.arousal_level <= 1
+            && !b.is_sudden_shift
+    };
+    let raw_ratios: Vec<f32> = blocks.iter().map(|b| b.en_art_rate_ratio).collect();
+    let para_ids: Vec<usize> = blocks.iter().map(|b| b.paragraph_id).collect();
+    let calm_flags: Vec<bool> = blocks.iter().map(is_calm_neutral).collect();
+
+    for i in 0..n {
+        if !calm_flags[i] {
+            blocks[i].icl_pace_multiplier = 1.00;
+            continue;
+        }
+        let has_prev = i > 0 && para_ids[i - 1] == para_ids[i] && calm_flags[i - 1];
+        let has_next = i + 1 < n && para_ids[i + 1] == para_ids[i] && calm_flags[i + 1];
+        let smoothed = match (has_prev, has_next) {
+            (true, true) => {
+                0.25 * raw_ratios[i - 1] + 0.50 * raw_ratios[i] + 0.25 * raw_ratios[i + 1]
+            }
+            (true, false) => 0.35 * raw_ratios[i - 1] + 0.65 * raw_ratios[i],
+            (false, true) => 0.65 * raw_ratios[i] + 0.35 * raw_ratios[i + 1],
+            (false, false) => raw_ratios[i],
+        };
+        blocks[i].icl_pace_multiplier = if smoothed <= 0.74 {
+            0.88
+        } else if smoothed <= 0.82 {
+            0.94
+        } else if smoothed >= 1.28 {
+            1.12
+        } else if smoothed >= 1.18 {
+            1.06
+        } else {
+            1.00
+        };
+    }
 }
 
 /// Attach compiled Layer 1-3 character vocal cues (including the Glokta Rule and active chapter
@@ -1157,7 +1213,7 @@ pub fn block_pitch_bounds_st(
             }
         }
         EmotionBucket::Fear | EmotionBucket::Anger => Some((0.5, 5.8, 11.5)),
-        EmotionBucket::Whisper => None,
+        EmotionBucket::Whisper => Some((-4.0, 3.2, 8.0)),
     }
 }
 
@@ -1451,5 +1507,61 @@ mod tests {
             sanitize_fr_for_tts("--C’est un cylindre--un cylindre artificiel..... _oui_!"),
             "C’est un cylindre — un cylindre artificiel... oui!"
         );
+        // Strip decorative scare quotes around words so neural TTS never glitches on `“chat”`
+        assert_eq!(
+            sanitize_fr_for_tts("ils se mirent à jouer à “chat” au milieu du groupe."),
+            "ils se mirent à jouer à chat au milieu du groupe."
+        );
+        assert_eq!(
+            sanitize_fr_for_tts("voir « les hommes morts » sur la lande."),
+            "voir les hommes morts sur la lande."
+        );
+    }
+
+    #[test]
+    fn smooths_isolated_calm_narration_pace_while_preserving_sustained_trends() {
+        let mk = |id: usize, para: usize, ratio: f32| SingleNarratorBlock {
+            block_id: id,
+            paragraph_id: para,
+            node_ids: vec![id],
+            speaker_roles: vec!["narrator".into()],
+            primary_character_id: None,
+            character_vocal_cue: None,
+            has_dialogue: false,
+            has_attribution: false,
+            parenthetical_aside: None,
+            text: "Phrase calme.".into(),
+            emotion: EmotionBucket::Neutral,
+            arousal_level: 1,
+            intensity: 0.45,
+            pacing: Pacing::Normal,
+            acting_note: None,
+            pause_before_ms: 400,
+            pause_after_ms: 0,
+            is_sudden_shift: false,
+            insert_soft_breath: false,
+            target_rms_db: -20.5,
+            en_art_rate_ratio: ratio,
+            en_max_internal_pause_ms: 150,
+            en_z_rms: 0.0,
+            en_f0_p90_st: 3.0,
+            icl_pace_multiplier: 1.0,
+            ml_micropauses: Vec::new(),
+        };
+
+        // Ch1 case: single 0.83x sentence flanked by 0.90x and 0.96x -> stays 1.00x (no wobble!)
+        let mut ch1 = vec![mk(0, 0, 0.90), mk(1, 0, 0.83), mk(2, 0, 0.96)];
+        smooth_calm_narration_pace(&mut ch1);
+        assert_eq!(ch1[1].icl_pace_multiplier, 1.00);
+
+        // Ch3 case: single brisk 1.29x sentence after 0.99x -> glides gently to 1.06x (not harsh 1.12x)
+        let mut ch3 = vec![mk(0, 0, 0.99), mk(1, 0, 1.29)];
+        smooth_calm_narration_pace(&mut ch3);
+        assert_eq!(ch3[1].icl_pace_multiplier, 1.06);
+
+        // Genuinely sustained slow paragraph -> glides cleanly to 0.94x (not flattened away!)
+        let mut slow_para = vec![mk(0, 1, 0.78), mk(1, 1, 0.79), mk(2, 1, 0.80)];
+        smooth_calm_narration_pace(&mut slow_para);
+        assert_eq!(slow_para[1].icl_pace_multiplier, 0.94);
     }
 }

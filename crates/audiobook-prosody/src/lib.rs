@@ -343,7 +343,9 @@ pub fn summarize_word_span(
         AcousticPacingHint::Normal
     };
 
-    let energy_hint = if z_rms <= -1.5 && (z_tilt >= 0.6 || voiced_ratio < 0.35) {
+    // True whispers are both substantially quieter AND unvoiced/breathy (high spectral tilt +
+    // low voiced ratio). Quiet voiced narration with sibilants stays `Quiet`, never `Whisper`.
+    let energy_hint = if z_rms <= -2.0 && voiced_ratio < 0.30 && z_tilt >= 1.0 {
         AcousticEnergyHint::Whisper
     } else if z_rms <= -0.9 {
         AcousticEnergyHint::Quiet

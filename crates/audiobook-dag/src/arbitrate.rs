@@ -919,15 +919,18 @@ fn resolve_node_arbitration(
             )
         }
         _ => {
-            if arousal == ArousalBand::Whisper {
-                let conflict =
-                    text_sig.valence == TextValence::Neutral && kind == SegmentKind::Narration;
+            // Only switch vocal timbre to `Whisper` on Dialogue/FreeIndirect or explicit whisper
+            // speech verbs (`chuchota`, `murmura`, `whispered`). Quiet plain narration keeps the
+            // narrator's normal baritone timbre and relies on gentle `target_rms_db` softening.
+            if arousal == ArousalBand::Whisper
+                && (kind != SegmentKind::Narration || text_sig.valence == TextValence::Whisper)
+            {
                 return (
                     EmotionBucket::Whisper,
                     0.78,
                     ArbitrationRule::AudioWhisperOverride,
                     Some("hushed whisper matched to source audio".to_string()),
-                    conflict,
+                    false,
                 );
             }
 
@@ -1727,5 +1730,49 @@ mod tests {
         assert!(dag.nodes[6]
             .escalation_reasons
             .contains(&EscalationReason::TextAudioConflict));
+    }
+
+    #[test]
+    fn quiet_expository_narration_never_triggers_whisper_while_dialogue_does() {
+        let n_narr = mk_node(
+            0,
+            0,
+            SegmentKind::Narration,
+            "narrator",
+            "On le vit, dans le petit matin, passer au-dessus de Winchester.",
+            "It was seen early in the morning, rushing over Winchester eastward.",
+            None,
+            mk_pros(
+                -0.2,
+                -2.1,
+                AcousticEnergyHint::Whisper,
+                Some([0.0, 0.0, 0.0, 0.0, 0.96, 0.0, 0.0, 0.0, 0.04]),
+            ),
+        );
+        let n_dlg = mk_node(
+            1,
+            1,
+            SegmentKind::Dialogue,
+            "ogilvy",
+            "Ne faites pas de bruit.",
+            "Keep quiet.",
+            Some("chuchota"),
+            mk_pros(
+                -0.3,
+                -2.2,
+                AcousticEnergyHint::Whisper,
+                Some([0.0, 0.0, 0.0, 0.0, 0.90, 0.0, 0.0, 0.0, 0.10]),
+            ),
+        );
+
+        let mut dag = wrap_dag(vec![n_narr, n_dlg], Some("ogilvy"));
+        arbitrate_dag_emotions(&mut dag, None, None, &ArbitrationConfig::default());
+
+        assert_eq!(dag.nodes[0].directive.emotion, EmotionBucket::Neutral);
+        assert_eq!(dag.nodes[1].directive.emotion, EmotionBucket::Whisper);
+        assert_eq!(
+            dag.nodes[1].arbitration.as_ref().unwrap().rule,
+            ArbitrationRule::AudioWhisperOverride
+        );
     }
 }

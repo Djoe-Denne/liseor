@@ -26,13 +26,18 @@ struct PromptCacheKey {
     pace_milli: u16,
 }
 
-/// Quantize a continuous English-derived pace ratio into 3 clean cached WSOLA anchor tiers so
-/// Qwen3-TTS generates at the target speaking rate with zero DSP applied to the final output.
+/// Quantize a continuous English-derived pace ratio into 5 clean cached WSOLA anchor tiers
+/// (`0.88x` / `0.94x` / `1.00x` / `1.06x` / `1.12x`) so Qwen3-TTS generates at the target
+/// speaking rate with zero DSP applied to the final output.
 pub fn quantize_icl_pace(pace_multiplier: f32) -> (u16, f32) {
-    if pace_multiplier <= 0.93 {
+    if pace_multiplier <= 0.90 {
         (880, 0.88)
-    } else if pace_multiplier >= 1.08 {
+    } else if pace_multiplier <= 0.96 {
+        (940, 0.94)
+    } else if pace_multiplier >= 1.10 {
         (1120, 1.12)
+    } else if pace_multiplier >= 1.04 {
+        (1060, 1.06)
     } else {
         (1000, 1.00)
     }
