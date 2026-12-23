@@ -68,6 +68,8 @@ pub struct M4bPackageConfig {
     pub author: String,
     pub bitrate: String,
     pub cover_image: Option<PathBuf>,
+    /// Optional explicit path to `ffmpeg` executable (falls back to `LISEOR_FFMPEG` env var, then `ffmpeg` on `PATH`).
+    pub ffmpeg_bin: Option<PathBuf>,
     pub dry_run: bool,
 }
 
@@ -78,6 +80,7 @@ impl Default for M4bPackageConfig {
             author: "Unknown Author".to_string(),
             bitrate: "96k".to_string(),
             cover_image: None,
+            ffmpeg_bin: None,
             dry_run: false,
         }
     }
@@ -603,6 +606,12 @@ pub fn generate_ffmetadata(title: &str, author: &str, chapters: &[ChapterAudioEn
     out
 }
 
+fn format_ffmpeg_concat_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    stripped.replace('\\', "/").replace('\'', "'\\''")
+}
+
 /// Measure exact chapter WAV durations, emit `ffmetadata.txt` + `ffmpeg_concat.txt`, and optionally
 /// mux all chapter WAVs into a single chapter-marked AAC `.m4b` audiobook via `ffmpeg`.
 pub fn package_chapters_to_m4b(
@@ -641,17 +650,23 @@ pub fn package_chapters_to_m4b(
     let mut concat_txt = String::new();
     for e in &entries {
         let abs = fs::canonicalize(&e.wav_path).unwrap_or_else(|_| e.wav_path.clone());
-        let escaped = abs
-            .to_string_lossy()
-            .replace('\\', "/")
-            .replace('\'', "'\\''");
+        let escaped = format_ffmpeg_concat_path(&abs);
         concat_txt.push_str(&format!("file '{escaped}'\n"));
     }
     fs::write(&concat_list_path, concat_txt)?;
 
     let mut executed_ffmpeg = false;
     if !cfg.dry_run {
-        let mut cmd = Command::new("ffmpeg");
+        let ffmpeg_exe = cfg
+            .ffmpeg_bin
+            .clone()
+            .or_else(|| {
+                std::env::var_os("LISEOR_FFMPEG")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+        let mut cmd = Command::new(&ffmpeg_exe);
         cmd.arg("-y")
             .arg("-f")
             .arg("concat")
@@ -759,6 +774,10 @@ mod tests {
         assert!(meta.contains("START=0\nEND=120500\ntitle=Chapitre 1 — L'arrivée"));
         assert!(
             meta.contains("START=120500\nEND=365500\ntitle=Chapitre 2 \\; Le cylindre \\= Mars")
+        );
+        assert_eq!(
+            format_ffmpeg_concat_path(Path::new(r"\\?\C:\Users\alice\d'or\ch01.wav")),
+            "C:/Users/alice/d'\\''or/ch01.wav"
         );
     }
 }

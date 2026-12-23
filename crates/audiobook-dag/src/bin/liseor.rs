@@ -23,7 +23,7 @@ use audiobook_align::{
     align_bitext, project_triple_source, segment_sentences, AlignConfig, MultilingualEmbedder,
     SpanEmbeddingBank, TripleAlignmentReport,
 };
-use audiobook_dag::anchor_qc::validate_anchor_dir;
+use audiobook_dag::anchor_qc::{calibrate_anchor_dir, validate_anchor_dir, AnchorValidation};
 use audiobook_dag::book::{
     discover_book_chapters, ingest_epub_to_chapters, package_chapters_to_m4b,
     BookIngestionManifest, M4bPackageConfig,
@@ -589,6 +589,10 @@ struct CheckAnchorsCmd {
     #[arg(long)]
     anchors_dir: PathBuf,
 
+    /// Optional output directory to write WSOLA tempo-calibrated & anti-clipped anchors (`0 VRAM`).
+    #[arg(long)]
+    calibrate_out: Option<PathBuf>,
+
     /// Exit with non-zero status if any anchor fails QC.
     #[arg(long, default_value_t = false)]
     strict: bool,
@@ -683,6 +687,14 @@ struct BookCmd {
     #[arg(long)]
     cover: Option<PathBuf>,
 
+    /// Optional explicit path to `ffmpeg` executable for `.m4b` packaging (or `LISEOR_FFMPEG` env var).
+    #[arg(long)]
+    ffmpeg_bin: Option<PathBuf>,
+
+    /// Optional comma-separated chapter IDs to process (e.g. `ch01,ch02,ch03`); omit for all paired chapters.
+    #[arg(long)]
+    chapters: Option<String>,
+
     /// Execution device (`cuda` or `cpu`).
     #[arg(long, default_value = "cuda")]
     device: String,
@@ -725,6 +737,10 @@ struct PackageM4bCmd {
     /// Optional cover art image (`.jpg` / `.png`).
     #[arg(long)]
     cover: Option<PathBuf>,
+
+    /// Optional explicit path to `ffmpeg` executable (falls back to `LISEOR_FFMPEG` env var, then `PATH`).
+    #[arg(long)]
+    ffmpeg_bin: Option<PathBuf>,
 
     /// Output `.m4b` path.
     #[arg(long)]
@@ -860,6 +876,18 @@ fn run_force_align(cmd: &ForceAlignCmd) -> Result<()> {
         wav2vec2_rs::Wav2Vec2Config::DEFAULT_SAMPLE_RATE_HZ,
     );
 
+    #[cfg(feature = "forced-align-cuda")]
+    let wav2vec2_device = cmd.device.clone();
+    #[cfg(not(feature = "forced-align-cuda"))]
+    let wav2vec2_device = if cmd.device.eq_ignore_ascii_case("cpu") {
+        cmd.device.clone()
+    } else {
+        tracing::info!(
+            "Stage 0 wav2vec2-rs built without `forced-align-cuda`; falling back to CPU (0 VRAM)"
+        );
+        "cpu".to_string()
+    };
+
     let cfg = wav2vec2_rs::Wav2Vec2Config {
         model_path: cmd
             .wav2vec2_dir
@@ -876,7 +904,7 @@ fn run_force_align(cmd: &ForceAlignCmd) -> Result<()> {
             .join("vocab.json")
             .to_string_lossy()
             .into_owned(),
-        device: cmd.device.clone(),
+        device: wav2vec2_device,
         expected_sample_rate_hz: wav2vec2_rs::Wav2Vec2Config::DEFAULT_SAMPLE_RATE_HZ,
     };
     let aligner = wav2vec2_rs::ForcedAlignerBuilder::new(cfg)
@@ -1621,22 +1649,14 @@ fn run_normalize(cmd: &NormalizeCmd) -> Result<()> {
     Ok(())
 }
 
-fn run_check_anchors(cmd: &CheckAnchorsCmd) -> Result<()> {
-    let t0 = Instant::now();
-    let results = validate_anchor_dir(&cmd.anchors_dir)?;
+fn print_anchor_qc_table(results: &[AnchorValidation]) -> (usize, usize) {
     let mut passed_cnt = 0usize;
     let mut failed_cnt = 0usize;
-
-    println!(
-        "=== Liseor Anchor Acoustic QC ({} anchors, {:.0} ms, 0 VRAM) ===",
-        results.len(),
-        t0.elapsed().as_secs_f64() * 1000.0
-    );
     println!(
         "  {:<9} {:<4} {:>5} {:>6} {:>7} {:>6} {:>7} {:>6} {:>7} {:>6}",
         "EMOTION", "QC", "DUR", "GROSS", "ART_CPS", "PAUSE", "F0_HZ", "dF0", "FLOOR", "PEAK"
     );
-    for v in &results {
+    for v in results {
         if v.passed {
             passed_cnt += 1;
         } else {
@@ -1671,6 +1691,54 @@ fn run_check_anchors(cmd: &CheckAnchorsCmd) -> Result<()> {
             println!("      [WARN] {warn}");
         }
     }
+    (passed_cnt, failed_cnt)
+}
+
+fn run_check_anchors(cmd: &CheckAnchorsCmd) -> Result<()> {
+    let t0 = Instant::now();
+    if let Some(ref out_dir) = cmd.calibrate_out {
+        let entries = calibrate_anchor_dir(&cmd.anchors_dir, out_dir)?;
+        println!(
+            "=== Liseor WSOLA Anchor Auto-Calibration ({} anchors, {:.0} ms, 0 VRAM) -> {} ===",
+            entries.len(),
+            t0.elapsed().as_secs_f64() * 1000.0,
+            out_dir.display()
+        );
+        for e in &entries {
+            let tag = if (e.speed_factor - 1.0).abs() >= 0.015 {
+                format!("WSOLA {:.2}x", e.speed_factor)
+            } else {
+                "COPIED    ".to_string()
+            };
+            let clip_tag = if e.peak_normalized { " +declip" } else { "" };
+            println!(
+                "  {:<9} {:<10}{} | ratio {:.2}x -> {:.2}x | {} -> {}",
+                e.emotion.as_str(),
+                tag,
+                clip_tag,
+                e.before.rate_ratio_vs_neutral,
+                e.after.rate_ratio_vs_neutral,
+                if e.before.passed { "PASS" } else { "FAIL" },
+                if e.after.passed { "PASS" } else { "FAIL" },
+            );
+        }
+        let after_vals: Vec<AnchorValidation> = entries.into_iter().map(|e| e.after).collect();
+        println!("\nPost-calibration QC scorecard:");
+        let (passed_cnt, failed_cnt) = print_anchor_qc_table(&after_vals);
+        println!("Summary: {passed_cnt} PASS, {failed_cnt} FAIL");
+        if cmd.strict && failed_cnt > 0 {
+            bail!("Anchor QC failed for {failed_cnt} anchor(s) after calibration");
+        }
+        return Ok(());
+    }
+
+    let results = validate_anchor_dir(&cmd.anchors_dir)?;
+    println!(
+        "=== Liseor Anchor Acoustic QC ({} anchors, {:.0} ms, 0 VRAM) ===",
+        results.len(),
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+    let (passed_cnt, failed_cnt) = print_anchor_qc_table(&results);
     println!("Summary: {passed_cnt} PASS, {failed_cnt} FAIL");
     if cmd.strict && failed_cnt > 0 {
         bail!("Anchor QC failed for {failed_cnt} anchor(s)");
@@ -1705,11 +1773,19 @@ fn run_book(cmd: &BookCmd) -> Result<()> {
     let t_book = Instant::now();
     fs::create_dir_all(&cmd.out_dir)?;
 
-    let chapters = discover_book_chapters(
+    let mut chapters = discover_book_chapters(
         &cmd.chapters_dir,
         Some(&cmd.audio_dir),
         cmd.aligned_dir.as_deref(),
     )?;
+    if let Some(ref filter_csv) = cmd.chapters {
+        let wanted: std::collections::HashSet<String> = filter_csv
+            .split(',')
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        chapters.retain(|c| wanted.contains(&c.chapter_id.to_lowercase()));
+    }
     anyhow::ensure!(
         !chapters.is_empty(),
         "No paired `chNN_en.txt` / `chNN_fr.txt` chapters found in {}",
@@ -1809,6 +1885,7 @@ fn run_book(cmd: &BookCmd) -> Result<()> {
                     author: cmd.author.clone(),
                     bitrate: "96k".to_string(),
                     cover_image: cmd.cover.clone(),
+                    ffmpeg_bin: cmd.ffmpeg_bin.clone(),
                     dry_run: false,
                 },
             )?;
@@ -1853,7 +1930,9 @@ fn run_package_m4b(cmd: &PackageM4bCmd) -> Result<()> {
 
     let manifest_titles: Vec<String> = match &cmd.manifest_json {
         Some(p) => {
-            let m: BookIngestionManifest = serde_json::from_str(&fs::read_to_string(p)?)?;
+            let raw = fs::read_to_string(p)?;
+            let m: BookIngestionManifest =
+                serde_json::from_str(raw.trim_start_matches('\u{FEFF}'))?;
             m.chapters.into_iter().map(|c| c.title).collect()
         }
         None => Vec::new(),
@@ -1879,6 +1958,7 @@ fn run_package_m4b(cmd: &PackageM4bCmd) -> Result<()> {
             author: cmd.author.clone(),
             bitrate: cmd.bitrate.clone(),
             cover_image: cmd.cover.clone(),
+            ffmpeg_bin: cmd.ffmpeg_bin.clone(),
             dry_run: cmd.dry_run,
         },
     )?;

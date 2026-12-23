@@ -11,8 +11,9 @@ use std::path::Path;
 
 use anyhow::Result;
 use audiobook_prosody::{hz_to_semitones, load_wav_mono_f32, rms_db, segment_pitch_stats};
-use audiobook_tts::postprocess::trim_silence;
+use audiobook_tts::postprocess::{time_scale_wsola, trim_silence};
 use audiobook_tts::{EmotionBucket, VoiceAnchorClip, VoiceLibrary};
+use qwen3_tts::AudioBuffer;
 use serde::{Deserialize, Serialize};
 
 /// Measured acoustic profile of a single voice reference clip.
@@ -243,6 +244,22 @@ pub fn validate_neutral_anchor(neutral: &AnchorAcoustics, env: AnchorEnvelope) -
     }
 }
 
+/// Allowed `(min_rate, max_rate, min_st, max_st)` articulation-rate ratio and pitch-shift envelope
+/// relative to the narrator's `neutral` baseline.
+pub fn emotion_envelope_bounds(emotion: EmotionBucket) -> (f32, f32, f32, f32) {
+    match emotion {
+        EmotionBucket::Ominous => (0.74, 0.98, -2.5, 1.2),
+        EmotionBucket::Tense => (0.95, 1.22, 0.3, 3.0),
+        EmotionBucket::Warm | EmotionBucket::Ironic => (0.90, 1.18, -0.6, 2.8),
+        // Visceral Peak fear/anger: require real vocal urgency & heightened pitch, while capping
+        // at +5.2 st so ICL stays inside the same narrator's baritone timbre (never +7.4 st shrillness!)
+        EmotionBucket::Fear | EmotionBucket::Anger => (1.06, 1.52, 1.5, 5.2),
+        EmotionBucket::Whisper | EmotionBucket::Cold => (0.78, 1.26, -3.5, 2.2),
+        EmotionBucket::Sad => (0.70, 1.15, -4.8, 1.5),
+        EmotionBucket::Neutral => (0.95, 1.05, -0.5, 0.5),
+    }
+}
+
 /// Validate an emotional anchor against the same narrator's `neutral` baseline using speech-only
 /// articulation rate (`art_chars_per_sec`) and pitch shift — preserving dramatic gasps/pauses
 /// for `Ominous` and visceral `Fear` while keeping vocal cadence aligned.
@@ -265,18 +282,7 @@ pub fn validate_anchor_against_neutral(
         _ => None,
     };
 
-    // Allowed articulation-rate ratio and pitch delta (semitones vs neutral) per emotion register.
-    let (min_rate, max_rate, min_st, max_st) = match emotion {
-        EmotionBucket::Ominous => (0.74, 0.98, -2.5, 1.2),
-        EmotionBucket::Tense => (0.95, 1.22, 0.3, 3.0),
-        EmotionBucket::Warm | EmotionBucket::Ironic => (0.90, 1.18, -0.6, 2.8),
-        // Visceral Peak fear/anger: require real vocal urgency & heightened pitch, while capping
-        // at +5.2 st so ICL stays inside the same narrator's baritone timbre (never +7.4 st shrillness!)
-        EmotionBucket::Fear | EmotionBucket::Anger => (1.06, 1.52, 1.5, 5.2),
-        EmotionBucket::Whisper | EmotionBucket::Cold => (0.78, 1.26, -3.5, 2.2),
-        EmotionBucket::Sad => (0.70, 1.15, -4.8, 1.5),
-        EmotionBucket::Neutral => (0.95, 1.05, -0.5, 0.5),
-    };
+    let (min_rate, max_rate, min_st, max_st) = emotion_envelope_bounds(emotion);
 
     let env = AnchorEnvelope::default();
     let mut issues = Vec::new();
@@ -420,6 +426,194 @@ pub fn validate_anchor_dir(dir: &Path) -> Result<Vec<AnchorValidation>> {
     validate_anchor_bank(&anchors, None)
 }
 
+/// Report for a single anchor processed by [`calibrate_anchor_dir`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnchorCalibrationEntry {
+    pub emotion: EmotionBucket,
+    /// Pitch-preserving WSOLA speed factor applied (`1.0` = untouched; `<1.0` = slowed down).
+    pub speed_factor: f32,
+    /// True if peak amplitude exceeded `-0.25 dBFS` and was attenuated to `-1.0 dBFS`.
+    pub peak_normalized: bool,
+    pub before: AnchorValidation,
+    pub after: AnchorValidation,
+}
+
+fn normalize_peak_if_clipping(samples: &mut [f32], max_peak_dbfs: f32) -> bool {
+    let peak = samples.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+    if peak <= 1e-6 {
+        return false;
+    }
+    let peak_db = 20.0 * peak.log10();
+    if peak_db > max_peak_dbfs {
+        let target_amp = 10.0_f32.powf(-1.0 / 20.0); // -1.0 dBFS safe headroom
+        let gain = target_amp / peak;
+        for s in samples.iter_mut() {
+            *s = (*s * gain).clamp(-0.98, 0.98);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// Auto-calibrate a narrator emotion anchor bank using minimal pitch-preserving Pure-Rust WSOLA
+/// tempo alignment and anti-clipping headroom (`0 VRAM`), writing the calibrated `<emotion>.wav`
+/// + `<emotion>.txt` bank to `out_dir` without modifying `in_dir`.
+///
+/// To minimize DSP coloration, out-of-band anchors are stretched only as far as the inner safe
+/// edge of their QC envelope (`max_rate - 0.04` when too fast, `min_rate + 0.04` when too slow),
+/// clamped to `[0.72..1.30]`. Anchors already inside envelope are copied bit-for-bit.
+pub fn calibrate_anchor_dir(in_dir: &Path, out_dir: &Path) -> Result<Vec<AnchorCalibrationEntry>> {
+    let env = AnchorEnvelope::default();
+    let neutral_wav = in_dir.join("neutral.wav");
+    anyhow::ensure!(
+        neutral_wav.exists(),
+        "No `neutral.wav` found in {}",
+        in_dir.display()
+    );
+    std::fs::create_dir_all(out_dir)?;
+
+    let read_ref_text = |emo: EmotionBucket| -> String {
+        let txt_p = in_dir.join(format!("{}.txt", emo.as_str()));
+        std::fs::read_to_string(&txt_p)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| emo.french_anchor_sentence().to_string())
+    };
+
+    // 1. Calibrate `neutral` baseline first (if out of `[15.5..19.6]` art_cps or clipping)
+    let neutral_txt = read_ref_text(EmotionBucket::Neutral);
+    let (mut neu_samples, neu_sr) = load_wav_mono_f32(&neutral_wav)?;
+    let neu_before_ac = measure_anchor_acoustics(&neu_samples, neu_sr, &neutral_txt);
+    let neu_before = validate_neutral_anchor(&neu_before_ac, env);
+
+    let neu_speed = if neu_before_ac.alnum_chars > 0
+        && neu_before_ac.art_chars_per_sec > env.neutral_max_art_cps
+    {
+        ((env.neutral_max_art_cps - 0.5) / neu_before_ac.art_chars_per_sec).clamp(0.75, 1.30)
+    } else if neu_before_ac.alnum_chars > 0
+        && neu_before_ac.art_chars_per_sec < env.neutral_min_art_cps
+    {
+        ((env.neutral_min_art_cps + 0.5) / neu_before_ac.art_chars_per_sec).clamp(0.75, 1.30)
+    } else {
+        1.0
+    };
+    if (neu_speed - 1.0).abs() >= 0.015 {
+        neu_samples = time_scale_wsola(&neu_samples, neu_sr, neu_speed);
+    }
+    let neu_peak_norm = normalize_peak_if_clipping(&mut neu_samples, env.max_peak_dbfs);
+
+    let out_neu_wav = out_dir.join("neutral.wav");
+    if (neu_speed - 1.0).abs() < 0.015 && !neu_peak_norm {
+        std::fs::copy(&neutral_wav, &out_neu_wav)?;
+    } else {
+        AudioBuffer::new(neu_samples.clone(), neu_sr).save(&out_neu_wav)?;
+    }
+    std::fs::write(out_dir.join("neutral.txt"), format!("{neutral_txt}\n"))?;
+    let neu_after_ac = measure_anchor_wav(&out_neu_wav, &neutral_txt)?;
+    let neu_after = validate_neutral_anchor(&neu_after_ac, env);
+
+    let mut report = vec![AnchorCalibrationEntry {
+        emotion: EmotionBucket::Neutral,
+        speed_factor: neu_speed,
+        peak_normalized: neu_peak_norm,
+        before: neu_before,
+        after: neu_after,
+    }];
+
+    // 2. Calibrate every other present emotion anchor against calibrated `neutral`
+    let mut emotions: Vec<EmotionBucket> = EmotionBucket::ALL
+        .iter()
+        .copied()
+        .filter(|&e| e != EmotionBucket::Neutral)
+        .collect();
+    emotions.sort_by_key(|e| e.as_str());
+
+    for emo in emotions {
+        let wav_p = in_dir.join(format!("{}.wav", emo.as_str()));
+        if !wav_p.exists()
+            || !std::fs::metadata(&wav_p)
+                .map(|m| m.len() > 44)
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        let ref_text = read_ref_text(emo);
+        let (samples, sr) = load_wav_mono_f32(&wav_p)?;
+        let before_ac = measure_anchor_acoustics(&samples, sr, &ref_text);
+        let before = validate_anchor_against_neutral(emo, &before_ac, &neu_after_ac);
+
+        let (min_rate, max_rate, _, _) = emotion_envelope_bounds(emo);
+        let compute_speed = |ratio: f32| -> f32 {
+            if before_ac.alnum_chars > 0 && ratio > max_rate {
+                let target = (max_rate - 0.06).max(min_rate + 0.02);
+                (target / ratio).clamp(0.72, 1.30)
+            } else if before_ac.alnum_chars > 0 && ratio < min_rate {
+                let target = (min_rate + 0.06).min(max_rate - 0.02);
+                (target / ratio).clamp(0.72, 1.30)
+            } else {
+                1.0
+            }
+        };
+
+        let raw_samples = samples;
+        let mut speed = compute_speed(before.rate_ratio_vs_neutral);
+        let mut cal_samples = if (speed - 1.0).abs() >= 0.015 {
+            time_scale_wsola(&raw_samples, sr, speed)
+        } else {
+            raw_samples.clone()
+        };
+
+        // One feedback refinement on the original uncompressed audio if active-speech framing shifts
+        // the measured ratio slightly outside `[min_rate..max_rate]` (avoids double-WSOLA).
+        if (speed - 1.0).abs() >= 0.015 {
+            let probe_ac = measure_anchor_acoustics(&cal_samples, sr, &ref_text);
+            let probe_ratio = if neu_after_ac.art_chars_per_sec > 1.0 {
+                probe_ac.art_chars_per_sec / neu_after_ac.art_chars_per_sec
+            } else {
+                1.0
+            };
+            if probe_ratio > max_rate || probe_ratio < min_rate {
+                let target = if probe_ratio > max_rate {
+                    (max_rate - 0.05).max(min_rate + 0.02)
+                } else {
+                    (min_rate + 0.05).min(max_rate - 0.02)
+                };
+                let refined = (speed * (target / probe_ratio)).clamp(0.70, 1.32);
+                if (refined - speed).abs() >= 0.01 {
+                    speed = refined;
+                    cal_samples = time_scale_wsola(&raw_samples, sr, speed);
+                }
+            }
+        }
+        let peak_norm = normalize_peak_if_clipping(&mut cal_samples, env.max_peak_dbfs);
+
+        let out_wav = out_dir.join(format!("{}.wav", emo.as_str()));
+        if (speed - 1.0).abs() < 0.015 && !peak_norm {
+            std::fs::copy(&wav_p, &out_wav)?;
+        } else {
+            AudioBuffer::new(cal_samples, sr).save(&out_wav)?;
+        }
+        std::fs::write(
+            out_dir.join(format!("{}.txt", emo.as_str())),
+            format!("{ref_text}\n"),
+        )?;
+
+        let after_ac = measure_anchor_wav(&out_wav, &ref_text)?;
+        let after = validate_anchor_against_neutral(emo, &after_ac, &neu_after_ac);
+        report.push(AnchorCalibrationEntry {
+            emotion: emo,
+            speed_factor: speed,
+            peak_normalized: peak_norm,
+            before,
+            after,
+        });
+    }
+
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,5 +713,56 @@ mod tests {
         let v_bad = validate_anchor_against_neutral(EmotionBucket::Tense, &bad_tense, &neutral);
         assert!(!v_bad.passed);
         assert_eq!(v_bad.issues.len(), 2);
+    }
+
+    #[test]
+    fn calibrate_anchor_dir_slows_fast_tense_anchor_into_qc_envelope_preserving_pitch() {
+        let tmp = std::env::temp_dir().join("liseor_test_anchor_cal");
+        let in_dir = tmp.join("in");
+        let out_dir = tmp.join("out");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&in_dir).unwrap();
+
+        let sr = 24_000u32;
+        let synth_voiced = |secs: f32, f0_hz: f32| -> Vec<f32> {
+            let n = (sr as f32 * secs) as usize;
+            let mut out = vec![0.0f32; n];
+            for (i, s) in out.iter_mut().enumerate() {
+                let t = i as f32 / sr as f32;
+                // Add 30% periodic silence gaps so pause_ratio >= 25%
+                let cycle = t % 1.0;
+                if cycle < 0.70 {
+                    *s = 0.25 * (2.0 * std::f32::consts::PI * f0_hz * t).sin();
+                }
+            }
+            out
+        };
+
+        // 74 alnum chars over 6.0s (4.2s active -> ~17.6 art_cps, 30% pause, F0=110 Hz)
+        let txt = "Dans la nuit calme, le narrateur observe la lande silencieuse et attend le lever du jour.";
+        AudioBuffer::new(synth_voiced(6.0, 110.0), sr)
+            .save(in_dir.join("neutral.wav"))
+            .unwrap();
+        std::fs::write(in_dir.join("neutral.txt"), txt).unwrap();
+
+        // Fast tense anchor: same text in 4.0s (2.8s active -> ~26.4 art_cps = 1.50x -> FAIL), F0=120 Hz (+1.5 st)
+        AudioBuffer::new(synth_voiced(4.0, 120.0), sr)
+            .save(in_dir.join("tense.wav"))
+            .unwrap();
+        std::fs::write(in_dir.join("tense.txt"), txt).unwrap();
+
+        let entries = calibrate_anchor_dir(&in_dir, &out_dir).unwrap();
+        let tense = entries
+            .iter()
+            .find(|e| e.emotion == EmotionBucket::Tense)
+            .unwrap();
+        assert!(!tense.before.passed, "fast 1.5x tense should fail before");
+        assert!(tense.speed_factor < 0.85, "should slow down via WSOLA");
+        assert!(
+            tense.after.passed,
+            "calibrated tense should pass QC: {:?}",
+            tense.after.issues
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
