@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
-use audiobook_prosody::load_wav_mono_f32;
+use audiobook_prosody::{load_pcm_f32_le, load_wav_mono_f32};
 use serde::{Deserialize, Serialize};
 use zip::ZipArchive;
 
@@ -95,6 +95,375 @@ pub struct M4bPackageResult {
     pub total_duration_ms: u64,
     pub chapter_count: usize,
     pub executed_ffmpeg: bool,
+}
+
+/// Metadata for one extracted chapter audio file from [`ingest_audiobook_to_chapters`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioChapterEntry {
+    pub index: usize,
+    pub chapter_id: String,
+    pub title: String,
+    pub filename: String,
+    pub duration_ms: u64,
+}
+
+/// Manifest emitted by [`ingest_audiobook_to_chapters`] (`audio_manifest_<lang>.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioIngestionManifest {
+    pub source: String,
+    pub language: String,
+    pub sample_rate: u32,
+    pub chapters: Vec<AudioChapterEntry>,
+}
+
+/// Resolve `ffmpeg` executable path: explicit arg -> `LISEOR_FFMPEG` env var -> `"ffmpeg"` on `PATH`.
+pub fn resolve_ffmpeg_bin(explicit: Option<&Path>) -> PathBuf {
+    explicit
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            std::env::var_os("LISEOR_FFMPEG")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from("ffmpeg"))
+}
+
+/// Resolve `ffprobe` executable path from sibling of `ffmpeg_bin`, `LISEOR_FFPROBE`, or `PATH`.
+pub fn resolve_ffprobe_bin(ffmpeg_bin: Option<&Path>) -> PathBuf {
+    if let Some(ff) = ffmpeg_bin {
+        if let Some(parent) = ff.parent() {
+            let exe = if cfg!(windows) {
+                "ffprobe.exe"
+            } else {
+                "ffprobe"
+            };
+            let sibling = parent.join(exe);
+            if sibling.exists() {
+                return sibling;
+            }
+        }
+    }
+    if let Some(env_p) = std::env::var_os("LISEOR_FFPROBE").filter(|v| !v.is_empty()) {
+        return PathBuf::from(env_p);
+    }
+    if let Some(env_ff) = std::env::var_os("LISEOR_FFMPEG").filter(|v| !v.is_empty()) {
+        let ff_p = PathBuf::from(env_ff);
+        if let Some(parent) = ff_p.parent() {
+            let exe = if cfg!(windows) {
+                "ffprobe.exe"
+            } else {
+                "ffprobe"
+            };
+            let sibling = parent.join(exe);
+            if sibling.exists() {
+                return sibling;
+            }
+        }
+    }
+    PathBuf::from("ffprobe")
+}
+
+/// Decode `.wav`, raw `.f32`/`.pcm`, OR compressed audio (`.mp3`, `.m4a`, `.m4b`, `.flac`, `.ogg`,
+/// `.opus`, `.aac`) directly into mono `f32` samples with optional leading `offset_ms` trim.
+///
+/// For compressed formats, streams `16 kHz` mono `f32le` directly from `ffmpeg` stdout (`pipe:1`)
+/// with zero temporary files left on disk.
+pub fn decode_audio_to_mono_f32(
+    path: &Path,
+    raw_f32_sr: u32,
+    offset_ms: u64,
+    ffmpeg_bin: Option<&Path>,
+) -> Result<(Vec<f32>, u32)> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if ext == "wav" {
+        let (samples, sr) = load_wav_mono_f32(path)?;
+        let offset_samples = ((offset_ms * sr as u64) / 1000) as usize;
+        return Ok((samples[offset_samples.min(samples.len())..].to_vec(), sr));
+    }
+    if ext == "f32" || ext == "pcm" {
+        let samples = load_pcm_f32_le(path)?;
+        let offset_samples = ((offset_ms * raw_f32_sr as u64) / 1000) as usize;
+        return Ok((
+            samples[offset_samples.min(samples.len())..].to_vec(),
+            raw_f32_sr,
+        ));
+    }
+
+    let target_sr = 16_000u32;
+    let ffmpeg = resolve_ffmpeg_bin(ffmpeg_bin);
+    let mut cmd = Command::new(&ffmpeg);
+    cmd.arg("-v").arg("error");
+    if offset_ms > 0 {
+        cmd.arg("-ss")
+            .arg(format!("{:.3}", offset_ms as f64 / 1000.0));
+    }
+    cmd.arg("-i")
+        .arg(path)
+        .arg("-vn")
+        .arg("-ac")
+        .arg("1")
+        .arg("-ar")
+        .arg(target_sr.to_string())
+        .arg("-f")
+        .arg("f32le")
+        .arg("pipe:1");
+
+    let output = cmd.output().with_context(|| {
+        format!(
+            "Failed to decode '{}' via `{}` (install ffmpeg or set LISEOR_FFMPEG)",
+            path.display(),
+            ffmpeg.display()
+        )
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "ffmpeg failed decoding '{}' ({}): {}",
+            path.display(),
+            output.status,
+            stderr.trim()
+        );
+    }
+    let n_samples = output.stdout.len() / 4;
+    let mut samples = Vec::with_capacity(n_samples);
+    for chunk in output.stdout.chunks_exact(4) {
+        samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    Ok((samples, target_sr))
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeChapterTags {
+    title: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeChapter {
+    start_time: Option<String>,
+    end_time: Option<String>,
+    tags: Option<FfprobeChapterTags>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeOut {
+    #[serde(default)]
+    chapters: Vec<FfprobeChapter>,
+}
+
+/// Extract per-chapter `16 kHz` mono PCM WAVs (`ch01_<lang>.wav`, ...) + `audio_manifest_<lang>.json`
+/// from either:
+/// - a single chapter-marked `.m4b` / `.m4a` audiobook file (via `ffprobe` chapters + `ffmpeg`), OR
+/// - a directory of ordered `.mp3` / `.m4a` / `.flac` / `.wav` chapter files (e.g. `001.mp3..020.mp3`).
+pub fn ingest_audiobook_to_chapters(
+    input: &Path,
+    lang: &str,
+    out_dir: &Path,
+    ffmpeg_bin: Option<&Path>,
+) -> Result<AudioIngestionManifest> {
+    fs::create_dir_all(out_dir)?;
+    let ffmpeg = resolve_ffmpeg_bin(ffmpeg_bin);
+    let target_sr = 16_000u32;
+    let mut entries = Vec::new();
+
+    if input.is_dir() {
+        let mut files: Vec<PathBuf> = fs::read_dir(input)
+            .with_context(|| format!("Failed to read audio directory {}", input.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.to_ascii_lowercase())
+                        .is_some_and(|ext| {
+                            matches!(
+                                ext.as_str(),
+                                "mp3" | "m4a" | "m4b" | "flac" | "wav" | "ogg" | "opus" | "aac"
+                            )
+                        })
+            })
+            .collect();
+        files.sort();
+        anyhow::ensure!(
+            !files.is_empty(),
+            "No audio files (.mp3/.m4a/.m4b/.flac/.wav) found in {}",
+            input.display()
+        );
+
+        for (idx, src) in files.iter().enumerate() {
+            let num = idx + 1;
+            let chapter_id = format!("ch{num:02}");
+            let filename = format!("{chapter_id}_{lang}.wav");
+            let dst = out_dir.join(&filename);
+            let status = Command::new(&ffmpeg)
+                .args(["-v", "error", "-y", "-i"])
+                .arg(src)
+                .args([
+                    "-vn",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    &target_sr.to_string(),
+                    "-c:a",
+                    "pcm_s16le",
+                ])
+                .arg(&dst)
+                .status()
+                .with_context(|| format!("Failed to invoke `{}`", ffmpeg.display()))?;
+            if !status.success() {
+                bail!("ffmpeg failed converting {} ({status})", src.display());
+            }
+            let (samples, sr) = load_wav_mono_f32(&dst)?;
+            let duration_ms = ((samples.len() as u64) * 1000) / (sr as u64).max(1);
+            let title = src
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| format!("Chapter {num}"));
+            entries.push(AudioChapterEntry {
+                index: num,
+                chapter_id,
+                title,
+                filename,
+                duration_ms,
+            });
+        }
+    } else {
+        let ffprobe = resolve_ffprobe_bin(ffmpeg_bin);
+        let probe_out = Command::new(&ffprobe)
+            .args(["-v", "quiet", "-print_format", "json", "-show_chapters"])
+            .arg(input)
+            .output()
+            .with_context(|| {
+                format!(
+                    "Failed to run `{}` on {}",
+                    ffprobe.display(),
+                    input.display()
+                )
+            })?;
+        if !probe_out.status.success() {
+            bail!(
+                "ffprobe failed on {} ({})",
+                input.display(),
+                probe_out.status
+            );
+        }
+        let parsed: FfprobeOut = serde_json::from_slice(&probe_out.stdout)
+            .context("Failed to parse ffprobe chapters JSON")?;
+
+        if parsed.chapters.is_empty() {
+            // Single unchaptered audiobook file: convert whole track to ch01_<lang>.wav
+            let chapter_id = "ch01".to_string();
+            let filename = format!("{chapter_id}_{lang}.wav");
+            let dst = out_dir.join(&filename);
+            let status = Command::new(&ffmpeg)
+                .args(["-v", "error", "-y", "-i"])
+                .arg(input)
+                .args([
+                    "-vn",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    &target_sr.to_string(),
+                    "-c:a",
+                    "pcm_s16le",
+                ])
+                .arg(&dst)
+                .status()?;
+            if !status.success() {
+                bail!("ffmpeg failed converting {} ({status})", input.display());
+            }
+            let (samples, sr) = load_wav_mono_f32(&dst)?;
+            let duration_ms = ((samples.len() as u64) * 1000) / (sr as u64).max(1);
+            entries.push(AudioChapterEntry {
+                index: 1,
+                chapter_id,
+                title: "Full Track (no embedded chapter markers)".to_string(),
+                filename,
+                duration_ms,
+            });
+        } else {
+            for (idx, ch) in parsed.chapters.iter().enumerate() {
+                let start_s = ch
+                    .start_time
+                    .as_deref()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                let end_s = ch
+                    .end_time
+                    .as_deref()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(start_s);
+                if end_s <= start_s + 0.2 {
+                    continue;
+                }
+                let num = entries.len() + 1;
+                let chapter_id = format!("ch{num:02}");
+                let filename = format!("{chapter_id}_{lang}.wav");
+                let dst = out_dir.join(&filename);
+                let status = Command::new(&ffmpeg)
+                    .args([
+                        "-v",
+                        "error",
+                        "-y",
+                        "-ss",
+                        &format!("{start_s:.3}"),
+                        "-to",
+                        &format!("{end_s:.3}"),
+                        "-i",
+                    ])
+                    .arg(input)
+                    .args([
+                        "-vn",
+                        "-ac",
+                        "1",
+                        "-ar",
+                        &target_sr.to_string(),
+                        "-c:a",
+                        "pcm_s16le",
+                    ])
+                    .arg(&dst)
+                    .status()?;
+                if !status.success() {
+                    bail!("ffmpeg failed splitting chapter {num} ({status})");
+                }
+                let (samples, sr) = load_wav_mono_f32(&dst)?;
+                let duration_ms = ((samples.len() as u64) * 1000) / (sr as u64).max(1);
+                let title = ch
+                    .tags
+                    .as_ref()
+                    .and_then(|t| t.title.clone())
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| format!("Chapter {num}"));
+                entries.push(AudioChapterEntry {
+                    index: num,
+                    chapter_id,
+                    title,
+                    filename,
+                    duration_ms,
+                });
+                let _ = idx;
+            }
+        }
+    }
+
+    let manifest = AudioIngestionManifest {
+        source: input
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| input.display().to_string()),
+        language: lang.to_string(),
+        sample_rate: target_sr,
+        chapters: entries,
+    };
+    fs::write(
+        out_dir.join(format!("audio_manifest_{lang}.json")),
+        serde_json::to_string_pretty(&manifest)?,
+    )?;
+    Ok(manifest)
 }
 
 fn read_zip_text<R: Read + std::io::Seek>(
@@ -552,6 +921,14 @@ pub fn discover_book_chapters(
                 dir.join(format!("{chapter_id}.wav")),
                 dir.join(format!("{chapter_id}_en.16k.f32")),
                 dir.join(format!("{chapter_id}.16k.f32")),
+                dir.join(format!("{chapter_id}_en.mp3")),
+                dir.join(format!("{chapter_id}.mp3")),
+                dir.join(format!("{chapter_id}_en.m4a")),
+                dir.join(format!("{chapter_id}.m4a")),
+                dir.join(format!("{chapter_id}_en.m4b")),
+                dir.join(format!("{chapter_id}.m4b")),
+                dir.join(format!("{chapter_id}_en.flac")),
+                dir.join(format!("{chapter_id}.flac")),
             ]
             .into_iter()
             .find(|p| p.exists())
@@ -657,15 +1034,7 @@ pub fn package_chapters_to_m4b(
 
     let mut executed_ffmpeg = false;
     if !cfg.dry_run {
-        let ffmpeg_exe = cfg
-            .ffmpeg_bin
-            .clone()
-            .or_else(|| {
-                std::env::var_os("LISEOR_FFMPEG")
-                    .filter(|v| !v.is_empty())
-                    .map(PathBuf::from)
-            })
-            .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+        let ffmpeg_exe = resolve_ffmpeg_bin(cfg.ffmpeg_bin.as_deref());
         let mut cmd = Command::new(&ffmpeg_exe);
         cmd.arg("-y")
             .arg("-f")

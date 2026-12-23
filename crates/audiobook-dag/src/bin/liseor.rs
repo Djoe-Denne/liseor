@@ -25,8 +25,8 @@ use audiobook_align::{
 };
 use audiobook_dag::anchor_qc::{calibrate_anchor_dir, validate_anchor_dir, AnchorValidation};
 use audiobook_dag::book::{
-    discover_book_chapters, ingest_epub_to_chapters, package_chapters_to_m4b,
-    BookIngestionManifest, M4bPackageConfig,
+    decode_audio_to_mono_f32, discover_book_chapters, ingest_audiobook_to_chapters,
+    ingest_epub_to_chapters, package_chapters_to_m4b, BookIngestionManifest, M4bPackageConfig,
 };
 use audiobook_dag::character_sheet::{
     build_deterministic_character_sheets, compile_vocal_sheets, discover_book_roster_deterministic,
@@ -42,15 +42,15 @@ use audiobook_dag::render::{
     render_single_narrator_clone,
 };
 use audiobook_dag::{
-    arbitrate_dag_emotions, build_chapter_dag, normalize_fr_for_tts, scan_french_tts_hazards,
-    ArbitrationConfig, BookCastBible, ChapterDag, DagBuildConfig, MicroPauseConfig,
-    VoiceFingerprintEngine,
+    arbitrate_dag_emotions, build_chapter_dag, build_fr_only_chapter_dag, normalize_fr_for_tts,
+    scan_french_tts_hazards, ArbitrationConfig, BookCastBible, ChapterDag, DagBuildConfig,
+    MicroPauseConfig, VoiceFingerprintEngine,
 };
 #[cfg(feature = "ser-onnx")]
 use audiobook_prosody::Emotion2VecClassifier;
 use audiobook_prosody::{
-    analyze_chapter, ensure_rhythm_baseline, load_aligned_transcript, load_pcm_f32_le,
-    load_wav_mono_f32, summarize_word_span, ChapterProsodyReport, ProsodyConfig,
+    analyze_chapter, ensure_rhythm_baseline, load_aligned_transcript, summarize_word_span,
+    ChapterProsodyReport, ProsodyConfig,
 };
 use audiobook_tts::{
     EmotionBucket, ModelSource, PersonaVoiceSpec, QuantizeMode, VoiceAnchorClip, VoiceCloneEngine,
@@ -79,6 +79,9 @@ enum Commands {
     /// Stage 2: Build Hierarchical Narrative DAG (+ optional ECAPA-TDNN, ModernBookNLP, Gemini).
     Dag(DagCmd),
 
+    /// Stage 2 (FR-Only, 0 VRAM): Build an arbitrated ChapterDag directly from French text (no EN ebook/audio needed).
+    DagFr(DagFrCmd),
+
     /// Stage 3 (Whole-Book): Mine verbatim cues and compile editable 4-layer cast_vocal_sheets.json.
     CastBible(CastBibleCmd),
 
@@ -99,6 +102,9 @@ enum Commands {
 
     /// Book Stage A (0 VRAM): Extract clean per-chapter UTF-8 text files from a DRM-free `.epub`.
     IngestEpub(IngestEpubCmd),
+
+    /// Book Stage A2 (0 VRAM): Extract per-chapter 16 kHz mono WAVs from a chaptered `.m4b`/`.m4a` or an `.mp3` folder.
+    IngestM4b(IngestM4bCmd),
 
     /// Book Stage B: Resumable multi-chapter orchestrator sharing a whole-book Cast Bible (+ optional `.m4b` output).
     Book(Box<BookCmd>),
@@ -238,6 +244,25 @@ struct DagCmd {
     device: String,
 
     /// Output path for the `ChapterDag` JSON.
+    #[arg(long)]
+    out: PathBuf,
+}
+
+#[derive(Args, Debug)]
+struct DagFrCmd {
+    /// French chapter plain text (paragraphs separated by blank lines).
+    #[arg(long)]
+    fr: PathBuf,
+
+    /// Optional whole-book `cast_vocal_sheets.json` for temperament priors and arc modifiers.
+    #[arg(long)]
+    cast_bible: Option<PathBuf>,
+
+    /// 1-based chapter index for Layer-3 arc modifier lookup.
+    #[arg(long, default_value_t = 1)]
+    chapter_index: usize,
+
+    /// Output path for the arbitrated `ChapterDag` JSON (feeds directly into `liseor render`).
     #[arg(long)]
     out: PathBuf,
 }
@@ -441,9 +466,13 @@ struct ChapterCmd {
     #[arg(long, default_value_t = 1)]
     chapter_index: usize,
 
-    /// English chapter plain text (exact text fed to `wav2vec2-rs`).
+    /// French-only mode (no EN ebook, EN audio, or LaBSE required; runs `dag-fr -> render`).
+    #[arg(long, default_value_t = false)]
+    fr_only: bool,
+
+    /// English chapter plain text (exact text fed to `wav2vec2-rs`; omitted when `--fr-only` is set).
     #[arg(long)]
-    en: PathBuf,
+    en: Option<PathBuf>,
 
     /// French chapter plain text (published translation).
     #[arg(long)]
@@ -457,9 +486,9 @@ struct ChapterCmd {
     #[arg(long)]
     wav2vec2_dir: Option<PathBuf>,
 
-    /// Source English chapter audio (`.wav` or raw mono f32le `.f32`).
+    /// Source English chapter audio (`.wav`, `.mp3`, `.m4a`, `.m4b`, `.flac`, or raw `.f32`; omitted when `--fr-only` is set).
     #[arg(long)]
-    audio: PathBuf,
+    audio: Option<PathBuf>,
 
     #[arg(long, default_value_t = 16_000)]
     sample_rate: u32,
@@ -467,9 +496,9 @@ struct ChapterCmd {
     #[arg(long, default_value_t = 0)]
     audio_offset_ms: u64,
 
-    /// Local directory containing `LaBSE` or `multilingual-e5` weights.
+    /// Local directory containing `LaBSE` or `multilingual-e5` weights (omitted when `--fr-only` is set).
     #[arg(long)]
-    labse_dir: PathBuf,
+    labse_dir: Option<PathBuf>,
 
     /// Optional `Qwen3-TTS-*-Base` dir containing `speaker_encoder.*` (~45 MB) for ECAPA-TDNN voice clustering.
     #[arg(long)]
@@ -618,6 +647,25 @@ struct IngestEpubCmd {
 }
 
 #[derive(Args, Debug)]
+struct IngestM4bCmd {
+    /// Input chaptered `.m4b`/`.m4a` file OR directory of ordered `.mp3`/`.m4a`/`.flac` chapter files.
+    #[arg(long)]
+    input: PathBuf,
+
+    /// Language suffix written on extracted chapter WAVs (`en` -> `ch01_en.wav`).
+    #[arg(long, default_value = "en")]
+    lang: String,
+
+    /// Output directory for `chNN_<lang>.wav` (`16 kHz` mono PCM) and `audio_manifest_<lang>.json`.
+    #[arg(long)]
+    out_dir: PathBuf,
+
+    /// Optional explicit path to `ffmpeg` executable (falls back to `LISEOR_FFMPEG` env var, then `PATH`).
+    #[arg(long)]
+    ffmpeg_bin: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
 struct BookCmd {
     /// Directory containing paired `chNN_en.txt` and `chNN_fr.txt` chapter files.
     #[arg(long)]
@@ -752,18 +800,7 @@ struct PackageM4bCmd {
 }
 
 fn load_audio_trimmed(path: &Path, sample_rate: u32, offset_ms: u64) -> Result<(Vec<f32>, u32)> {
-    let (samples, sr) = if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
-    {
-        load_wav_mono_f32(path)?
-    } else {
-        (load_pcm_f32_le(path)?, sample_rate)
-    };
-    let offset_samples = ((offset_ms * sr as u64) / 1000) as usize;
-    let trimmed = samples[offset_samples.min(samples.len())..].to_vec();
-    Ok((trimmed, sr))
+    decode_audio_to_mono_f32(path, sample_rate, offset_ms, None)
 }
 
 fn load_cast_bible(path: &Path) -> Result<BookCastBible> {
@@ -1151,15 +1188,7 @@ fn run_ser_onnx_pass(
     model_onnx: &Path,
     device: &str,
 ) -> Result<()> {
-    let (samples, sr) = if audio_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
-    {
-        load_wav_mono_f32(audio_path)?
-    } else {
-        (load_pcm_f32_le(audio_path)?, sample_rate)
-    };
+    let (samples, sr) = decode_audio_to_mono_f32(audio_path, sample_rate, 0, None)?;
 
     let clf = Emotion2VecClassifier::load(model_onnx, device)?;
     let mut classified = 0usize;
@@ -1410,6 +1439,30 @@ fn run_render(cmd: &RenderCmd) -> Result<()> {
     Ok(())
 }
 
+fn run_dag_fr(cmd: &DagFrCmd) -> Result<()> {
+    let t0 = Instant::now();
+    let fr_text = fs::read_to_string(&cmd.fr)
+        .with_context(|| format!("Failed to read {}", cmd.fr.display()))?;
+    let bible = match &cmd.cast_bible {
+        Some(p) => Some(load_cast_bible(p)?),
+        None => None,
+    };
+    let dag = build_fr_only_chapter_dag(&fr_text, bible.as_ref(), Some(cmd.chapter_index))?;
+    if let Some(parent) = cmd.out.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&cmd.out, serde_json::to_string_pretty(&dag)?)?;
+    println!(
+        "[Stage 2/DagFr] DONE in {:.2}s | nodes={} (dlg={}, 0-LLM={:.1}%) -> {}",
+        t0.elapsed().as_secs_f64(),
+        dag.stats.total_nodes,
+        dag.stats.dialogue_nodes,
+        dag.stats.dialogue_attribution_pct,
+        cmd.out.display()
+    );
+    Ok(())
+}
+
 fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
     let t_all = Instant::now();
     fs::create_dir_all(&cmd.out_dir)?;
@@ -1425,6 +1478,82 @@ fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
 
     let reuse = cmd.resume && !cmd.force;
 
+    if cmd.fr_only {
+        if reuse && arb_path.exists() {
+            println!(
+                "[FR-Only/DagFr] Reusing existing checkpoint ({})",
+                arb_path.display()
+            );
+        } else {
+            run_dag_fr(&DagFrCmd {
+                fr: cmd.fr.clone(),
+                cast_bible: cmd.cast_bible.clone(),
+                chapter_index: cmd.chapter_index,
+                out: arb_path.clone(),
+            })?;
+        }
+        if matches!(
+            cmd.stop_after,
+            StopAfter::ForceAlign | StopAfter::Align | StopAfter::Dag | StopAfter::Arbitrate
+        ) {
+            return Ok(());
+        }
+        let dry_blocks = cmd.stop_after == StopAfter::Blocks;
+        run_render(&RenderCmd {
+            dag_json: arb_path,
+            prosody_json: None,
+            cast_bible: cmd.cast_bible.clone(),
+            chapter_index: cmd.chapter_index,
+            start_node: cmd.start_node,
+            end_node: cmd.end_node,
+            out_dir: cmd.out_dir.clone(),
+            base_model_dir: if dry_blocks {
+                None
+            } else {
+                cmd.base_model_dir.clone()
+            },
+            anchors_dir: cmd.anchors_dir.clone(),
+            ref_neutral_wav: cmd.ref_neutral_wav.clone(),
+            ref_neutral_text: cmd.ref_neutral_text.clone(),
+            local_out_wav: format!("{}_liseor_local.wav", cmd.chapter),
+            gemini_tts_model: if dry_blocks {
+                None
+            } else {
+                cmd.gemini_tts_model.clone()
+            },
+            gemini_voice: cmd.gemini_voice.clone(),
+            env_file: cmd.env_file.clone(),
+            cloud_out_wav: format!("{}_liseor_cloud.wav", cmd.chapter),
+            ml_micropauses: cmd.ml_micropauses,
+            breath: cmd.breath,
+            lora_inline_tags: cmd.lora_inline_tags,
+            audio_arousal_weight: cmd.audio_arousal_weight,
+            device: cmd.device.clone(),
+            quantize: cmd.quantize.clone(),
+            resume: reuse,
+        })?;
+        println!(
+            "\n=== Liseor chapter '{}' (FR-only) complete in {:.2}s -> {} ===",
+            cmd.chapter,
+            t_all.elapsed().as_secs_f64(),
+            cmd.out_dir.display()
+        );
+        return Ok(());
+    }
+
+    let en_path = cmd
+        .en
+        .as_ref()
+        .context("--en is required unless --fr-only is set")?;
+    let audio_path = cmd
+        .audio
+        .as_ref()
+        .context("--audio is required unless --fr-only is set")?;
+    let labse_dir = cmd
+        .labse_dir
+        .as_ref()
+        .context("--labse-dir is required unless --fr-only is set")?;
+
     // Stage 0: Optional in-process `wav2vec2-rs` CTC Forced Alignment
     if cmd.aligned.is_none() {
         if reuse && aligned_path.exists() {
@@ -1437,8 +1566,8 @@ fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
                 bail!("Provide either --aligned <aligned.json> or --wav2vec2-dir <model_dir>");
             };
             run_force_align(&ForceAlignCmd {
-                en: cmd.en.clone(),
-                audio: cmd.audio.clone(),
+                en: en_path.clone(),
+                audio: audio_path.clone(),
                 sample_rate: cmd.sample_rate,
                 audio_offset_ms: cmd.audio_offset_ms,
                 wav2vec2_dir: wav2vec2_dir.clone(),
@@ -1462,13 +1591,13 @@ fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
         );
     } else {
         run_align(&AlignCmd {
-            en: cmd.en.clone(),
+            en: en_path.clone(),
             fr: cmd.fr.clone(),
             aligned: aligned_path.clone(),
-            audio: cmd.audio.clone(),
+            audio: audio_path.clone(),
             sample_rate: cmd.sample_rate,
             audio_offset_ms: cmd.audio_offset_ms,
-            labse_dir: cmd.labse_dir.clone(),
+            labse_dir: labse_dir.clone(),
             device: cmd.device.clone(),
             out_prosody: prosody_path.clone(),
             out_triple: triple_path.clone(),
@@ -1488,12 +1617,12 @@ fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
         run_dag(&DagCmd {
             triple: triple_path.clone(),
             chapter: cmd.chapter.clone(),
-            audio: Some(cmd.audio.clone()),
+            audio: Some(audio_path.clone()),
             sample_rate: cmd.sample_rate,
             audio_offset_ms: cmd.audio_offset_ms,
             speaker_model_dir: cmd.speaker_model_dir.clone(),
             cluster_threshold: 0.80,
-            en: Some(cmd.en.clone()),
+            en: Some(en_path.clone()),
             modern_qa_dir: cmd.modern_qa_dir.clone(),
             gemini_model: cmd.gemini_enrich_model.clone(),
             env_file: cmd.env_file.clone(),
@@ -1519,7 +1648,7 @@ fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
         run_arbitrate(&ArbitrateCmd {
             dag_json: dag_path.clone(),
             prosody_json: Some(prosody_path.clone()),
-            audio: Some(cmd.audio.clone()),
+            audio: Some(audio_path.clone()),
             sample_rate: cmd.sample_rate,
             audio_offset_ms: cmd.audio_offset_ms,
             ser_model_onnx: resolved_ser_onnx.clone(),
@@ -1835,14 +1964,15 @@ fn run_book(cmd: &BookCmd) -> Result<()> {
         run_chapter(&ChapterCmd {
             chapter: ch.chapter_id.clone(),
             chapter_index: ch.index,
-            en: ch.en_txt.clone(),
+            fr_only: false,
+            en: Some(ch.en_txt.clone()),
             fr: ch.fr_txt.clone(),
             aligned: ch.aligned_json.clone(),
             wav2vec2_dir: cmd.wav2vec2_dir.clone(),
-            audio: audio.clone(),
+            audio: Some(audio.clone()),
             sample_rate: 16_000,
             audio_offset_ms: cmd.audio_offset_ms,
-            labse_dir: cmd.labse_dir.clone(),
+            labse_dir: Some(cmd.labse_dir.clone()),
             speaker_model_dir: None,
             base_model_dir: cmd.base_model_dir.clone(),
             modern_qa_dir: None,
@@ -1973,6 +2103,44 @@ fn run_package_m4b(cmd: &PackageM4bCmd) -> Result<()> {
     Ok(())
 }
 
+fn run_ingest_m4b(cmd: &IngestM4bCmd) -> Result<()> {
+    let t0 = Instant::now();
+    let manifest = ingest_audiobook_to_chapters(
+        &cmd.input,
+        &cmd.lang,
+        &cmd.out_dir,
+        cmd.ffmpeg_bin.as_deref(),
+    )?;
+    let total_min: f64 = manifest
+        .chapters
+        .iter()
+        .map(|c| c.duration_ms as f64)
+        .sum::<f64>()
+        / 60_000.0;
+    println!(
+        "[IngestM4B] DONE in {:.2}s | '{}' | {} chapter WAVs ({:.1} min total, {} Hz mono) -> {}",
+        t0.elapsed().as_secs_f64(),
+        manifest.source,
+        manifest.chapters.len(),
+        total_min,
+        manifest.sample_rate,
+        cmd.out_dir.display()
+    );
+    for ch in manifest.chapters.iter().take(15) {
+        println!(
+            "  [{:02}] {:<14} {:>5.1}m | {}",
+            ch.index,
+            ch.filename,
+            ch.duration_ms as f64 / 60_000.0,
+            ch.title
+        );
+    }
+    if manifest.chapters.len() > 15 {
+        println!("  ... (+{} more chapters)", manifest.chapters.len() - 15);
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -1986,6 +2154,7 @@ fn main() -> Result<()> {
         Commands::ForceAlign(cmd) => run_force_align(&cmd),
         Commands::Align(cmd) => run_align(&cmd),
         Commands::Dag(cmd) => run_dag(&cmd),
+        Commands::DagFr(cmd) => run_dag_fr(&cmd),
         Commands::CastBible(cmd) => run_cast_bible(&cmd),
         Commands::Arbitrate(cmd) => run_arbitrate(&cmd),
         Commands::Render(cmd) => run_render(&cmd),
@@ -1993,6 +2162,7 @@ fn main() -> Result<()> {
         Commands::Normalize(cmd) => run_normalize(&cmd),
         Commands::CheckAnchors(cmd) => run_check_anchors(&cmd),
         Commands::IngestEpub(cmd) => run_ingest_epub(&cmd),
+        Commands::IngestM4b(cmd) => run_ingest_m4b(&cmd),
         Commands::Book(cmd) => run_book(&cmd),
         Commands::PackageM4b(cmd) => run_package_m4b(&cmd),
     }

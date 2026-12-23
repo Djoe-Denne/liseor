@@ -33,7 +33,9 @@ pub use crate::arbitrate::{
     EmotionArbitrationTrace, SerValenceVote, TextValence, TextValenceSignal,
 };
 pub use crate::book::{
-    discover_book_chapters, generate_ffmetadata, ingest_epub_to_chapters, package_chapters_to_m4b,
+    decode_audio_to_mono_f32, discover_book_chapters, generate_ffmetadata,
+    ingest_audiobook_to_chapters, ingest_epub_to_chapters, package_chapters_to_m4b,
+    resolve_ffmpeg_bin, resolve_ffprobe_bin, AudioChapterEntry, AudioIngestionManifest,
     BookChapterEntry, BookIngestionManifest, ChapterAudioEntry, M4bPackageConfig, M4bPackageResult,
     PairedChapterInputs,
 };
@@ -352,6 +354,124 @@ pub fn build_chapter_dag(
     Ok(dag)
 }
 
+/// Split a single French paragraph into literary sentences while protecting abbreviations (`M.`,
+/// `MM.`, `Dr.`, `etc.`), decimal numbers, and ellipses (`...`).
+pub fn split_french_sentences_for_dag(paragraph: &str) -> Vec<String> {
+    let clean = paragraph.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.is_empty() {
+        return Vec::new();
+    }
+    let tokens: Vec<&str> = clean.split(' ').collect();
+    let mut sents = Vec::new();
+    let mut cur: Vec<&str> = Vec::new();
+
+    for (idx, &tok) in tokens.iter().enumerate() {
+        cur.push(tok);
+        let trimmed = tok.trim_end_matches(['»', '”', '"', ')', ']']);
+        let ends_sent = trimmed.ends_with('.')
+            || trimmed.ends_with('!')
+            || trimmed.ends_with('?')
+            || trimmed.ends_with('…');
+        if !ends_sent {
+            continue;
+        }
+        // Protect ellipses (`...`) when followed by a lowercase continuation
+        let next_starts_lower = tokens
+            .get(idx + 1)
+            .and_then(|t| {
+                t.trim_start_matches(['«', '“', '(', '–', '—', '-'])
+                    .chars()
+                    .next()
+            })
+            .is_some_and(|c| c.is_lowercase());
+        if trimmed.ends_with("...") && next_starts_lower {
+            continue;
+        }
+        // Protect standard French abbreviations (`M.`, `MM.`, `Mme.`, `Dr.`, `Pr.`, `etc.`, `St.`)
+        let low = trimmed.to_lowercase();
+        let is_abbrev = matches!(
+            low.as_str(),
+            "m." | "mm." | "mme." | "mlle." | "dr." | "pr." | "etc." | "st." | "ste." | "p."
+        ) || (trimmed.len() == 2
+            && trimmed.ends_with('.')
+            && trimmed.chars().next().is_some_and(|c| c.is_uppercase()));
+        if is_abbrev {
+            continue;
+        }
+        // Keep `"Bonjour ! dit-il"` / `"Va-t'en ! » répondit"` attached to its lowercase incise!
+        if next_starts_lower {
+            continue;
+        }
+        sents.push(cur.join(" "));
+        cur.clear();
+    }
+    if !cur.is_empty() {
+        sents.push(cur.join(" "));
+    }
+    sents
+}
+
+/// Build a full arbitrated [`ChapterDag`] directly from French chapter text (`FR-only` mode,
+/// zero English ebook / zero English audio required).
+///
+/// Reuses the exact same deterministic French dialogue/incise parser, temporal `CharacterRegistry`,
+/// optional whole-book `BookCastBible` priors, `G_text` semantic valence, and temporal narratology
+/// smoothing so `liseor render` can synthesize any French novel with Classic ML micro-pauses,
+/// Pure-Rust "La Boîte" aside DSP, and studio mastering even when no English audiobook exists.
+pub fn build_fr_only_chapter_dag(
+    fr_text: &str,
+    cast_bible: Option<&BookCastBible>,
+    chapter_index: Option<usize>,
+) -> Result<ChapterDag> {
+    let normalized = fr_text.replace("\r\n", "\n");
+    let mut units = Vec::new();
+    let mut unit_index = 0usize;
+
+    for (para_idx, raw_para) in normalized.split("\n\n").enumerate() {
+        let para = raw_para.trim();
+        if para.is_empty() {
+            continue;
+        }
+        for sent in split_french_sentences_for_dag(para) {
+            units.push(audiobook_align::ProjectedUnit {
+                unit_index,
+                bead_index: unit_index,
+                bead_type: "fr_only".to_string(),
+                paragraph_index_fr: Some(para_idx),
+                split_from_changepoint: false,
+                bitext_similarity: 1.0,
+                en_text: String::new(),
+                fr_text: sent,
+                en_span: None,
+                fr_span: None,
+                prosody: None,
+            });
+            unit_index += 1;
+        }
+    }
+
+    let report = TripleAlignmentReport {
+        en_sentence_count: 0,
+        fr_sentence_count: units.len(),
+        bead_count: units.len(),
+        unit_count: units.len(),
+        changepoint_splits: 0,
+        median_similarity: 1.0,
+        min_similarity: 1.0,
+        unmapped_audio_beads: 0,
+        units,
+    };
+
+    let mut dag = build_chapter_dag(&report, None, None, DagBuildConfig::default())?;
+    arbitrate_dag_emotions(
+        &mut dag,
+        cast_bible,
+        chapter_index,
+        &ArbitrationConfig::default(),
+    );
+    Ok(dag)
+}
+
 fn resolve_turn_speaker(
     registry: &mut CharacterRegistry,
     incise: Option<&crate::parser::InciseInfo>,
@@ -648,5 +768,32 @@ mod tests {
         );
         assert_eq!(dag.stats.llm_escalation_count, 0);
         assert_eq!(dag.stats.dialogue_attribution_pct, 100.0);
+    }
+
+    #[test]
+    fn builds_fr_only_dag_preserving_french_incises_and_abbreviations() {
+        let fr = "Le Dr Martin observa l'horizon en silence.\n\n\
+                  – C'est impossible ! s'écria Nadia en reculant.\n\n\
+                  – Calmez-vous, répondit Martin avec froideur.";
+        let dag = build_fr_only_chapter_dag(fr, None, Some(1)).unwrap();
+        assert!(
+            dag.nodes.len() >= 4,
+            "expected >=4 nodes, got {}",
+            dag.nodes.len()
+        );
+        assert!(
+            dag.nodes[0].fr_text.contains("Dr Martin"),
+            "Dr. must not split sentence: {}",
+            dag.nodes[0].fr_text
+        );
+        let dlgs: Vec<(&str, &str)> = dag
+            .nodes
+            .iter()
+            .filter(|n| n.segment_kind == SegmentKind::Dialogue)
+            .map(|n| (n.speaker_id.as_str(), n.fr_text.as_str()))
+            .collect();
+        assert_eq!(dlgs.len(), 2, "got: {dlgs:?}");
+        assert_eq!(dlgs[0].0, "nadia");
+        assert_eq!(dlgs[1].0, "martin");
     }
 }

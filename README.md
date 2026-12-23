@@ -127,14 +127,16 @@ Every stage in `liseor chapter` can also be invoked independently:
 
 ```powershell
 liseor force-align   ...   # Stage 0: aligned.json via wav2vec2-rs (--features forced-align)
-liseor align         ...   # Stage 1: prosody.json + triple.json
-liseor dag           ...   # Stage 2: dag.json
+liseor align         ...   # Stage 1: prosody.json + triple.json (accepts .wav/.mp3/.m4a/.m4b/.flac/.f32)
+liseor dag           ...   # Stage 2: dag.json (Triple-Source)
+liseor dag-fr        ...   # Stage 2 (FR-Only, 0 VRAM): dag_arbitrated.json from French text only
 liseor cast-bible    ...   # Stage 3: cast_vocal_sheets.json (whole book)
 liseor arbitrate     ...   # Stage 4: dag_arbitrated.json
 liseor render        ...   # Stage 5: blocks.json + local/cloud WAV
 liseor normalize     ...   # Utility (0 VRAM): French Hard Sci-Fi normalizer & hazard scanner
-liseor check-anchors ...   # Utility (0 VRAM): Acoustic QC scorecard for narrator anchor banks
+liseor check-anchors ...   # Utility (0 VRAM): Acoustic QC + WSOLA tempo calibration (--calibrate-out)
 liseor ingest-epub   ...   # Book A  (0 VRAM): DRM-free EPUB -> paired chapter text files
+liseor ingest-m4b    ...   # Book A2 (0 VRAM): Chaptered .m4b/.m4a or .mp3 folder -> 16 kHz chapter WAVs
 liseor book          ...   # Book B: Resumable whole-book orchestrator (+ optional .m4b)
 liseor package-m4b   ...   # Book C  (0 VRAM): Chapter WAVs -> FFMETADATA1 + chaptered .m4b
 ```

@@ -259,6 +259,12 @@ All of the following commands run **100% on CPU (`0 VRAM`)**:
 .\target\release\liseor.exe ingest-epub --epub path\to\novel_fr.epub --lang fr --out-dir work\chapters
 .\target\release\liseor.exe ingest-epub --epub path\to\novel_en.epub --lang en --out-dir work\chapters
 
+# Extract per-chapter 16 kHz WAVs from a chaptered .m4b/.m4a audiobook OR an .mp3 folder (also supports direct .mp3/.m4a/.m4b input in align/chapter/book!)
+.\target\release\liseor.exe ingest-m4b --input path\to\audiobook_en.m4b --lang en --out-dir work\audio_en
+
+# French-only mode (0 EN ebook / 0 EN audio required — runs French DAG + Cast Bible + ML micro-pauses + Hard SF normalizer + La Boîte + Qwen3-TTS)
+.\target\release\liseor.exe chapter --fr-only --fr work\chapters\ch01_fr.txt --cast-bible work\cast_bible\cast_vocal_sheets.json --base-model-dir models\Qwen3-TTS-12Hz-1.7B-Base --anchors-dir work\anchors_calibrated --out-dir work\ch01_fr_only
+
 # Run whole-book multi-chapter pipeline (shares one Cast Bible, resumable, optional --chapters subset & .m4b output)
 .\target\release\liseor.exe book `
   --chapters-dir work\chapters `

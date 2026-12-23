@@ -578,13 +578,17 @@ pub fn inject_ml_micropauses(
         }
 
         // 7. Never split tight shared-subject verb doublets (`"qui pullulent et se multiplient"`,
-        //    `"s'agitent et s'éloignent"`): French grammar omits the comma before `et`/`ou` inside
-        //    a paired `qui + V et V` or reflexive `V et se/s' V` doublet, while preserving genuine
-        //    clause-turn commas (`"saisit vivement sa jaquette, et sortit sur la route"`).
+        //    `"étaient examinés et étudiés"`, `"s'agitent et s'éloignent"`): French grammar omits
+        //    the comma before `et`/`ou` inside a paired `qui + V et V`, `aux + Vpp et Vpp`, or
+        //    reflexive `V et se/s' V` doublet, while preserving genuine clause-turn commas
+        //    (`"saisit vivement sa jaquette, et sortit sur la route"`).
         if matches!(w2.as_str(), "et" | "ou") {
-            let prev_is_qui = *idx >= 1
-                && !has_trailing_punct(raw_tokens[*idx - 1])
-                && norm_fr(raw_tokens[*idx - 1]) == "qui";
+            let prev_norm = if *idx >= 1 && !has_trailing_punct(raw_tokens[*idx - 1]) {
+                norm_fr(raw_tokens[*idx - 1])
+            } else {
+                String::new()
+            };
+            let prev_is_qui_or_aux = prev_norm == "qui" || in_list(&prev_norm, AUX_VERBS);
             let w3_base = if idx + 2 < raw_tokens.len() {
                 stem_before_apostrophe(raw_tokens[idx + 2])
             } else {
@@ -592,7 +596,7 @@ pub fn inject_ml_micropauses(
             };
             let w1_norm = norm_fr(raw_tokens[*idx]);
             let w1_verbish = is_verb_like(&w1_norm, false) || w1_norm.ends_with("ent");
-            if prev_is_qui || (matches!(w3_base.as_str(), "se" | "s") && w1_verbish) {
+            if prev_is_qui_or_aux || (matches!(w3_base.as_str(), "se" | "s") && w1_verbish) {
                 continue;
             }
         }
@@ -753,6 +757,18 @@ mod tests {
         assert!(
             !out_doublet.contains("pullulent, et"),
             "must not split tight verb doublet 'qui pullulent et se multiplient': {out_doublet} ({rec_doublet:?})"
+        );
+
+        let (out_passive, _) = inject_ml_micropauses(
+            "tandis que les hommes s'absorbaient dans leurs occupations, ils étaient examinés et étudiés d'aussi près que possible.",
+            false,
+            1,
+            300,
+            &cfg,
+        );
+        assert!(
+            !out_passive.contains("examinés, et"),
+            "must not split passive doublet 'étaient examinés et étudiés': {out_passive}"
         );
     }
 }
