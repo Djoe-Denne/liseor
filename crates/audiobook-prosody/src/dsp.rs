@@ -76,6 +76,63 @@ pub fn rms_db(samples: &[f32]) -> f32 {
     }
 }
 
+/// Estimate median Harmonics-to-Noise Ratio (`HNR` in dB) across active voiced `32 ms` frames
+/// using normalized autocorrelation peak `r_max`: `10 * log10(r_max / (1 - r_max))`.
+///
+/// Lower `HNR` (~`1.5–2.8 dB`) flags dry, creaky, or breathy skeptical/dubitative phonation,
+/// while clean resonant modal speech sits higher (`3.5–10+ dB`).
+pub fn estimate_hnr_db(samples: &[f32], sample_rate: u32, fmin_hz: f32, fmax_hz: f32) -> f32 {
+    if samples.len() < 128 || sample_rate == 0 {
+        return 0.0;
+    }
+    let win = ((sample_rate as f32 * 0.032).round() as usize).max(128);
+    let hop = (win / 2).max(64);
+    let lag_min = ((sample_rate as f32 / fmax_hz.max(50.0)).floor() as usize).max(2);
+    let lag_max = ((sample_rate as f32 / fmin_hz.max(30.0)).ceil() as usize).min(win / 2);
+    if samples.len() < win || lag_max <= lag_min + 2 {
+        return 0.0;
+    }
+
+    let mut hnrs = Vec::new();
+    let mut pos = 0usize;
+    while pos + win <= samples.len() {
+        let fr = &samples[pos..pos + win];
+        if rms_db(fr) >= -44.0 {
+            let mean: f32 = fr.iter().copied().sum::<f32>() / (win as f32);
+            let mut r0 = 0.0f64;
+            for &x in fr {
+                let d = (x - mean) as f64;
+                r0 += d * d;
+            }
+            if r0 > 1e-9 {
+                let mut best_r = 0.0f64;
+                for lag in lag_min..=lag_max {
+                    let mut sum = 0.0f64;
+                    let lim = win - lag;
+                    for j in 0..lim {
+                        sum += ((fr[j] - mean) as f64) * ((fr[j + lag] - mean) as f64);
+                    }
+                    let r = sum / r0;
+                    if r > best_r {
+                        best_r = r;
+                    }
+                }
+                if best_r > 0.40 {
+                    let denom = (1.0 - best_r).max(1e-4);
+                    let hnr = (10.0 * (best_r / denom).log10()) as f32;
+                    hnrs.push(hnr.clamp(-5.0, 25.0));
+                }
+            }
+        }
+        pos += hop;
+    }
+    if hnrs.is_empty() {
+        0.0
+    } else {
+        median_f32(&hnrs)
+    }
+}
+
 /// Estimate spectral tilt in dB (`10 * log10(E_high / E_low)`) using a 1-pole low-pass filter
 /// split at `cutoff_hz` (typically 1000 Hz).
 ///

@@ -497,6 +497,13 @@ pub fn build_single_narrator_blocks(
                 } else if (cur_l as i32 - prev_l as i32).abs() >= 2 && !prev_ends_comma {
                     // Never weld two complete sentences with a large arousal gap
                     true
+                } else if !prev_ends_comma
+                    && ((prev.directive.emotion == EmotionBucket::Ironic)
+                        != (node.directive.emotion == EmotionBucket::Ironic))
+                {
+                    // Keep dubitative/skeptical sentences in their own block so ICL switches
+                    // cleanly to the narrator's `ironic` anchor on the puzzled observation!
+                    true
                 } else {
                     // Split long multi-sentence narration paragraphs cleanly between sentences
                     cur_chars + clean.len() > 240 && !prev_ends_comma

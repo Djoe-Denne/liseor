@@ -27,8 +27,14 @@ pub fn emotion_arousal_level(emotion: EmotionBucket, intensity: f32) -> u8 {
         EmotionBucket::Tense
         | EmotionBucket::Ominous
         | EmotionBucket::Warm
-        | EmotionBucket::Sad
-        | EmotionBucket::Ironic => 2,
+        | EmotionBucket::Sad => 2,
+        EmotionBucket::Ironic => {
+            if intensity >= 0.68 {
+                2
+            } else {
+                1
+            }
+        }
         EmotionBucket::Fear | EmotionBucket::Anger => {
             if intensity >= 0.72 {
                 3
@@ -958,6 +964,11 @@ mod tests {
                 f0_slope_st_per_sec: 0.0,
                 rms_p90_z: z_rms,
                 rms_dynamic_range_db: 4.0,
+                final_f0_slope_st_per_sec: 0.0,
+                final_f0_delta_st: 0.0,
+                rms_tail_db: 0.0,
+                hnr_db: 0.0,
+                f0_iqr_semitones: 0.0,
                 ser_emotion: None,
             }),
             directive: DeliveryDirective::new(emo)
@@ -1307,6 +1318,11 @@ mod tests {
             f0_slope_st_per_sec: 0.0,
             rms_p90_z: z_rms,
             rms_dynamic_range_db: 5.0,
+            final_f0_slope_st_per_sec: 0.0,
+            final_f0_delta_st: 0.0,
+            rms_tail_db: 0.0,
+            hnr_db: 0.0,
+            f0_iqr_semitones: 0.0,
             ser_emotion: Some(SerEmotionScores::from_probs(&probs)),
         };
 

@@ -16,9 +16,9 @@ use anyhow::{Context, Result};
 
 pub use changepoint::{detect_change_points, ChangePointConfig};
 pub use dsp::{
-    estimate_f0_yin, hz_to_semitones, load_pcm_f32_le, load_wav_mono_f32, median_f32, rms_db,
-    robust_mad_f32, segment_pitch_guard_metrics, segment_pitch_quantiles, segment_pitch_stats,
-    spectral_tilt_db,
+    estimate_f0_yin, estimate_hnr_db, hz_to_semitones, load_pcm_f32_le, load_wav_mono_f32,
+    median_f32, rms_db, robust_mad_f32, segment_pitch_guard_metrics, segment_pitch_quantiles,
+    segment_pitch_stats, spectral_tilt_db,
 };
 pub use schema::{
     AcousticEnergyHint, AcousticPacingHint, AcousticShiftKind, AlignedTranscript, AlignedWord,
@@ -104,6 +104,7 @@ pub fn analyze_chapter(
     let mut raw_f0: Vec<Option<f32>> = Vec::with_capacity(n);
     let mut raw_voiced = Vec::with_capacity(n);
     let mut raw_tilt = Vec::with_capacity(n);
+    let mut raw_hnr = Vec::with_capacity(n);
     let mut raw_wps = Vec::with_capacity(n);
 
     for (i, w) in aligned_words.iter().enumerate() {
@@ -122,11 +123,13 @@ pub fn analyze_chapter(
         let (f0_med, voiced) =
             segment_pitch_stats(slice, sample_rate, cfg.f0_min_hz, cfg.f0_max_hz);
         let tilt = spectral_tilt_db(slice, sample_rate, cfg.spectral_tilt_cutoff_hz);
+        let hnr = estimate_hnr_db(slice, sample_rate, cfg.f0_min_hz, cfg.f0_max_hz);
 
         raw_rms.push(db);
         raw_f0.push(f0_med);
         raw_voiced.push(voiced);
         raw_tilt.push(tilt);
+        raw_hnr.push(hnr);
 
         // Local speaking rate (words/sec) over a centered window around word `i`,
         // clamped at breath pauses (>= 250ms) so regimes never smear across pauses.
@@ -219,6 +222,7 @@ pub fn analyze_chapter(
             z_f0,
             z_rate,
             z_tilt,
+            hnr_db: raw_hnr[i],
         });
     }
 
@@ -419,6 +423,25 @@ pub fn summarize_word_span(
 
     let f0_p90_semitones = percentile_f32(&f0_st_vals, 0.90).unwrap_or(0.0);
     let f0_slope_st_per_sec = compute_f0_slope_st_per_sec(slice);
+    let (final_f0_slope_st_per_sec, final_f0_delta_st) = compute_final_f0_contour(slice);
+    let rms_tail_db = compute_rms_tail_db(&rms_vals);
+    let hnr_vals: Vec<f32> = slice
+        .iter()
+        .filter(|w| w.voiced_ratio >= 0.25 && w.hnr_db != 0.0)
+        .map(|w| w.hnr_db)
+        .collect();
+    let hnr_db = if hnr_vals.is_empty() {
+        0.0
+    } else {
+        median_f32(&hnr_vals)
+    };
+    let f0_iqr_semitones = match (
+        percentile_f32(&f0_st_vals, 0.75),
+        percentile_f32(&f0_st_vals, 0.25),
+    ) {
+        (Some(p75), Some(p25)) => (p75 - p25).max(0.0),
+        _ => 0.0,
+    };
     let z_rms_vals: Vec<f32> = slice.iter().map(|w| w.z_rms).collect();
     let rms_p90_z = percentile_f32(&z_rms_vals, 0.90).unwrap_or(z_rms);
     let rms_dynamic_range_db = match (
@@ -462,8 +485,61 @@ pub fn summarize_word_span(
         f0_slope_st_per_sec,
         rms_p90_z,
         rms_dynamic_range_db,
+        final_f0_slope_st_per_sec,
+        final_f0_delta_st,
+        rms_tail_db,
+        hnr_db,
+        f0_iqr_semitones,
         ser_emotion: None,
     })
+}
+
+fn compute_final_f0_contour(slice: &[WordProsody]) -> (f32, f32) {
+    let mut pts: Vec<(f32, f32)> = Vec::new();
+    let t0 = slice.first().map(|w| w.start_ms).unwrap_or(0);
+    for w in slice {
+        if let Some(st) = w.f0_semitones {
+            let mid_sec = ((w.start_ms + w.end_ms) / 2).saturating_sub(t0) as f32 / 1000.0;
+            pts.push((mid_sec, st));
+        }
+    }
+    let n = pts.len();
+    if n < 3 {
+        return (0.0, 0.0);
+    }
+    let tail_start = ((n as f32 * 0.65).floor() as usize).min(n.saturating_sub(2));
+    let head_end = ((n as f32 * 0.65).ceil() as usize).max(1).min(n);
+    let head_vals: Vec<f32> = pts[..head_end].iter().map(|(_, y)| *y).collect();
+    let tail_vals: Vec<f32> = pts[tail_start..].iter().map(|(_, y)| *y).collect();
+    let delta = median_f32(&tail_vals) - median_f32(&head_vals);
+
+    let tail = &pts[tail_start..];
+    let tn = tail.len() as f32;
+    let mx = tail.iter().map(|(x, _)| *x).sum::<f32>() / tn;
+    let my = tail.iter().map(|(_, y)| *y).sum::<f32>() / tn;
+    let mut num = 0.0f32;
+    let mut den = 0.0f32;
+    for &(x, y) in tail {
+        let dx = x - mx;
+        num += dx * (y - my);
+        den += dx * dx;
+    }
+    let slope = if den < 0.02 {
+        0.0
+    } else {
+        (num / den).clamp(-30.0, 30.0)
+    };
+    (slope, delta)
+}
+
+fn compute_rms_tail_db(rms_vals: &[f32]) -> f32 {
+    let n = rms_vals.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let head_end = ((n as f32 * 0.35).ceil() as usize).max(1).min(n);
+    let tail_start = ((n as f32 * 0.70).floor() as usize).min(n.saturating_sub(1));
+    median_f32(&rms_vals[tail_start..]) - median_f32(&rms_vals[..head_end])
 }
 
 fn percentile_f32(values: &[f32], q: f32) -> Option<f32> {

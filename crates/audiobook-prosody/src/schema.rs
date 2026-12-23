@@ -91,6 +91,9 @@ pub struct WordProsody {
     pub z_rate: f32,
     /// Robust z-score of spectral tilt vs chapter baseline.
     pub z_tilt: f32,
+    /// Median Harmonics-to-Noise Ratio (dB) over voiced frames (lower = dry/creaky/skeptical phonation).
+    #[serde(default)]
+    pub hnr_db: f32,
 }
 
 /// Dominant type of prosodic shift detected at an acoustic change-point.
@@ -317,6 +320,21 @@ pub struct ProsodicSpanSummary {
     /// Expressive energy spread (`p90 - p10` dB) inside the span.
     #[serde(default)]
     pub rms_dynamic_range_db: f32,
+    /// Linear F0 slope over the final ~35% of voiced words (semitones/sec; `>= -3.5` on declarative `.` = suspended/dubitative tail).
+    #[serde(default)]
+    pub final_f0_slope_st_per_sec: f32,
+    /// Median F0 of final ~30% minus first ~65% of voiced words (semitones; `>= -1.2` = suspended/rising tail).
+    #[serde(default)]
+    pub final_f0_delta_st: f32,
+    /// Median RMS (dB) of final ~30% minus first ~35% of words (`>= -1.2` = sustained energy vs declarative fade).
+    #[serde(default)]
+    pub rms_tail_db: f32,
+    /// Median Harmonics-to-Noise Ratio (dB) across voiced words (lower = dry/creaky/skeptical phonation).
+    #[serde(default)]
+    pub hnr_db: f32,
+    /// Interquartile pitch spread (`p75 - p25` semitones) for register/range compression analysis.
+    #[serde(default)]
+    pub f0_iqr_semitones: f32,
     /// Optional 9-class Speech Emotion Recognition scores from `emotion2vec+` ONNX.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ser_emotion: Option<SerEmotionScores>,

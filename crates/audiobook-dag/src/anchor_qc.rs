@@ -250,7 +250,9 @@ pub fn emotion_envelope_bounds(emotion: EmotionBucket) -> (f32, f32, f32, f32) {
     match emotion {
         EmotionBucket::Ominous => (0.74, 0.98, -2.5, 1.2),
         EmotionBucket::Tense => (0.95, 1.22, 0.3, 3.0),
-        EmotionBucket::Warm | EmotionBucket::Ironic => (0.90, 1.18, -0.6, 2.8),
+        EmotionBucket::Warm => (0.90, 1.18, -0.6, 2.8),
+        // Dubitative / skeptical / ironic cadence steps slightly lower with deliberate pacing
+        EmotionBucket::Ironic => (0.80, 1.16, -2.8, 2.2),
         // Visceral Peak fear/anger: require real vocal urgency & heightened pitch, while capping
         // at +5.2 st so ICL stays inside the same narrator's baritone timbre (never +7.4 st shrillness!)
         EmotionBucket::Fear | EmotionBucket::Anger => (1.06, 1.52, 1.5, 5.2),

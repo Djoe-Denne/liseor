@@ -256,6 +256,7 @@ mod tests {
             z_f0,
             z_rate,
             z_tilt: 0.0,
+            hnr_db: 0.0,
         }
     }
 

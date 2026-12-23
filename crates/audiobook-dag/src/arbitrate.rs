@@ -88,6 +88,7 @@ pub enum ArbitrationRule {
     AttributionBypass,
     InternalMonologueDefault,
     AudioWhisperOverride,
+    AudioDubitativeOverride,
     SerHappyDisambiguatedExclamation,
     SerHappyResolvedWarm,
     PanicStateReframedHappyAsUrgency,
@@ -785,7 +786,7 @@ pub fn arbitrate_dag_emotions(
             )
         );
 
-        let (emotion, intensity, rule, note, conflict) = resolve_node_arbitration(
+        let (mut emotion, mut intensity, mut rule, mut note, conflict) = resolve_node_arbitration(
             node.segment_kind,
             node.prosody.as_ref(),
             arousal,
@@ -794,6 +795,30 @@ pub fn arbitrate_dag_emotions(
             in_panic_or_exerted,
             hostile_temperament,
         );
+
+        // Epistemic / Dubitative detection (`Neutral` -> `Ironic` skeptical/puzzled cadence):
+        // `emotion2vec+` has no "dubitative/puzzled" Ekman class and collapses it into `neutral`.
+        // When a declarative sentence combines epistemic doubt lexemes with a suspended final F0
+        // slope + sustained tail energy in the source audiobook (or strong epistemic cue in FR-only),
+        // route cleanly to `EmotionBucket::Ironic` so ICL selects the narrator's dubitative anchor.
+        if emotion == EmotionBucket::Neutral
+            && matches!(
+                node.segment_kind,
+                SegmentKind::Narration | SegmentKind::Dialogue
+            )
+            && !conflict
+            && has_epistemic_doubt_cue(&node.fr_text, &node.en_text)
+            && (node.prosody.is_none()
+                || is_acoustic_dubitative(node.prosody.as_ref(), &node.fr_text, &node.en_text))
+        {
+            emotion = EmotionBucket::Ironic;
+            intensity = 0.58;
+            rule = ArbitrationRule::AudioDubitativeOverride;
+            note = Some(
+                "dubitative/skeptical cadence (suspended declarative tail + epistemic cue)"
+                    .to_string(),
+            );
+        }
 
         // Update directive cleanly while preserving acoustic pacing
         node.directive.segment_kind = node.segment_kind;
@@ -884,6 +909,72 @@ pub fn arbitrate_dag_emotions(
         (dag.stats.total_resolved_without_llm as f32 * 100.0) / total;
 
     summary
+}
+
+/// Detect French/English lexical cues of epistemic doubt, perplexity, or puzzled observation
+/// (e.g. `"paraissaient figés"`, `"n'arrivais pas"`, `"seemed"`, `"could not get"`).
+pub fn has_epistemic_doubt_cue(fr_text: &str, en_text: &str) -> bool {
+    let fr = fr_text.to_ascii_lowercase();
+    let en = en_text.to_ascii_lowercase();
+    const FR_CUES: &[&str] = &[
+        "paraissait",
+        "paraissaient",
+        "semblait",
+        "semblaient",
+        "n’arrivais pas",
+        "n'arrivais pas",
+        "ne parvenais pas",
+        "n’y comprenais",
+        "n'y comprenais",
+        "étrange",
+        "bizarre",
+        "curieusement",
+        "pourtant",
+        "sans doute",
+        "peut-être",
+        "dubitatif",
+        "perplexe",
+        "incertain",
+        "impossible de",
+    ];
+    const EN_CUES: &[&str] = &[
+        "seemed",
+        "appeared",
+        "could not get",
+        "couldn't get",
+        "couldn’t get",
+        "could not tell",
+        "strangely",
+        "oddly",
+        "puzzled",
+        "uncertain",
+        "doubtful",
+        "dubious",
+    ];
+    FR_CUES.iter().any(|&k| fr.contains(k)) || EN_CUES.iter().any(|&k| en.contains(k))
+}
+
+/// Detect the physical acoustic fingerprint of a dubitative / perplexed declarative utterance:
+/// non-interrogative clause whose final F0 remains suspended (`final_f0_slope_st_per_sec >= -3.5`,
+/// `final_f0_delta_st >= -1.8`) with sustained final energy (`rms_tail_db >= -1.5 dB`) rather than
+/// a confident declarative fall.
+pub fn is_acoustic_dubitative(
+    prosody: Option<&ProsodicSpanSummary>,
+    fr_text: &str,
+    en_text: &str,
+) -> bool {
+    let Some(p) = prosody else {
+        return false;
+    };
+    let fr_t = fr_text.trim_end();
+    let en_t = en_text.trim_end();
+    if fr_t.ends_with('?') || fr_t.ends_with('!') || en_t.ends_with('?') || en_t.ends_with('!') {
+        return false;
+    }
+    if p.word_count < 4 || p.speech_duration_ms < 900 || p.voiced_ratio < 0.25 {
+        return false;
+    }
+    p.final_f0_slope_st_per_sec >= -3.5 && p.final_f0_delta_st >= -1.8 && p.rms_tail_db >= -1.5
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1362,6 +1453,11 @@ mod tests {
             f0_slope_st_per_sec: 0.0,
             rms_p90_z: z_rms,
             rms_dynamic_range_db: 4.5,
+            final_f0_slope_st_per_sec: -10.0,
+            final_f0_delta_st: -2.5,
+            rms_tail_db: -3.5,
+            hnr_db: 4.0,
+            f0_iqr_semitones: 2.0,
             ser_emotion: ser.map(|p| SerEmotionScores::from_probs(&p)),
         }
     }
@@ -1773,6 +1869,57 @@ mod tests {
         assert_eq!(
             dag.nodes[1].arbitration.as_ref().unwrap().rule,
             ArbitrationRule::AudioWhisperOverride
+        );
+    }
+
+    #[test]
+    fn dubitative_suspended_declarative_contour_routes_neutral_to_ironic() {
+        // Confident falling declarative narration stays Neutral
+        let n_plain = mk_node(
+            0,
+            0,
+            SegmentKind::Narration,
+            NARRATOR_ID,
+            "Le vent sec traversait la vallée en silence.",
+            "The dry wind crossed the valley in silence.",
+            None,
+            mk_pros(
+                0.0,
+                0.0,
+                AcousticEnergyHint::Normal,
+                Some([0.0, 0.0, 0.0, 0.0, 0.94, 0.0, 0.0, 0.0, 0.06]),
+            ),
+        );
+        // Dubitative observation: suspended final F0 + sustained tail energy + epistemic lexeme
+        let mut p_dub = mk_pros(
+            -0.3,
+            0.0,
+            AcousticEnergyHint::Normal,
+            Some([0.0, 0.0, 0.0, 0.0, 0.92, 0.0, 0.0, 0.0, 0.08]),
+        );
+        p_dub.final_f0_slope_st_per_sec = -1.0;
+        p_dub.final_f0_delta_st = -0.4;
+        p_dub.rms_tail_db = 0.3;
+        p_dub.hnr_db = 2.1;
+        let n_dub = mk_node(
+            1,
+            0,
+            SegmentKind::Narration,
+            NARRATOR_ID,
+            "Les silhouettes paraissaient immobiles au loin, sans jamais se rapprocher.",
+            "The silhouettes seemed motionless in the distance, never drawing closer.",
+            None,
+            p_dub,
+        );
+
+        let mut dag = wrap_dag(vec![n_plain, n_dub], None);
+        arbitrate_dag_emotions(&mut dag, None, None, &ArbitrationConfig::default());
+
+        assert_eq!(dag.nodes[0].directive.emotion, EmotionBucket::Neutral);
+        assert_eq!(dag.nodes[1].directive.emotion, EmotionBucket::Ironic);
+        assert_eq!(
+            dag.nodes[1].arbitration.as_ref().unwrap().rule,
+            ArbitrationRule::AudioDubitativeOverride
         );
     }
 }
