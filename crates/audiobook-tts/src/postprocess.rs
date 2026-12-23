@@ -140,18 +140,10 @@ pub fn trim_silence_asymmetric(
     }
 }
 
-/// Apply a transparent 2nd-order Butterworth low-pass biquad (`cutoff_hz`, e.g. `8_400 Hz`)
-/// to remove high-frequency 12Hz neural vocoder fizz (`8.5–12 kHz`) while keeping French vocal
-/// formants and crisp consonants (`80 Hz – 7.5 kHz`) untouched.
-pub fn apply_vocoder_defizz_lpf(samples: &mut [f32], sample_rate: u32, cutoff_hz: f32) {
-    if samples.len() < 4 || sample_rate == 0 {
-        return;
-    }
-    let nyquist = sample_rate as f32 * 0.5;
-    let fc = cutoff_hz.clamp(2_000.0, nyquist * 0.92);
+fn apply_biquad_lpf(samples: &mut [f32], sample_rate: u32, fc: f32, q: f32) {
     let w0 = 2.0 * std::f32::consts::PI * fc / sample_rate as f32;
     let cos_w0 = w0.cos();
-    let alpha = w0.sin() / std::f32::consts::SQRT_2; // Q = 0.7071 (Butterworth)
+    let alpha = w0.sin() / (2.0 * q);
     let a0 = 1.0 + alpha;
     let b0 = ((1.0 - cos_w0) * 0.5) / a0;
     let b1 = (1.0 - cos_w0) / a0;
@@ -171,6 +163,123 @@ pub fn apply_vocoder_defizz_lpf(samples: &mut [f32], sample_rate: u32, cutoff_hz
         x1 = x0;
         y2 = y1;
         y1 = y0;
+    }
+}
+
+/// Apply a transparent 4th-order Butterworth low-pass filter (`-24 dB/oct`, two cascaded biquads
+/// at `cutoff_hz`, e.g. `8_400 Hz`) to remove high-frequency 12Hz neural vocoder fizz (`> 8.5 kHz`)
+/// while keeping French vocal formants and crisp consonants (`80 Hz – 7.5 kHz`) maximally flat.
+pub fn apply_vocoder_defizz_lpf(samples: &mut [f32], sample_rate: u32, cutoff_hz: f32) {
+    if samples.len() < 4 || sample_rate == 0 {
+        return;
+    }
+    let nyquist = sample_rate as f32 * 0.5;
+    let fc = cutoff_hz.clamp(2_000.0, nyquist * 0.92);
+    // Exact 4th-order Butterworth pole Q factors: 1/(2 cos(pi/8)) and 1/(2 cos(3*pi/8))
+    apply_biquad_lpf(samples, sample_rate, fc, 0.541_196_1);
+    apply_biquad_lpf(samples, sample_rate, fc, 1.306_563);
+}
+
+/// Apply a studio Linkwitz-Riley 2nd-order (`LR2`) split-band dynamic de-esser (`split_hz`, e.g.
+/// `3_900 Hz`, `threshold_db`, e.g. `-33.0 dBFS`, `max_atten_db`, e.g. `-7.5 dB`).
+///
+/// Uses an exact magnitude-flat bilinear `LR2` crossover (`low - g_high * high`) paired with a
+/// dual-criteria RMS sidechain (both absolute sibilance level `> threshold_db` and spectral
+/// dominance `sib_rms / full_rms > 0.35`). Vowels (`80 Hz – 3.5 kHz`) stay untouched while harsh
+/// metallic neural-vocoder `/s/` spikes (`4–8.4 kHz`) are smoothly attenuated without lisping.
+pub fn apply_split_band_deesser(
+    samples: &mut [f32],
+    sample_rate: u32,
+    split_hz: f32,
+    threshold_db: f32,
+    max_atten_db: f32,
+) {
+    if samples.len() < 4 || sample_rate == 0 {
+        return;
+    }
+    let sr = sample_rate as f32;
+    let fc = split_hz.clamp(2_200.0, sr * 0.38);
+    let k = (std::f32::consts::PI * fc / sr).tan();
+    let norm = 1.0 / (1.0 + k);
+    let lp_b0 = k * norm;
+    let lp_b1 = lp_b0;
+    let lp_a1 = (k - 1.0) * norm;
+    let hp_b0 = norm;
+    let hp_b1 = -norm;
+    let hp_a1 = (k - 1.0) * norm;
+
+    let full_att = (-1.0 / (0.002 * sr)).exp();
+    let full_rel = (-1.0 / (0.025 * sr)).exp();
+    let sib_att = (-1.0 / (0.0015 * sr)).exp();
+    let sib_rel = (-1.0 / (0.018 * sr)).exp();
+    let gain_att = (-1.0 / (0.0015 * sr)).exp();
+    let gain_rel = (-1.0 / (0.030 * sr)).exp();
+    let min_gain_db = max_atten_db.min(0.0);
+
+    let mut lp1_x1 = 0.0f32;
+    let mut lp1_y1 = 0.0f32;
+    let mut lp2_x1 = 0.0f32;
+    let mut lp2_y1 = 0.0f32;
+
+    let mut hp1_x1 = 0.0f32;
+    let mut hp1_y1 = 0.0f32;
+    let mut hp2_x1 = 0.0f32;
+    let mut hp2_y1 = 0.0f32;
+
+    let mut full_sq = 0.0f32;
+    let mut sib_sq = 0.0f32;
+    let mut gain_db = 0.0f32;
+
+    for s in samples.iter_mut() {
+        let x = *s;
+
+        // 2nd-order Linkwitz-Riley low band (two cascaded 1st-order bilinear LPFs)
+        let lp1 = lp_b0 * x + lp_b1 * lp1_x1 - lp_a1 * lp1_y1;
+        lp1_x1 = x;
+        lp1_y1 = lp1;
+        let low = lp_b0 * lp1 + lp_b1 * lp2_x1 - lp_a1 * lp2_y1;
+        lp2_x1 = lp1;
+        lp2_y1 = low;
+
+        // 2nd-order Linkwitz-Riley high band (two cascaded 1st-order bilinear HPFs)
+        let hp1 = hp_b0 * x + hp_b1 * hp1_x1 - hp_a1 * hp1_y1;
+        hp1_x1 = x;
+        hp1_y1 = hp1;
+        let high = hp_b0 * hp1 + hp_b1 * hp2_x1 - hp_a1 * hp2_y1;
+        hp2_x1 = hp1;
+        hp2_y1 = high;
+
+        let x2 = x * x;
+        let f_c = if x2 > full_sq { full_att } else { full_rel };
+        full_sq = f_c * full_sq + (1.0 - f_c) * x2;
+
+        let h2 = high * high;
+        let s_c = if h2 > sib_sq { sib_att } else { sib_rel };
+        sib_sq = s_c * sib_sq + (1.0 - s_c) * h2;
+
+        let full_rms = full_sq.sqrt();
+        let sib_rms = sib_sq.sqrt();
+        let sib_db = 20.0 * (sib_rms + 1e-9).log10();
+        let sib_ratio = sib_rms / (full_rms + 1e-6);
+
+        let ratio_weight = ((sib_ratio - 0.35) / 0.25).clamp(0.0, 1.0);
+        let excess_db = (sib_db - threshold_db).max(0.0);
+        let target_gain_db = if ratio_weight > 0.0 && excess_db > 0.0 {
+            (-excess_db * 0.80 * ratio_weight).clamp(min_gain_db, 0.0)
+        } else {
+            0.0
+        };
+
+        let g_c = if target_gain_db < gain_db {
+            gain_att
+        } else {
+            gain_rel
+        };
+        gain_db = g_c * gain_db + (1.0 - g_c) * target_gain_db;
+        let g_high = 10.0_f32.powf(gain_db / 20.0);
+
+        // `low - high` is all-pass unity magnitude for LR2; scaling `high` attenuates > split_hz only.
+        *s = (low - g_high * high).clamp(-1.0, 1.0);
     }
 }
 
@@ -682,6 +791,37 @@ mod tests {
         assert!(
             rms(&hiss) / h_before < 0.45,
             "10.5 kHz vocoder fizz must be strongly attenuated"
+        );
+    }
+
+    #[test]
+    fn split_band_deesser_preserves_vowels_and_tames_harsh_6500hz_sibilance() {
+        let sr = 24_000u32;
+        let n = 4_800usize;
+        // 300 Hz baritone vowel at -16 dBFS (amp ~0.22)
+        let mut vowel: Vec<f32> = (0..n)
+            .map(|i| 0.22 * (2.0 * std::f32::consts::PI * 300.0 * i as f32 / sr as f32).sin())
+            .collect();
+        // Harsh 6.5 kHz sibilant burst at -24 dBFS (amp ~0.09)
+        let mut sib: Vec<f32> = (0..n)
+            .map(|i| 0.09 * (2.0 * std::f32::consts::PI * 6_500.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let rms = |xs: &[f32]| (xs.iter().map(|s| s * s).sum::<f32>() / xs.len() as f32).sqrt();
+        let v_before = rms(&vowel[600..]);
+        let s_before = rms(&sib[600..]);
+
+        apply_split_band_deesser(&mut vowel, sr, 3_900.0, -33.0, -7.5);
+        apply_split_band_deesser(&mut sib, sr, 3_900.0, -33.0, -7.5);
+
+        let v_after = rms(&vowel[600..]);
+        let s_after = rms(&sib[600..]);
+        assert!(
+            (v_after - v_before).abs() / v_before < 0.02,
+            "300 Hz vowel must remain flat (before={v_before:.4}, after={v_after:.4})"
+        );
+        assert!(
+            s_after < s_before * 0.65,
+            "harsh 6.5 kHz sibilance must attenuate by >= 3.7 dB (before={s_before:.4}, after={s_after:.4})"
         );
     }
 

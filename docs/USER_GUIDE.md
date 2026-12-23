@@ -136,6 +136,7 @@ $env:ORT_DYLIB_PATH = (Resolve-Path '.\target\release\onnxruntime.dll').Path
 - `--stop-after blocks`: Runs Stages 1–4 + Classic ML micro-pause injection and writes `blocks.json` without loading Qwen3-TTS (`0` TTS synthesis). Inspect `blocks.json`, then re-run without `--stop-after` to synthesize audio immediately from cached checkpoints.
 - `--start-node 24 --end-node 27`: Render only a short scene preview before committing to a full chapter.
 - `--quantize <none|q8|q4>`: On-the-fly weight quantization for local `Qwen3-TTS` (`none` = default BF16; `q8` = `+3.68 GiB` real VRAM via `Q8_0` transformer layers + CPU `text_embedding` offload while keeping the 12 Hz audio codec in full F32; `q4` = smallest footprint). Available on `liseor render`, `liseor chapter`, `liseor book`, and `ab-test-narrator`.
+- `--glossary <pronunciation.json>`: Optional per-book phonetic pronunciation override map (`{"term": "phonetic"}`) applied right before TTS rendering (`blocks.json`), keeping canonical literary text intact in `dag.json` and `CastBible`. Also available on `liseor render`, `liseor book`, and `liseor normalize`.
 - `--ml-micropauses=false`: Disable the embedded Classic ML French micro-pause predictor for A/B comparison.
 - `--force`: Recompute every stage even if checkpoint JSON files already exist in `--out-dir`.
 - `--gemini-tts-model gemini-3.8-flash-tts --env-file .env.local`: Optionally render a Cloud Gemini TTS studio reference WAV alongside (or instead of) local Qwen3-TTS.

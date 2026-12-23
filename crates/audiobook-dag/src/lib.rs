@@ -50,8 +50,8 @@ pub use crate::micropause_ml::{
     inject_ml_micropauses, score_text_boundaries, InjectedMicroPause, MicroPauseConfig,
 };
 pub use crate::normalize_fr::{
-    fr_decimal_to_words, fr_int_to_words, fr_ordinal_to_words, normalize_fr_for_tts,
-    scan_french_tts_hazards, NormalizationAuditReport,
+    fr_decimal_to_words, fr_int_to_words, fr_ordinal_to_words, fr_spell_initialism,
+    normalize_fr_for_tts, scan_french_tts_hazards, NormalizationAuditReport, PronunciationGlossary,
 };
 use crate::parser::parse_unit_atoms;
 use crate::reconcile::{check_audio_cluster_consistency, reconcile_node};
@@ -411,6 +411,74 @@ pub fn split_french_sentences_for_dag(paragraph: &str) -> Vec<String> {
     sents
 }
 
+fn parse_bare_chapter_number(s: &str) -> Option<u64> {
+    let trimmed = s
+        .trim()
+        .trim_end_matches(['.', ':', '—', '–', '-', ' '])
+        .trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        let n = trimmed.parse::<u64>().ok()?;
+        if (1..=999).contains(&n) {
+            return Some(n);
+        }
+        return None;
+    }
+    let rv = crate::normalize_fr::parse_roman_numeral(trimmed)?;
+    if (1..=200).contains(&rv) {
+        return Some(rv);
+    }
+    None
+}
+
+fn is_short_chapter_title(s: &str) -> bool {
+    let t = s.trim();
+    let len = t.chars().count();
+    if !(2..=90).contains(&len) {
+        return false;
+    }
+    // Reject full narrative sentences (`> 45` chars ending in `.`/`!`/`?`)
+    if len > 45 && t.ends_with(['.', '!', '?']) {
+        return false;
+    }
+    !t.contains('\n')
+}
+
+/// Merge an isolated opening chapter number paragraph (`"1."`, `"IV."`, `"CHAPITRE 2"`) with its
+/// adjacent short title paragraph (`"Genèse orbitale"`) into a natural spoken heading
+/// (`"Chapitre un : Genèse orbitale"`) so neural TTS ICL never collapses on a bare 1-word `"un."`.
+pub fn merge_bare_chapter_heading_paragraphs(mut paras: Vec<String>) -> Vec<String> {
+    if paras.is_empty() {
+        return paras;
+    }
+    if let Some(num) = parse_bare_chapter_number(&paras[0]) {
+        let num_words = fr_int_to_words(num);
+        if paras.len() >= 2 && is_short_chapter_title(&paras[1]) {
+            let title = paras.remove(1);
+            paras[0] = format!("Chapitre {num_words} : {}", title.trim());
+        } else {
+            paras[0] = format!("Chapitre {num_words}.");
+        }
+        return paras;
+    }
+    let first_low = paras[0].trim().to_lowercase();
+    if (first_low.starts_with("chapitre ")
+        || first_low.starts_with("prologue")
+        || first_low.starts_with("épilogue")
+        || first_low.starts_with("epilogue"))
+        && paras[0].chars().count() <= 28
+        && paras.len() >= 2
+        && is_short_chapter_title(&paras[1])
+    {
+        let title = paras.remove(1);
+        let head = paras[0].trim().trim_end_matches(['.', ':', '—', '–', '-']);
+        paras[0] = format!("{head} : {}", title.trim());
+    }
+    paras
+}
+
 /// Build a full arbitrated [`ChapterDag`] directly from French chapter text (`FR-only` mode,
 /// zero English ebook / zero English audio required).
 ///
@@ -424,14 +492,17 @@ pub fn build_fr_only_chapter_dag(
     chapter_index: Option<usize>,
 ) -> Result<ChapterDag> {
     let normalized = fr_text.replace("\r\n", "\n");
+    let raw_paras: Vec<String> = normalized
+        .split("\n\n")
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+    let paras = merge_bare_chapter_heading_paragraphs(raw_paras);
+
     let mut units = Vec::new();
     let mut unit_index = 0usize;
 
-    for (para_idx, raw_para) in normalized.split("\n\n").enumerate() {
-        let para = raw_para.trim();
-        if para.is_empty() {
-            continue;
-        }
+    for (para_idx, para) in paras.iter().enumerate() {
         for sent in split_french_sentences_for_dag(para) {
             units.push(audiobook_align::ProjectedUnit {
                 unit_index,
@@ -795,5 +866,28 @@ mod tests {
         assert_eq!(dlgs.len(), 2, "got: {dlgs:?}");
         assert_eq!(dlgs[0].0, "nadia");
         assert_eq!(dlgs[1].0, "martin");
+    }
+
+    #[test]
+    fn merges_bare_opening_chapter_number_with_title() {
+        let fr = "1.\n\nGenèse orbitale\n\nLe ciel était sombre au-dessus de la cité.";
+        let dag = build_fr_only_chapter_dag(fr, None, Some(1)).unwrap();
+        assert_eq!(dag.nodes[0].fr_text, "Chapitre un : Genèse orbitale");
+        assert!(dag.nodes[1].fr_text.contains("Le ciel était sombre"));
+
+        let roman = merge_bare_chapter_heading_paragraphs(vec![
+            "IV.".into(),
+            "Un peu d'algèbre".into(),
+            "Corps du chapitre.".into(),
+        ]);
+        assert_eq!(roman[0], "Chapitre quatre : Un peu d'algèbre");
+        assert_eq!(roman.len(), 2);
+
+        let no_title = merge_bare_chapter_heading_paragraphs(vec![
+            "2.".into(),
+            "Un très long paragraphe d'ouverture qui raconte directement l'histoire sans aucun titre séparé.".into(),
+        ]);
+        assert_eq!(no_title[0], "Chapitre deux.");
+        assert_eq!(no_title.len(), 2);
     }
 }

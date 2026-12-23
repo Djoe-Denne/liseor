@@ -10,7 +10,10 @@
 //! or local Hard Sci-Fi ebooks) for remaining digits, symbols, abbreviations, or acronyms.
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
 
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 /// Structured audit report of residual TTS hazards after running [`normalize_fr_for_tts`].
@@ -1310,12 +1313,364 @@ pub fn normalize_fr_for_tts(raw: &str) -> String {
             continue;
         }
 
+        // 16. Spelled French/Sci-Fi initialisms (`TUC` -> `té u cé`, `TSC` -> `té èsse cé`,
+        //     `CPU` -> `cé pé u`, `SNCF`, plus unknown all-consonant 2..=5 letter ALL-CAPS
+        //     initialisms), while preserving pronounceable acronyms (`NASA`, `SETI`, `OTAN`, `OVNI`)
+        //     and native well-formed `ADN`.
+        if let Some(spelled) = try_expand_french_initialism(core) {
+            out.push(format!("{lead}{spelled}{dot}{trail}"));
+            i += 1;
+            continue;
+        }
+
         // Default: keep token verbatim
         out.push(tok.clone());
         i += 1;
     }
 
     out.join(" ")
+}
+
+fn fr_letter_name(c: char) -> Option<&'static str> {
+    Some(match c {
+        'A' => "a",
+        'B' => "bé",
+        'C' => "cé",
+        'D' => "dé",
+        'E' => "eu",
+        'F' => "èf",
+        'G' => "gé",
+        'H' => "ache",
+        'I' => "i",
+        'J' => "ji",
+        'K' => "ka",
+        'L' => "èle",
+        'M' => "ème",
+        'N' => "ène",
+        'O' => "o",
+        'P' => "pé",
+        'Q' => "ku",
+        'R' => "ère",
+        'S' => "èsse",
+        'T' => "té",
+        'U' => "u",
+        'V' => "vé",
+        'W' => "double vé",
+        'X' => "iks",
+        'Y' => "i grec",
+        'Z' => "zède",
+        _ => return None,
+    })
+}
+
+/// Spell an uppercase ASCII initialism into unambiguous French phonetic letter names.
+pub fn fr_spell_initialism(token: &str) -> Option<String> {
+    let mut parts = Vec::with_capacity(token.len());
+    for ch in token.chars() {
+        parts.push(fr_letter_name(ch)?);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+fn try_expand_french_initialism(core: &str) -> Option<String> {
+    let len = core.len();
+    if !(2..=5).contains(&len) || !core.bytes().all(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
+    // Never expand pronounceable acronyms, titles, Roman numerals, or `ADN` (native in French TTS)
+    if matches!(
+        core,
+        "NASA"
+            | "SETI"
+            | "OTAN"
+            | "OVNI"
+            | "ADN"
+            | "RAM"
+            | "ROM"
+            | "LED"
+            | "OLED"
+            | "LASER"
+            | "RADAR"
+            | "SONAR"
+            | "SIDA"
+            | "CERN"
+            | "JSON"
+            | "WIFI"
+            | "SIM"
+            | "PIN"
+            | "FIN"
+            | "NOTE"
+            | "TOME"
+            | "LIVRE"
+            | "MM"
+            | "DR"
+            | "PR"
+            | "ST"
+            | "MME"
+            | "MLLE"
+    ) || parse_roman_numeral(core).is_some()
+    {
+        return None;
+    }
+
+    let is_known_initialism = matches!(
+        core,
+        "TUC"
+            | "TSC"
+            | "UTC"
+            | "GMT"
+            | "GPS"
+            | "USB"
+            | "HDMI"
+            | "HTTP"
+            | "HTTPS"
+            | "HTML"
+            | "SQL"
+            | "API"
+            | "SSH"
+            | "VPN"
+            | "DNS"
+            | "TCP"
+            | "UDP"
+            | "FTP"
+            | "PDF"
+            | "CSV"
+            | "XML"
+            | "CPU"
+            | "GPU"
+            | "TPU"
+            | "NPU"
+            | "SSD"
+            | "HDD"
+            | "LCD"
+            | "CRT"
+            | "VHS"
+            | "DVD"
+            | "CD"
+            | "TV"
+            | "FM"
+            | "AM"
+            | "HF"
+            | "VHF"
+            | "UHF"
+            | "SHF"
+            | "EMP"
+            | "IEM"
+            | "IRM"
+            | "ECG"
+            | "EEG"
+            | "ARN"
+            | "OGM"
+            | "UV"
+            | "IR"
+            | "SNCF"
+            | "RATP"
+            | "CNRS"
+            | "ESA"
+            | "FBI"
+            | "CIA"
+            | "NSA"
+            | "KGB"
+            | "ONU"
+            | "UE"
+            | "USA"
+            | "URSS"
+            | "PDG"
+            | "DRH"
+            | "PME"
+            | "TVA"
+            | "PIB"
+            | "HLM"
+            | "TGV"
+            | "TER"
+            | "RER"
+            | "BTP"
+            | "EDF"
+            | "GDF"
+            | "IST"
+            | "VIH"
+            | "ORL"
+            | "SOS"
+            | "QCM"
+            | "CV"
+            | "BD"
+            | "SF"
+            | "IA"
+            | "VR"
+            | "AR"
+            | "XR"
+            | "AI"
+            | "ML"
+            | "LLM"
+            | "TTS"
+            | "ASR"
+            | "NLP"
+            | "RGB"
+            | "CMJN"
+            | "FPS"
+            | "DPI"
+            | "BPM"
+            | "RPM"
+            | "OCR"
+            | "TNT"
+            | "PVC"
+    );
+
+    let has_vowel = core
+        .bytes()
+        .any(|b| matches!(b, b'A' | b'E' | b'I' | b'O' | b'U' | b'Y'));
+    if is_known_initialism || !has_vowel {
+        return fr_spell_initialism(core);
+    }
+    None
+}
+
+/// Optional per-book phonetic pronunciation glossary (`pronunciation.json`) applied right before
+/// TTS rendering so canonical literary spelling stays untouched in `dag.json` and `CastBible`
+/// while Hard Sci-Fi neologisms and proper nouns are pronounced cleanly.
+#[derive(Debug, Clone, Default)]
+pub struct PronunciationGlossary {
+    /// `(source_term, phonetic_replacement)` pairs sorted longest-key-first.
+    entries: Vec<(String, String)>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawGlossaryFile {
+    Wrapped { entries: BTreeMap<String, String> },
+    Flat(BTreeMap<String, String>),
+}
+
+impl PronunciationGlossary {
+    /// Build a glossary from an in-memory map of `term -> phonetic_spelling`.
+    pub fn from_map(map: BTreeMap<String, String>) -> Self {
+        let mut entries: Vec<(String, String)> = map
+            .into_iter()
+            .filter(|(k, v)| !k.trim().is_empty() && !k.starts_with('_') && !v.trim().is_empty())
+            .collect();
+        entries.sort_by(|a, b| {
+            b.0.chars()
+                .count()
+                .cmp(&a.0.chars().count())
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        Self { entries }
+    }
+
+    /// Parse a JSON glossary (either flat `{"Xylar": "Ksilare"}` or `{"entries": {...}}`).
+    pub fn from_json_str(raw: &str) -> Result<Self> {
+        let cleaned = raw.trim_start_matches('\u{FEFF}');
+        let parsed: RawGlossaryFile =
+            serde_json::from_str(cleaned).context("Failed to parse pronunciation glossary JSON")?;
+        let map = match parsed {
+            RawGlossaryFile::Wrapped { entries } => entries,
+            RawGlossaryFile::Flat(m) => m,
+        };
+        Ok(Self::from_map(map))
+    }
+
+    /// Load a pronunciation glossary from a JSON file on disk.
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read pronunciation glossary {}", path.display()))?;
+        Self::from_json_str(&raw)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Apply word-boundary-aware glossary replacements in a single left-to-right pass, preserving
+    /// sentence/title capitalization automatically (`"polis" -> "polisse"` turns `"Polis"` into
+    /// `"Polisse"` without matching inside `"politique"`).
+    pub fn apply(&self, text: &str) -> (String, usize) {
+        if self.entries.is_empty() || text.is_empty() {
+            return (text.to_string(), 0);
+        }
+        let text_chars: Vec<char> = text.chars().collect();
+        let text_lower: Vec<char> = text_chars
+            .iter()
+            .map(|c| c.to_lowercase().next().unwrap_or(*c))
+            .collect();
+        let compiled: Vec<(Vec<char>, &str)> = self
+            .entries
+            .iter()
+            .map(|(k, v)| {
+                let kl: Vec<char> = k
+                    .chars()
+                    .map(|c| c.to_lowercase().next().unwrap_or(c))
+                    .collect();
+                (kl, v.as_str())
+            })
+            .collect();
+
+        let n = text_chars.len();
+        let mut out = String::with_capacity(text.len() + 32);
+        let mut i = 0usize;
+        let mut replaced = 0usize;
+
+        while i < n {
+            let left_ok = i == 0 || !text_chars[i - 1].is_alphabetic();
+            let mut matched = false;
+            if left_ok {
+                for (kl, repl) in &compiled {
+                    let klen = kl.len();
+                    if klen == 0 || i + klen > n {
+                        continue;
+                    }
+                    let right_ok = i + klen == n || !text_chars[i + klen].is_alphabetic();
+                    if !right_ok {
+                        continue;
+                    }
+                    if text_lower[i..i + klen] == kl[..] {
+                        let orig = &text_chars[i..i + klen];
+                        let first_upper = orig.first().is_some_and(|c| c.is_uppercase());
+                        let first_lower = orig.first().is_some_and(|c| c.is_lowercase());
+                        let all_upper = orig.len() >= 2 && orig.iter().all(|c| !c.is_lowercase());
+
+                        if all_upper {
+                            out.push_str(repl);
+                        } else if first_upper {
+                            let mut rc = repl.chars();
+                            if let Some(first) = rc.next() {
+                                for uc in first.to_uppercase() {
+                                    out.push(uc);
+                                }
+                                out.push_str(rc.as_str());
+                            }
+                        } else if first_lower {
+                            let mut rc = repl.chars();
+                            if let Some(first) = rc.next() {
+                                for lc in first.to_lowercase() {
+                                    out.push(lc);
+                                }
+                                out.push_str(rc.as_str());
+                            }
+                        } else {
+                            out.push_str(repl);
+                        }
+                        i += klen;
+                        replaced += 1;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if !matched {
+                out.push(text_chars[i]);
+                i += 1;
+            }
+        }
+        (out, replaced)
+    }
 }
 
 fn preprocess_epub_glues_and_clocks(s: &str) -> String {
@@ -1942,7 +2297,7 @@ mod tests {
         assert!(out.contains("premier janvier"), "got: {out}");
         assert!(
             out.contains(
-                "onze heures trois minutes dix-sept virgule cent cinquante-quatre secondes TUC"
+                "onze heures trois minutes dix-sept virgule cent cinquante-quatre secondes té u cé"
             ),
             "got: {out}"
         );
@@ -1969,6 +2324,43 @@ mod tests {
             rep.residual_digit_tokens.is_empty(),
             "unexpected residuals: {:?}",
             rep.residual_digit_tokens
+        );
+    }
+
+    #[test]
+    fn expands_french_initialisms_while_preserving_pronounceable_acronyms() {
+        let s = "Horloge TSC et TUC sur CPU, IRM et SNCF, mais NASA, SETI, OTAN, OVNI et l’ADN restent intacts.";
+        let out = normalize_fr_for_tts(s);
+        assert!(out.contains("té èsse cé"), "got: {out}");
+        assert!(out.contains("té u cé"), "got: {out}");
+        assert!(out.contains("cé pé u"), "got: {out}");
+        assert!(out.contains("i ère ème"), "got: {out}");
+        assert!(out.contains("èsse ène cé èf"), "got: {out}");
+        assert!(out.contains("NASA"), "got: {out}");
+        assert!(out.contains("SETI"), "got: {out}");
+        assert!(out.contains("OTAN"), "got: {out}");
+        assert!(out.contains("OVNI"), "got: {out}");
+        assert!(out.contains("l’ADN"), "got: {out}");
+    }
+
+    #[test]
+    fn pronunciation_glossary_respects_word_boundaries_and_casing() {
+        let json = r#"{
+            "_comment": "Book phonetic overrides",
+            "Koshira": "Kochira",
+            "polis": "polisse",
+            "NoyauX": "Noyau iks",
+            "zétataus": "zéta-to"
+        }"#;
+        let g = PronunciationGlossary::from_json_str(json).unwrap();
+        assert_eq!(g.len(), 4);
+        let (out, n) = g.apply(
+            "Polis de Koshira : la politique de la polis crée un noyaux et le NoyauX, tous les zétataus.",
+        );
+        assert_eq!(n, 6);
+        assert_eq!(
+            out,
+            "Polisse de Kochira : la politique de la polisse crée un noyau iks et le Noyau iks, tous les zéta-to."
         );
     }
 }

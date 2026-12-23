@@ -38,13 +38,13 @@ use audiobook_dag::gemini_tts::GeminiTtsClient;
 use audiobook_dag::modern_qa::ModernBookNlpQa;
 use audiobook_dag::reconcile::{smooth_dag_emotions, SmoothingConfig};
 use audiobook_dag::render::{
-    apply_ml_micropauses_to_blocks, attach_cast_vocal_cues, build_single_narrator_blocks,
-    render_single_narrator_clone,
+    apply_glossary_to_blocks, apply_ml_micropauses_to_blocks, attach_cast_vocal_cues,
+    build_single_narrator_blocks, render_single_narrator_clone,
 };
 use audiobook_dag::{
     arbitrate_dag_emotions, build_chapter_dag, build_fr_only_chapter_dag, normalize_fr_for_tts,
     scan_french_tts_hazards, ArbitrationConfig, BookCastBible, ChapterDag, DagBuildConfig,
-    MicroPauseConfig, VoiceFingerprintEngine,
+    MicroPauseConfig, PronunciationGlossary, VoiceFingerprintEngine,
 };
 #[cfg(feature = "ser-onnx")]
 use audiobook_prosody::Emotion2VecClassifier;
@@ -417,6 +417,10 @@ struct RenderCmd {
     #[arg(long, default_value = "liseor_cloud.wav")]
     cloud_out_wav: String,
 
+    /// Optional per-book phonetic pronunciation glossary JSON (`{"Xylar": "Ksilare", ...}`) applied before TTS.
+    #[arg(long)]
+    glossary: Option<PathBuf>,
+
     /// Enable embedded Pure-Rust Classic ML French micro-pause predictor (`--ml-micropauses=false` to disable).
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     ml_micropauses: bool,
@@ -524,6 +528,10 @@ struct ChapterCmd {
     #[arg(long)]
     cast_bible: Option<PathBuf>,
 
+    /// Optional per-book phonetic pronunciation glossary JSON (`{"Xylar": "Ksilare", ...}`) applied before TTS.
+    #[arg(long)]
+    glossary: Option<PathBuf>,
+
     /// Directory of calibrated local narrator anchor WAVs (`neutral/tense/fear/...`).
     #[arg(long)]
     anchors_dir: Option<PathBuf>,
@@ -606,6 +614,10 @@ struct NormalizeCmd {
     /// Optional output JSON path for the residual TTS hazard audit report.
     #[arg(long)]
     audit_json: Option<PathBuf>,
+
+    /// Optional per-book phonetic pronunciation glossary JSON (`{"Xylar": "Ksilare", ...}`).
+    #[arg(long)]
+    glossary: Option<PathBuf>,
 
     /// Print up to N sample lines where normalization changed the text.
     #[arg(long, default_value_t = 12)]
@@ -702,6 +714,10 @@ struct BookCmd {
     /// Optional calibrated local narrator anchor directory.
     #[arg(long)]
     anchors_dir: Option<PathBuf>,
+
+    /// Optional per-book phonetic pronunciation glossary JSON (`{"Xylar": "Ksilare", ...}`) applied before TTS.
+    #[arg(long)]
+    glossary: Option<PathBuf>,
 
     /// Optional `emotion2vec_plus_large.onnx` path (`--features ser-onnx`).
     #[arg(long)]
@@ -1345,6 +1361,15 @@ fn run_render(cmd: &RenderCmd) -> Result<()> {
             blocks.len()
         );
     }
+    if let Some(ref glossary_path) = cmd.glossary {
+        let glossary = PronunciationGlossary::load(glossary_path)?;
+        let replaced = apply_glossary_to_blocks(&mut blocks, &glossary);
+        println!(
+            "  Pronunciation Glossary ({} entries): applied {replaced} phonetic overrides from {}",
+            glossary.len(),
+            glossary_path.display()
+        );
+    }
     if let Some(ref bible) = cast_bible {
         let attached = attach_cast_vocal_cues(&mut blocks, bible, cmd.chapter_index);
         println!(
@@ -1524,6 +1549,7 @@ fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
             gemini_voice: cmd.gemini_voice.clone(),
             env_file: cmd.env_file.clone(),
             cloud_out_wav: format!("{}_liseor_cloud.wav", cmd.chapter),
+            glossary: cmd.glossary.clone(),
             ml_micropauses: cmd.ml_micropauses,
             breath: cmd.breath,
             lora_inline_tags: cmd.lora_inline_tags,
@@ -1691,6 +1717,7 @@ fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
         gemini_voice: cmd.gemini_voice.clone(),
         env_file: cmd.env_file.clone(),
         cloud_out_wav: format!("{}_liseor_cloud.wav", cmd.chapter),
+        glossary: cmd.glossary.clone(),
         ml_micropauses: cmd.ml_micropauses,
         breath: cmd.breath,
         lora_inline_tags: cmd.lora_inline_tags,
@@ -1715,6 +1742,11 @@ fn run_normalize(cmd: &NormalizeCmd) -> Result<()> {
         .with_context(|| format!("Failed to read {}", cmd.input.display()))?
         .replace("\r\n", "\n");
 
+    let glossary = match &cmd.glossary {
+        Some(p) => Some(PronunciationGlossary::load(p)?),
+        None => None,
+    };
+    let mut glossary_replacements = 0usize;
     let mut normalized_paras = Vec::new();
     let mut changed_samples: Vec<(String, String)> = Vec::new();
     for para in raw.split("\n\n") {
@@ -1722,7 +1754,12 @@ fn run_normalize(cmd: &NormalizeCmd) -> Result<()> {
         if trimmed.is_empty() {
             continue;
         }
-        let norm = normalize_fr_for_tts(trimmed);
+        let mut norm = normalize_fr_for_tts(trimmed);
+        if let Some(ref g) = glossary {
+            let (g_out, n) = g.apply(&norm);
+            norm = g_out;
+            glossary_replacements += n;
+        }
         if norm != trimmed && changed_samples.len() < cmd.preview {
             changed_samples.push((
                 trimmed.chars().take(110).collect(),
@@ -1733,6 +1770,9 @@ fn run_normalize(cmd: &NormalizeCmd) -> Result<()> {
     }
     let normalized = normalized_paras.join("\n\n");
     let report = scan_french_tts_hazards(&raw);
+    if glossary.is_some() {
+        println!("  Pronunciation Glossary: applied {glossary_replacements} phonetic override(s)");
+    }
 
     if let Some(ref out_p) = cmd.out {
         if let Some(parent) = out_p.parent() {
@@ -1979,6 +2019,7 @@ fn run_book(cmd: &BookCmd) -> Result<()> {
             gemini_enrich_model: cmd.gemini_model.clone(),
             ser_model_onnx: cmd.ser_model_onnx.clone(),
             cast_bible: Some(bible_path.clone()),
+            glossary: cmd.glossary.clone(),
             anchors_dir: cmd.anchors_dir.clone(),
             ref_neutral_wav: None,
             ref_neutral_text: None,

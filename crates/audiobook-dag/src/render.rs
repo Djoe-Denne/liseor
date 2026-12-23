@@ -22,8 +22,9 @@ use anyhow::{Context, Result};
 use audiobook_prosody::{hz_to_semitones, segment_pitch_guard_metrics, AcousticEnergyHint};
 use audiobook_tts::postprocess::{
     apply_asymmetric_cosine_fades, apply_edge_fades, apply_internal_monologue_fx,
-    apply_parenthetical_aside_window, apply_soft_noise_expander, apply_vocoder_defizz_lpf,
-    mix_studio_room_tone, normalize_rms_db, trim_silence, trim_silence_asymmetric,
+    apply_parenthetical_aside_window, apply_soft_noise_expander, apply_split_band_deesser,
+    apply_vocoder_defizz_lpf, mix_studio_room_tone, normalize_rms_db, trim_silence,
+    trim_silence_asymmetric,
 };
 use audiobook_tts::{
     AudioBuffer, EmotionBucket, Language, Pacing, PersonaVoiceSpec, SegmentKind, SynthesisConfig,
@@ -35,6 +36,7 @@ use crate::anchor_qc::validate_anchor_bank;
 use crate::character_sheet::{resolve_vocal_direction, BookCastBible};
 use crate::enrich::ensure_native_french_voice_prompt;
 use crate::micropause_ml::{inject_ml_micropauses, InjectedMicroPause, MicroPauseConfig};
+use crate::normalize_fr::PronunciationGlossary;
 use crate::reconcile::emotion_arousal_level;
 use crate::schema::{ChapterDag, DagEdge, DeliveryNode, GenderHint, TransitionKind};
 
@@ -962,6 +964,30 @@ pub fn parenthetical_aside_char_ratios(full_text: &str, aside: &str) -> Option<(
     }
 }
 
+/// Apply optional per-book phonetic pronunciation overrides to every spoken block right before
+/// TTS rendering (keeping `dag.json` and `CastBible` canonical literary text untouched).
+pub fn apply_glossary_to_blocks(
+    blocks: &mut [SingleNarratorBlock],
+    glossary: &PronunciationGlossary,
+) -> usize {
+    if glossary.is_empty() {
+        return 0;
+    }
+    let mut total = 0usize;
+    for blk in blocks.iter_mut() {
+        let (new_text, count) = glossary.apply(&blk.text);
+        if count > 0 {
+            blk.text = new_text;
+            total += count;
+            if let Some(ref aside) = blk.parenthetical_aside {
+                let (new_aside, _) = glossary.apply(aside);
+                blk.parenthetical_aside = Some(new_aside);
+            }
+        }
+    }
+    total
+}
+
 /// Map a fused block's emotion & parenthetical-aside state to the exact inline LoRA style control
 /// tag used during Qwen3-TTS LoRA training (`[neutral]`, `[ominous]`, `[tense]`, `[panicked]`,
 /// `[casual]`, `[aside]`).
@@ -1103,6 +1129,7 @@ pub fn render_single_narrator_clone(
         let trimmed = trim_silence_asymmetric(&raw_audio.samples, sample_rate, -54.0, 45, 135);
         let mut mastered = normalize_rms_db(&trimmed, blk.target_rms_db, -1.0);
         apply_vocoder_defizz_lpf(&mut mastered, sample_rate, 8_400.0);
+        apply_split_band_deesser(&mut mastered, sample_rate, 3_900.0, -33.0, -7.5);
         apply_soft_noise_expander(&mut mastered, sample_rate, -44.0, 2.6, -18.0);
         if let Some(ref aside) = blk.parenthetical_aside {
             if let Some((sr_ratio, er_ratio)) = parenthetical_aside_char_ratios(&blk.text, aside) {
@@ -1277,6 +1304,48 @@ pub fn detect_orphan_tail_dropout_ms(
     None
 }
 
+/// Detect severe unvoiced high-frequency neural vocoder click/snap bursts (peak sample-to-sample
+/// derivative normalized to `-20 dBFS` exceeding `0.65` on an unvoiced `ZCR > 0.38` frame).
+///
+/// Conservative threshold ignores normal crisp French `/s/` consonants (which are smoothed cleanly
+/// by `apply_split_band_deesser`) and only forces a seed retry on harsh codec glitches (`0 VRAM`).
+pub fn detect_hf_vocoder_spike(samples: &[f32], sample_rate: u32) -> Option<f32> {
+    if samples.len() < 64 || sample_rate == 0 {
+        return None;
+    }
+    let trimmed = trim_silence(samples, sample_rate, -42.0, 15);
+    let clip_rms = compute_rms(&trimmed);
+    if clip_rms < 0.005 {
+        return None;
+    }
+    let scale = 0.1 / clip_rms; // normalize to -20 dBFS reference
+    let hop = ((sample_rate as f32 * 0.020).round() as usize).max(32);
+    let mut worst = 0.0f32;
+    for chunk in trimmed.chunks_exact(hop) {
+        let mut dmax = 0.0f32;
+        let mut crossings = 0usize;
+        for w in chunk.windows(2) {
+            let d = (w[1] - w[0]).abs();
+            if d > dmax {
+                dmax = d;
+            }
+            if (w[0] < 0.0 && w[1] >= 0.0) || (w[0] >= 0.0 && w[1] < 0.0) {
+                crossings += 1;
+            }
+        }
+        let norm_dmax = dmax * scale;
+        let zcr = crossings as f32 / (chunk.len() - 1) as f32;
+        if norm_dmax > 0.65 && zcr > 0.38 && norm_dmax > worst {
+            worst = norm_dmax;
+        }
+    }
+    if worst > 0.0 {
+        Some(worst)
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn synthesize_clone_guarded(
     engine: &mut VoiceCloneEngine,
@@ -1373,12 +1442,14 @@ fn synthesize_clone_guarded(
 
         let orphan_gap_ms =
             detect_orphan_tail_dropout_ms(&clip.audio.samples, clip.audio.sample_rate, spoken_text);
+        let hf_spike = detect_hf_vocoder_spike(&clip.audio.samples, clip.audio.sample_rate);
         let in_window = clip.duration_secs >= min_secs
             && clip.duration_secs <= max_secs
             && !hit_ceiling
             && rms > 0.004
             && pitch_ok
-            && orphan_gap_ms.is_none();
+            && orphan_gap_ms.is_none()
+            && hf_spike.is_none();
         if in_window {
             return Ok((clip, attempt + 1));
         }
@@ -1386,9 +1457,10 @@ fn synthesize_clone_guarded(
             + pitch_excursion * 3.0
             + if hit_ceiling { 20.0 } else { 0.0 }
             + if rms <= 0.004 { 50.0 } else { 0.0 }
-            + if orphan_gap_ms.is_some() { 15.0 } else { 0.0 };
+            + if orphan_gap_ms.is_some() { 15.0 } else { 0.0 }
+            + hf_spike.map(|s| 12.0 + s * 4.0).unwrap_or(0.0) as f64;
         tracing::warn!(
-            "Clone retry {}/{} for '{}': dur={:.2}s (expected ~{:.2}s, frames={}/{}, pitch_exc={:.1}st, orphan_gap={}ms)",
+            "Clone retry {}/{} for '{}': dur={:.2}s (expected ~{:.2}s, frames={}/{}, pitch_exc={:.1}st, orphan_gap={}ms, hf_spike={:.2})",
             attempt + 1,
             attempts,
             spoken_text.chars().take(36).collect::<String>(),
@@ -1398,6 +1470,7 @@ fn synthesize_clone_guarded(
             max_frames,
             pitch_excursion,
             orphan_gap_ms.unwrap_or(0),
+            hf_spike.unwrap_or(0.0),
         );
         if best.as_ref().is_none_or(|(_, e, _)| err < *e) {
             best = Some((clip, err, attempt + 1));
@@ -1663,6 +1736,24 @@ mod tests {
         assert_eq!(
             detect_orphan_tail_dropout_ms(&tone(2400), sr, "Henderson et Ogilvy n’étaient pas là."),
             None
+        );
+    }
+
+    #[test]
+    fn detects_severe_hf_vocoder_spike_while_allowing_normal_speech() {
+        let sr = 24_000u32;
+        let mut speech: Vec<f32> = (0..sr as usize)
+            .map(|i| 0.14 * (2.0 * std::f32::consts::PI * 140.0 * i as f32 / sr as f32).sin())
+            .collect();
+        assert_eq!(detect_hf_vocoder_spike(&speech, sr), None);
+
+        // Inject a violent 25 ms Nyquist-alternating codec snap (dmax > 0.80, ZCR ~ 1.0)
+        for (k, s) in speech[12_000..12_600].iter_mut().enumerate() {
+            *s = if k % 2 == 0 { 0.55 } else { -0.55 };
+        }
+        assert!(
+            detect_hf_vocoder_spike(&speech, sr).is_some_and(|d| d > 0.65),
+            "severe HF codec snap must trigger reroll"
         );
     }
 }
