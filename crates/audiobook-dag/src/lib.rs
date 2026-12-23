@@ -6,6 +6,7 @@
 
 pub mod anchor_qc;
 pub mod arbitrate;
+pub mod book;
 pub mod character_sheet;
 pub mod characters;
 pub mod enrich;
@@ -13,6 +14,7 @@ pub mod gemini;
 pub mod gemini_tts;
 pub mod micropause_ml;
 pub mod modern_qa;
+pub mod normalize_fr;
 pub mod parser;
 pub mod reconcile;
 pub mod render;
@@ -30,6 +32,11 @@ pub use crate::arbitrate::{
     ArbitrationConfig, ArbitrationRule, ArbitrationSummary, ArousalBand, CueStrength,
     EmotionArbitrationTrace, SerValenceVote, TextValence, TextValenceSignal,
 };
+pub use crate::book::{
+    discover_book_chapters, generate_ffmetadata, ingest_epub_to_chapters, package_chapters_to_m4b,
+    BookChapterEntry, BookIngestionManifest, ChapterAudioEntry, M4bPackageConfig, M4bPackageResult,
+    PairedChapterInputs,
+};
 pub use crate::character_sheet::{
     compile_vocal_sheets, mine_book_character_evidence, resolve_vocal_direction, AgeBand,
     ArcModifier, BaseCadence, BookCastBible, CharacterGender, CharacterSheet, CoreTemperament,
@@ -39,6 +46,10 @@ pub use crate::character_sheet::{
 use crate::characters::{extract_narrative_character_mentions, CharacterRegistry, NARRATOR_ID};
 pub use crate::micropause_ml::{
     inject_ml_micropauses, score_text_boundaries, InjectedMicroPause, MicroPauseConfig,
+};
+pub use crate::normalize_fr::{
+    fr_decimal_to_words, fr_int_to_words, fr_ordinal_to_words, normalize_fr_for_tts,
+    scan_french_tts_hazards, NormalizationAuditReport,
 };
 use crate::parser::parse_unit_atoms;
 use crate::reconcile::{check_audio_cluster_consistency, reconcile_node};

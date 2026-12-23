@@ -439,6 +439,141 @@ pub fn stitch_clauses(clauses: &[StitchedClause], sample_rate: u32) -> AudioBuff
     AudioBuffer::new(out, sample_rate)
 }
 
+/// Pure-Rust **"La Boîte"** parenthetical aside DSP (`0 Python`, `0 VRAM`).
+///
+/// Gives an incidental aside (e.g. `"— il avait laissé tomber son chapeau dans le trou —"`)
+/// the subtle narrative box used by pro audiobook actors:
+/// - slightly brisker conversational cadence (`1.045x` WSOLA time-scale),
+/// - gentle `-1.8 dB` intimacy dip,
+/// - light `165 Hz` 1-pole HPF (reduces chest resonance) + soft `5.8 kHz` warmth roll-off.
+pub fn apply_parenthetical_aside_fx(samples: &[f32], sample_rate: u32) -> Vec<f32> {
+    if samples.is_empty() || sample_rate == 0 {
+        return Vec::new();
+    }
+    let scaled = time_scale_wsola(samples, sample_rate, 1.045);
+    let dt = 1.0 / sample_rate as f32;
+
+    // Gentle 165 Hz 1-pole HPF
+    let rc_hp = 1.0 / (2.0 * std::f32::consts::PI * 165.0);
+    let alpha_hp = rc_hp / (rc_hp + dt);
+
+    // Gentle 5.8 kHz 1-pole LPF (soft warmth, keeps sibilants non-harsh in the aside)
+    let rc_lp = 1.0 / (2.0 * std::f32::consts::PI * 5_800.0);
+    let alpha_lp = dt / (rc_lp + dt);
+
+    let gain = 10.0_f32.powf(-1.8 / 20.0);
+    let mut out = Vec::with_capacity(scaled.len());
+    let mut prev_x = scaled[0];
+    let mut prev_hp = 0.0_f32;
+    let mut prev_lp = 0.0_f32;
+
+    for &x in &scaled {
+        let hp = alpha_hp * (prev_hp + x - prev_x);
+        prev_x = x;
+        prev_hp = hp;
+        let lp = prev_lp + alpha_lp * (hp - prev_lp);
+        prev_lp = lp;
+        out.push((lp * gain).clamp(-1.0, 1.0));
+    }
+    out
+}
+
+fn find_quietest_valley(
+    samples: &[f32],
+    sample_rate: u32,
+    center: usize,
+    search_radius: usize,
+) -> usize {
+    let win = (((sample_rate as u64) * 25) / 1000).max(32) as usize;
+    if samples.len() <= win {
+        return center.min(samples.len());
+    }
+    let lo = center.saturating_sub(search_radius);
+    let hi = (center + search_radius).min(samples.len() - win);
+    if lo >= hi {
+        return center.min(samples.len());
+    }
+    let step = (win / 4).max(16);
+    let mut best_pos = center.clamp(lo, hi);
+    let mut best_energy = f64::INFINITY;
+    let mut pos = lo;
+    while pos <= hi {
+        let e: f64 = samples[pos..pos + win]
+            .iter()
+            .map(|&s| (s as f64) * (s as f64))
+            .sum();
+        if e < best_energy {
+            best_energy = e;
+            best_pos = pos + win / 2;
+        }
+        pos += step;
+    }
+    best_pos
+}
+
+fn crossfade_join(left: &[f32], right: &[f32], xfade_samples: usize) -> Vec<f32> {
+    let xf = xfade_samples.min(left.len() / 2).min(right.len() / 2);
+    if xf < 4 {
+        let mut out = Vec::with_capacity(left.len() + right.len());
+        out.extend_from_slice(left);
+        out.extend_from_slice(right);
+        return out;
+    }
+    let mut out = Vec::with_capacity(left.len() + right.len() - xf);
+    out.extend_from_slice(&left[..left.len() - xf]);
+    for i in 0..xf {
+        let t = i as f32 / (xf - 1) as f32;
+        let w_out = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
+        let w_in = 1.0 - w_out;
+        let s = left[left.len() - xf + i] * w_out + right[i] * w_in;
+        out.push(s.clamp(-1.0, 1.0));
+    }
+    out.extend_from_slice(&right[xf..]);
+    out
+}
+
+/// Apply **"La Boîte"** ([`apply_parenthetical_aside_fx`]) cleanly to an interior parenthetical
+/// span inside a rendered narration block without breaking neural prosodic continuity.
+///
+/// Maps `[start_ratio, end_ratio]` (character-proportional bounds of the aside) into sample space,
+/// snaps both boundaries to the quietest 25 ms acoustic valleys within `±12%` of the clip duration
+/// (the natural pauses produced by `— ... —` or `(...)`), transforms the interior window, and
+/// rejoins with 30 ms raised-cosine crossfades.
+pub fn apply_parenthetical_aside_window(
+    samples: &[f32],
+    sample_rate: u32,
+    start_ratio: f32,
+    end_ratio: f32,
+) -> Vec<f32> {
+    if samples.len() < sample_rate as usize
+        || sample_rate == 0
+        || !(0.05..0.95).contains(&start_ratio)
+        || !(0.10..=0.98).contains(&end_ratio)
+        || (end_ratio - start_ratio) < 0.08
+    {
+        return samples.to_vec();
+    }
+
+    let n = samples.len();
+    let radius = ((n as f32) * 0.12).round() as usize;
+    let raw_s = ((n as f32) * start_ratio).round() as usize;
+    let raw_e = ((n as f32) * end_ratio).round() as usize;
+
+    let s_idx = find_quietest_valley(samples, sample_rate, raw_s, radius);
+    let e_idx = find_quietest_valley(samples, sample_rate, raw_e, radius);
+
+    // Require at least 0.35s inside the aside window so tiny spans stay safe.
+    let min_aside = ((sample_rate as u64 * 350) / 1000) as usize;
+    if e_idx <= s_idx + min_aside || e_idx >= n {
+        return samples.to_vec();
+    }
+
+    let mid = apply_parenthetical_aside_fx(&samples[s_idx..e_idx], sample_rate);
+    let xfade = ((sample_rate as u64 * 30) / 1000) as usize;
+    let left_mid = crossfade_join(&samples[..s_idx], &mid, xfade);
+    crossfade_join(&left_mid, &samples[e_idx..], xfade)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -577,6 +712,39 @@ mod tests {
         assert!(
             hiss_after < hiss_before * 0.35,
             "quiet pause hiss must drop by >= 9 dB (before={hiss_before:.5}, after={hiss_after:.5})"
+        );
+    }
+
+    #[test]
+    fn parenthetical_aside_window_dips_and_tightens_middle_span_at_valleys() {
+        let sr = 24_000u32;
+        let tone = |len: usize, amp: f32, hz: f32| -> Vec<f32> {
+            (0..len)
+                .map(|i| amp * (2.0 * std::f32::consts::PI * hz * i as f32 / sr as f32).sin())
+                .collect()
+        };
+        // 1.0s prefix + 0.15s dash pause + 1.2s aside + 0.15s dash pause + 1.0s suffix = 3.5s
+        let mut sig = Vec::new();
+        sig.extend(tone(24_000, 0.25, 220.0));
+        sig.extend(vec![0.0f32; 3_600]);
+        sig.extend(tone(28_800, 0.25, 220.0));
+        sig.extend(vec![0.0f32; 3_600]);
+        sig.extend(tone(24_000, 0.25, 220.0));
+
+        let out = apply_parenthetical_aside_window(&sig, sr, 0.30, 0.69);
+        // Overall clip should be slightly shorter (~1.045x faster inside aside)
+        assert!(
+            out.len() < sig.len(),
+            "aside window should tighten duration slightly (in={}, out={})",
+            sig.len(),
+            out.len()
+        );
+        let rms = |xs: &[f32]| (xs.iter().map(|s| s * s).sum::<f32>() / xs.len() as f32).sqrt();
+        let prefix_rms = rms(&out[4_000..18_000]);
+        let aside_rms = rms(&out[32_000..46_000]);
+        assert!(
+            aside_rms < prefix_rms * 0.88,
+            "aside window must dip softly relative to narration (prefix={prefix_rms:.4}, aside={aside_rms:.4})"
         );
     }
 }

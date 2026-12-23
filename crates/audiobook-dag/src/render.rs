@@ -22,8 +22,8 @@ use anyhow::{Context, Result};
 use audiobook_prosody::{hz_to_semitones, segment_pitch_guard_metrics, AcousticEnergyHint};
 use audiobook_tts::postprocess::{
     apply_asymmetric_cosine_fades, apply_edge_fades, apply_internal_monologue_fx,
-    apply_soft_noise_expander, apply_vocoder_defizz_lpf, mix_studio_room_tone, normalize_rms_db,
-    trim_silence, trim_silence_asymmetric,
+    apply_parenthetical_aside_window, apply_soft_noise_expander, apply_vocoder_defizz_lpf,
+    mix_studio_room_tone, normalize_rms_db, trim_silence, trim_silence_asymmetric,
 };
 use audiobook_tts::{
     AudioBuffer, EmotionBucket, Language, Pacing, PersonaVoiceSpec, SegmentKind, SynthesisConfig,
@@ -98,28 +98,10 @@ pub struct ChapterRenderManifest {
     pub nodes: Vec<RenderedNodeEntry>,
 }
 
-/// Sanitize classic French literary typography (`--`, `.....`, `_word_`) before TTS synthesis.
+/// Sanitize & normalize French literary and Hard Sci-Fi typography (`--`, `.....`, `_word_`,
+/// abbreviations, numbers, units, coordinates, Roman numerals, scientific notation) before TTS.
 pub fn sanitize_fr_for_tts(raw: &str) -> String {
-    let mut s = raw.trim().to_string();
-    // Strip leading dialogue dashes if any remained
-    while let Some(rest) = s
-        .strip_prefix("--")
-        .or_else(|| s.strip_prefix('—'))
-        .or_else(|| s.strip_prefix('–'))
-    {
-        s = rest.trim_start().to_string();
-    }
-    // Replace multi-dot Gutenberg ellipses (`.....`) with clean `...`
-    while s.contains("....") {
-        s = s.replace("....", "...");
-    }
-    // Replace inline double-hyphens (`artificiel--creux--avec`) with French comma-pause em-dash
-    s = s.replace("--", " — ");
-    // Strip markdown italics underscores (`_been_`)
-    s = s.replace('_', "");
-    // Collapse double spaces
-    let collapsed: Vec<&str> = s.split_whitespace().collect();
-    collapsed.join(" ")
+    crate::normalize_fr::normalize_fr_for_tts(raw)
 }
 
 /// Build a complete `VoiceLibrary` for every speaking character in `dag`, merging an optional
@@ -905,6 +887,25 @@ pub fn detect_parenthetical_aside(text: &str) -> Option<String> {
     None
 }
 
+/// Compute approximate character-proportional `[start_ratio, end_ratio]` bounds of a detected
+/// parenthetical aside inside a narration block's text (used to guide Pure-Rust "La Boîte" DSP).
+pub fn parenthetical_aside_char_ratios(full_text: &str, aside: &str) -> Option<(f32, f32)> {
+    let byte_idx = full_text.find(aside)?;
+    let total_chars = full_text.chars().count();
+    if total_chars < 20 {
+        return None;
+    }
+    let start_chars = full_text[..byte_idx].chars().count();
+    let aside_chars = aside.chars().count();
+    let start_ratio = start_chars as f32 / total_chars as f32;
+    let end_ratio = (start_chars + aside_chars) as f32 / total_chars as f32;
+    if start_ratio >= 0.05 && end_ratio <= 0.98 && (end_ratio - start_ratio) >= 0.08 {
+        Some((start_ratio, end_ratio))
+    } else {
+        None
+    }
+}
+
 /// Map a fused block's emotion & parenthetical-aside state to the exact inline LoRA style control
 /// tag used during Qwen3-TTS LoRA training (`[neutral]`, `[ominous]`, `[tense]`, `[panicked]`,
 /// `[casual]`, `[aside]`).
@@ -1047,6 +1048,12 @@ pub fn render_single_narrator_clone(
         let mut mastered = normalize_rms_db(&trimmed, blk.target_rms_db, -1.0);
         apply_vocoder_defizz_lpf(&mut mastered, sample_rate, 8_400.0);
         apply_soft_noise_expander(&mut mastered, sample_rate, -44.0, 2.6, -18.0);
+        if let Some(ref aside) = blk.parenthetical_aside {
+            if let Some((sr_ratio, er_ratio)) = parenthetical_aside_char_ratios(&blk.text, aside) {
+                mastered =
+                    apply_parenthetical_aside_window(&mastered, sample_rate, sr_ratio, er_ratio);
+            }
+        }
         apply_asymmetric_cosine_fades(&mut mastered, sample_rate, 14, 45);
         let dur_secs = mastered.len() as f64 / sample_rate as f64;
         stitched_samples.extend_from_slice(&mastered);

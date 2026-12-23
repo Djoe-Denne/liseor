@@ -23,6 +23,11 @@ use audiobook_align::{
     align_bitext, project_triple_source, segment_sentences, AlignConfig, MultilingualEmbedder,
     SpanEmbeddingBank, TripleAlignmentReport,
 };
+use audiobook_dag::anchor_qc::validate_anchor_dir;
+use audiobook_dag::book::{
+    discover_book_chapters, ingest_epub_to_chapters, package_chapters_to_m4b,
+    BookIngestionManifest, M4bPackageConfig,
+};
 use audiobook_dag::character_sheet::{
     build_deterministic_character_sheets, compile_vocal_sheets, discover_book_roster_deterministic,
     mine_book_character_evidence,
@@ -37,8 +42,9 @@ use audiobook_dag::render::{
     render_single_narrator_clone,
 };
 use audiobook_dag::{
-    arbitrate_dag_emotions, build_chapter_dag, ArbitrationConfig, BookCastBible, ChapterDag,
-    DagBuildConfig, MicroPauseConfig, VoiceFingerprintEngine,
+    arbitrate_dag_emotions, build_chapter_dag, normalize_fr_for_tts, scan_french_tts_hazards,
+    ArbitrationConfig, BookCastBible, ChapterDag, DagBuildConfig, MicroPauseConfig,
+    VoiceFingerprintEngine,
 };
 #[cfg(feature = "ser-onnx")]
 use audiobook_prosody::Emotion2VecClassifier;
@@ -84,6 +90,21 @@ enum Commands {
 
     /// End-to-End Resumable Chapter Orchestrator: align -> dag -> arbitrate -> render.
     Chapter(Box<ChapterCmd>),
+
+    /// Utility (0 VRAM): Normalize French literary / Hard Sci-Fi text and scan for residual TTS hazards.
+    Normalize(NormalizeCmd),
+
+    /// Utility (0 VRAM): Run acoustic QC (poised pause ratio, art_cps, pitch, noise floor, clipping) on an anchor bank.
+    CheckAnchors(CheckAnchorsCmd),
+
+    /// Book Stage A (0 VRAM): Extract clean per-chapter UTF-8 text files from a DRM-free `.epub`.
+    IngestEpub(IngestEpubCmd),
+
+    /// Book Stage B: Resumable multi-chapter orchestrator sharing a whole-book Cast Bible (+ optional `.m4b` output).
+    Book(Box<BookCmd>),
+
+    /// Book Stage C (0 VRAM): Package chapter WAVs into a chapter-marked AAC `.m4b` audiobook via `ffmpeg`.
+    PackageM4b(PackageM4bCmd),
 }
 
 #[derive(Args, Debug)]
@@ -533,6 +554,173 @@ struct ChapterCmd {
     /// Recompute every stage from scratch even if checkpoint JSONs already exist.
     #[arg(long, default_value_t = false)]
     force: bool,
+}
+
+#[derive(Args, Debug)]
+struct NormalizeCmd {
+    /// Input French UTF-8 text file (chapter or full novel).
+    #[arg(long)]
+    input: PathBuf,
+
+    /// Optional output path to write the normalized French prose.
+    #[arg(long)]
+    out: Option<PathBuf>,
+
+    /// Optional output JSON path for the residual TTS hazard audit report.
+    #[arg(long)]
+    audit_json: Option<PathBuf>,
+
+    /// Print up to N sample lines where normalization changed the text.
+    #[arg(long, default_value_t = 12)]
+    preview: usize,
+}
+
+#[derive(Args, Debug)]
+struct CheckAnchorsCmd {
+    /// Directory containing narrator anchor WAVs (`neutral.wav`, `tense.wav`, `fear.wav`, ...) + optional `.txt`.
+    #[arg(long)]
+    anchors_dir: PathBuf,
+
+    /// Exit with non-zero status if any anchor fails QC.
+    #[arg(long, default_value_t = false)]
+    strict: bool,
+}
+
+#[derive(Args, Debug)]
+struct IngestEpubCmd {
+    /// Path to DRM-free `.epub` file.
+    #[arg(long)]
+    epub: PathBuf,
+
+    /// Language tag suffix written on chapter files (`en` -> `ch01_en.txt`, `fr` -> `ch01_fr.txt`).
+    #[arg(long, default_value = "fr")]
+    lang: String,
+
+    /// Output directory for `chNN_<lang>.txt` and `book_manifest_<lang>.json`.
+    #[arg(long)]
+    out_dir: PathBuf,
+
+    /// Minimum characters required for a spine/chapter section to be kept (skips covers/TOC).
+    #[arg(long, default_value_t = 600)]
+    min_chars: usize,
+}
+
+#[derive(Args, Debug)]
+struct BookCmd {
+    /// Directory containing paired `chNN_en.txt` and `chNN_fr.txt` chapter files.
+    #[arg(long)]
+    chapters_dir: PathBuf,
+
+    /// Directory containing matching English chapter audio (`chNN_en.wav` / `chNN.wav` / `.16k.f32`).
+    #[arg(long)]
+    audio_dir: PathBuf,
+
+    /// Optional directory containing precomputed `chNN_aligned.json` files (omit if `--wav2vec2-dir` is given).
+    #[arg(long)]
+    aligned_dir: Option<PathBuf>,
+
+    /// Optional local `wav2vec2` model dir for Stage 0 in-process forced alignment (`--features forced-align`).
+    #[arg(long)]
+    wav2vec2_dir: Option<PathBuf>,
+
+    /// Book title for `cast_vocal_sheets.json` and optional `.m4b` metadata.
+    #[arg(long, default_value = "Untitled Novel")]
+    book_title: String,
+
+    /// Author name recorded in optional `.m4b` metadata.
+    #[arg(long, default_value = "Unknown Author")]
+    author: String,
+
+    /// Local `LaBSE` / `multilingual-e5` directory for Stage 1 bitext alignment.
+    #[arg(long)]
+    labse_dir: PathBuf,
+
+    /// Optional `Qwen3-TTS-12Hz-1.7B-Base` directory for local rendering.
+    #[arg(long)]
+    base_model_dir: Option<PathBuf>,
+
+    /// Optional calibrated local narrator anchor directory.
+    #[arg(long)]
+    anchors_dir: Option<PathBuf>,
+
+    /// Optional `emotion2vec_plus_large.onnx` path (`--features ser-onnx`).
+    #[arg(long)]
+    ser_model_onnx: Option<PathBuf>,
+
+    /// Optional Gemini text model for 1-shot Cast Bible profiling & Layer-C enrichment.
+    #[arg(long)]
+    gemini_model: Option<String>,
+
+    /// Optional `.env.local` path holding `GEMINI_API_KEY`.
+    #[arg(long)]
+    env_file: Option<PathBuf>,
+
+    /// Output workspace directory for `cast_bible/`, per-chapter dirs, and optional `.m4b`.
+    #[arg(long)]
+    out_dir: PathBuf,
+
+    /// Stop every chapter after the given stage (e.g. `blocks` for 0-TTS full-book dry-run).
+    #[arg(long, value_enum, default_value_t = StopAfter::Render)]
+    stop_after: StopAfter,
+
+    /// Leading audio offset in ms applied to each chapter audio track.
+    #[arg(long, default_value_t = 0)]
+    audio_offset_ms: u64,
+
+    /// Optional `.m4b` output path to package all rendered local chapter WAVs after completion.
+    #[arg(long)]
+    package_m4b: Option<PathBuf>,
+
+    /// Optional cover image (`.jpg`/`.png`) embedded when `--package-m4b` is set.
+    #[arg(long)]
+    cover: Option<PathBuf>,
+
+    /// Execution device (`cuda` or `cpu`).
+    #[arg(long, default_value = "cuda")]
+    device: String,
+
+    /// Reuse completed checkpoints across chapters.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    resume: bool,
+}
+
+#[derive(Args, Debug)]
+struct PackageM4bCmd {
+    /// Directory containing rendered chapter WAV files (sorted lexicographically) or explicit `--wavs`.
+    #[arg(long)]
+    chapters_wav_dir: Option<PathBuf>,
+
+    /// Explicit ordered chapter WAV files (alternative to `--chapters-wav-dir`).
+    #[arg(long)]
+    wavs: Vec<PathBuf>,
+
+    /// Optional `book_manifest_fr.json` produced by `liseor ingest-epub` to supply exact chapter titles.
+    #[arg(long)]
+    manifest_json: Option<PathBuf>,
+
+    /// Book title metadata.
+    #[arg(long, default_value = "Untitled Audiobook")]
+    title: String,
+
+    /// Book author metadata.
+    #[arg(long, default_value = "Unknown Author")]
+    author: String,
+
+    /// AAC output bitrate (default `96k`).
+    #[arg(long, default_value = "96k")]
+    bitrate: String,
+
+    /// Optional cover art image (`.jpg` / `.png`).
+    #[arg(long)]
+    cover: Option<PathBuf>,
+
+    /// Output `.m4b` path.
+    #[arg(long)]
+    out_m4b: PathBuf,
+
+    /// Generate `ffmetadata.txt` and `ffmpeg_concat.txt` without invoking `ffmpeg`.
+    #[arg(long, default_value_t = false)]
+    dry_run: bool,
 }
 
 fn load_audio_trimmed(path: &Path, sample_rate: u32, offset_ms: u64) -> Result<(Vec<f32>, u32)> {
@@ -1345,6 +1533,346 @@ fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
     Ok(())
 }
 
+fn run_normalize(cmd: &NormalizeCmd) -> Result<()> {
+    let t0 = Instant::now();
+    let raw = fs::read_to_string(&cmd.input)
+        .with_context(|| format!("Failed to read {}", cmd.input.display()))?
+        .replace("\r\n", "\n");
+
+    let mut normalized_paras = Vec::new();
+    let mut changed_samples: Vec<(String, String)> = Vec::new();
+    for para in raw.split("\n\n") {
+        let trimmed = para.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let norm = normalize_fr_for_tts(trimmed);
+        if norm != trimmed && changed_samples.len() < cmd.preview {
+            changed_samples.push((
+                trimmed.chars().take(110).collect(),
+                norm.chars().take(130).collect(),
+            ));
+        }
+        normalized_paras.push(norm);
+    }
+    let normalized = normalized_paras.join("\n\n");
+    let report = scan_french_tts_hazards(&raw);
+
+    if let Some(ref out_p) = cmd.out {
+        if let Some(parent) = out_p.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(out_p, format!("{normalized}\n"))?;
+    }
+    if let Some(ref audit_p) = cmd.audit_json {
+        if let Some(parent) = audit_p.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(audit_p, serde_json::to_string_pretty(&report)?)?;
+    }
+
+    println!(
+        "[Normalize/FR] DONE in {:.1} ms | chars {} -> {} | residual_digits={} residual_symbols={} acronyms={} abbrevs={}",
+        t0.elapsed().as_secs_f64() * 1000.0,
+        report.input_chars,
+        report.output_chars,
+        report.residual_digit_tokens.len(),
+        report.residual_symbol_counts.len(),
+        report.acronyms_detected.len(),
+        report.residual_abbrev_tokens.len()
+    );
+    if !changed_samples.is_empty() {
+        println!("Sample normalized spans ({}):", changed_samples.len());
+        for (before, after) in &changed_samples {
+            println!("  IN : {before}");
+            println!("  OUT: {after}");
+        }
+    }
+    if !report.residual_digit_tokens.is_empty() {
+        let top: Vec<_> = report.residual_digit_tokens.iter().take(15).collect();
+        println!("Residual digit tokens: {top:?}");
+    }
+    if !report.residual_symbol_counts.is_empty() {
+        println!("Residual symbols: {:?}", report.residual_symbol_counts);
+    }
+    if !report.residual_abbrev_tokens.is_empty() {
+        let top: Vec<_> = report.residual_abbrev_tokens.iter().take(15).collect();
+        println!("Residual short abbrevs: {top:?}");
+    }
+    Ok(())
+}
+
+fn run_check_anchors(cmd: &CheckAnchorsCmd) -> Result<()> {
+    let t0 = Instant::now();
+    let results = validate_anchor_dir(&cmd.anchors_dir)?;
+    let mut passed_cnt = 0usize;
+    let mut failed_cnt = 0usize;
+
+    println!(
+        "=== Liseor Anchor Acoustic QC ({} anchors, {:.0} ms, 0 VRAM) ===",
+        results.len(),
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+    println!(
+        "  {:<9} {:<4} {:>5} {:>6} {:>7} {:>6} {:>7} {:>6} {:>7} {:>6}",
+        "EMOTION", "QC", "DUR", "GROSS", "ART_CPS", "PAUSE", "F0_HZ", "dF0", "FLOOR", "PEAK"
+    );
+    for v in &results {
+        if v.passed {
+            passed_cnt += 1;
+        } else {
+            failed_cnt += 1;
+        }
+        let f0 = v
+            .acoustics
+            .median_f0_hz
+            .map(|f| format!("{f:6.1}"))
+            .unwrap_or_else(|| "     -".to_string());
+        let df0 = v
+            .pitch_delta_st
+            .map(|st| format!("{st:+5.1}"))
+            .unwrap_or_else(|| "    -".to_string());
+        println!(
+            "  {:<9} {:<4} {:>4.1}s {:>6.1} {:>7.1} {:>5.0}% {} {} {:>6.1} {:>6.1}",
+            v.emotion.as_str(),
+            if v.passed { "PASS" } else { "FAIL" },
+            v.acoustics.speech_duration_secs,
+            v.acoustics.chars_per_sec,
+            v.acoustics.art_chars_per_sec,
+            v.acoustics.pause_ratio * 100.0,
+            f0,
+            df0,
+            v.acoustics.noise_floor_p10_db,
+            v.acoustics.peak_dbfs
+        );
+        for iss in &v.issues {
+            println!("      [FAIL] {iss}");
+        }
+        for warn in &v.warnings {
+            println!("      [WARN] {warn}");
+        }
+    }
+    println!("Summary: {passed_cnt} PASS, {failed_cnt} FAIL");
+    if cmd.strict && failed_cnt > 0 {
+        bail!("Anchor QC failed for {failed_cnt} anchor(s)");
+    }
+    Ok(())
+}
+
+fn run_ingest_epub(cmd: &IngestEpubCmd) -> Result<()> {
+    let t0 = Instant::now();
+    let manifest = ingest_epub_to_chapters(&cmd.epub, &cmd.lang, &cmd.out_dir, cmd.min_chars)?;
+    println!(
+        "[IngestEpub] DONE in {:.2}s | '{}' by '{}' | {} chapters extracted -> {}",
+        t0.elapsed().as_secs_f64(),
+        manifest.title,
+        manifest.author,
+        manifest.chapters.len(),
+        cmd.out_dir.display()
+    );
+    for ch in manifest.chapters.iter().take(15) {
+        println!(
+            "  [{:02}] {:<14} {:>6} words | {}",
+            ch.index, ch.filename, ch.word_count, ch.title
+        );
+    }
+    if manifest.chapters.len() > 15 {
+        println!("  ... (+{} more chapters)", manifest.chapters.len() - 15);
+    }
+    Ok(())
+}
+
+fn run_book(cmd: &BookCmd) -> Result<()> {
+    let t_book = Instant::now();
+    fs::create_dir_all(&cmd.out_dir)?;
+
+    let chapters = discover_book_chapters(
+        &cmd.chapters_dir,
+        Some(&cmd.audio_dir),
+        cmd.aligned_dir.as_deref(),
+    )?;
+    anyhow::ensure!(
+        !chapters.is_empty(),
+        "No paired `chNN_en.txt` / `chNN_fr.txt` chapters found in {}",
+        cmd.chapters_dir.display()
+    );
+    println!(
+        "=== Liseor Whole-Book Orchestrator: '{}' ({} paired chapters) ===",
+        cmd.book_title,
+        chapters.len()
+    );
+
+    // Stage 3 once across the whole novel: Cast Bible
+    let bible_dir = cmd.out_dir.join("cast_bible");
+    let bible_path = bible_dir.join("cast_vocal_sheets.json");
+    if cmd.resume && bible_path.exists() {
+        println!("[Book/CastBible] Reusing existing {}", bible_path.display());
+    } else {
+        run_cast_bible(&CastBibleCmd {
+            chapters_dir: cmd.chapters_dir.clone(),
+            suffix: "_fr.txt".to_string(),
+            book_title: cmd.book_title.clone(),
+            out_dir: bible_dir,
+            min_mentions: 4,
+            max_snippets: 8,
+            gemini_model: cmd.gemini_model.clone(),
+            env_file: cmd.env_file.clone(),
+        })?;
+    }
+
+    let mut rendered_wavs: Vec<(String, PathBuf)> = Vec::new();
+    for ch in &chapters {
+        let Some(ref audio) = ch.audio else {
+            println!(
+                "  [SKIP {}] No matching audio file found in {}",
+                ch.chapter_id,
+                cmd.audio_dir.display()
+            );
+            continue;
+        };
+        let ch_out = cmd.out_dir.join(&ch.chapter_id);
+        println!(
+            "\n--- Chapter {:02}/{} ({}) ---",
+            ch.index,
+            chapters.len(),
+            ch.chapter_id
+        );
+        run_chapter(&ChapterCmd {
+            chapter: ch.chapter_id.clone(),
+            chapter_index: ch.index,
+            en: ch.en_txt.clone(),
+            fr: ch.fr_txt.clone(),
+            aligned: ch.aligned_json.clone(),
+            wav2vec2_dir: cmd.wav2vec2_dir.clone(),
+            audio: audio.clone(),
+            sample_rate: 16_000,
+            audio_offset_ms: cmd.audio_offset_ms,
+            labse_dir: cmd.labse_dir.clone(),
+            speaker_model_dir: None,
+            base_model_dir: cmd.base_model_dir.clone(),
+            modern_qa_dir: None,
+            gemini_enrich_model: cmd.gemini_model.clone(),
+            ser_model_onnx: cmd.ser_model_onnx.clone(),
+            cast_bible: Some(bible_path.clone()),
+            anchors_dir: cmd.anchors_dir.clone(),
+            ref_neutral_wav: None,
+            ref_neutral_text: None,
+            gemini_tts_model: None,
+            gemini_voice: "Charon".to_string(),
+            env_file: cmd.env_file.clone(),
+            out_dir: ch_out.clone(),
+            start_node: None,
+            end_node: None,
+            stop_after: cmd.stop_after,
+            ml_micropauses: true,
+            breath: false,
+            lora_inline_tags: false,
+            audio_arousal_weight: 1.0,
+            device: cmd.device.clone(),
+            resume: cmd.resume,
+            force: false,
+        })?;
+
+        let local_wav = ch_out.join(format!("{}_liseor_local.wav", ch.chapter_id));
+        if local_wav.exists() {
+            rendered_wavs.push((format!("Chapitre {}", ch.index), local_wav));
+        }
+    }
+
+    if let Some(ref m4b_path) = cmd.package_m4b {
+        if !rendered_wavs.is_empty() {
+            let pkg = package_chapters_to_m4b(
+                &rendered_wavs,
+                m4b_path,
+                &M4bPackageConfig {
+                    title: cmd.book_title.clone(),
+                    author: cmd.author.clone(),
+                    bitrate: "96k".to_string(),
+                    cover_image: cmd.cover.clone(),
+                    dry_run: false,
+                },
+            )?;
+            println!(
+                "[Book/M4B] Packaged {} chapters ({:.1} min) -> {}",
+                pkg.chapter_count,
+                pkg.total_duration_ms as f64 / 60_000.0,
+                pkg.output_m4b.display()
+            );
+        }
+    }
+
+    println!(
+        "\n=== Liseor book '{}' complete in {:.2}s ({} rendered chapter WAVs) ===",
+        cmd.book_title,
+        t_book.elapsed().as_secs_f64(),
+        rendered_wavs.len()
+    );
+    Ok(())
+}
+
+fn run_package_m4b(cmd: &PackageM4bCmd) -> Result<()> {
+    let mut wav_paths: Vec<PathBuf> = cmd.wavs.clone();
+    if let Some(ref dir) = cmd.chapters_wav_dir {
+        let mut found: Vec<PathBuf> = fs::read_dir(dir)
+            .with_context(|| format!("Failed to read {}", dir.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+            })
+            .collect();
+        found.sort();
+        wav_paths.extend(found);
+    }
+    anyhow::ensure!(
+        !wav_paths.is_empty(),
+        "Provide --chapters-wav-dir or one or more --wavs"
+    );
+
+    let manifest_titles: Vec<String> = match &cmd.manifest_json {
+        Some(p) => {
+            let m: BookIngestionManifest = serde_json::from_str(&fs::read_to_string(p)?)?;
+            m.chapters.into_iter().map(|c| c.title).collect()
+        }
+        None => Vec::new(),
+    };
+
+    let labeled: Vec<(String, PathBuf)> = wav_paths
+        .into_iter()
+        .enumerate()
+        .map(|(idx, p)| {
+            let title = manifest_titles
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| format!("Chapter {}", idx + 1));
+            (title, p)
+        })
+        .collect();
+
+    let res = package_chapters_to_m4b(
+        &labeled,
+        &cmd.out_m4b,
+        &M4bPackageConfig {
+            title: cmd.title.clone(),
+            author: cmd.author.clone(),
+            bitrate: cmd.bitrate.clone(),
+            cover_image: cmd.cover.clone(),
+            dry_run: cmd.dry_run,
+        },
+    )?;
+    println!(
+        "[PackageM4B] chapters={} total={:.1}s ffmetadata={} ffmpeg_ran={} -> {}",
+        res.chapter_count,
+        res.total_duration_ms as f64 / 1000.0,
+        res.ffmetadata_path.display(),
+        res.executed_ffmpeg,
+        res.output_m4b.display()
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -1362,5 +1890,10 @@ fn main() -> Result<()> {
         Commands::Arbitrate(cmd) => run_arbitrate(&cmd),
         Commands::Render(cmd) => run_render(&cmd),
         Commands::Chapter(cmd) => run_chapter(&cmd),
+        Commands::Normalize(cmd) => run_normalize(&cmd),
+        Commands::CheckAnchors(cmd) => run_check_anchors(&cmd),
+        Commands::IngestEpub(cmd) => run_ingest_epub(&cmd),
+        Commands::Book(cmd) => run_book(&cmd),
+        Commands::PackageM4b(cmd) => run_package_m4b(&cmd),
     }
 }

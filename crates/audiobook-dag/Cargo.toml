@@ -38,6 +38,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ureq = { version = "2.12", features = ["json"] }
 wav2vec2-rs = { git = "https://github.com/Djoe-Denne/wav2vec2-rs", branch = "main", optional = true }
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [[bin]]
 name = "liseor"

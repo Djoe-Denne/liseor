@@ -1,6 +1,6 @@
 # Liseor
 
-> **Work in Progress (WIP):** Liseor is an active research & engineering prototype. Its core Triple-Source alignment, built-in Stage 0 `wav2vec2-rs` forced alignment (`--features forced-align`), narrative DAG, 3-source emotion arbitration, 4-layer character vocal sheets, embedded Classic ML French micro-pause predictor, and Pure-Rust local Qwen3-TTS rendering pipeline are functional and verified on literary chapters. Full-book packaging (EPUB splitting and `.m4b` chapter-marker muxing) remains manual. See [Current Limitations & Why](#current-limitations--why) before running it on a full novel.
+> **Work in Progress (WIP):** Liseor is an active research & engineering prototype. Its core Triple-Source alignment, built-in Stage 0 `wav2vec2-rs` forced alignment (`--features forced-align`), narrative DAG, 3-source emotion arbitration, 4-layer character vocal sheets, French Hard Sci-Fi text normalizer, embedded Classic ML French micro-pause predictor, Pure-Rust "La Boîte" parenthetical aside DSP, acoustic anchor QC, EPUB ingestion, whole-book orchestrator, `.m4b` chapter packager, and Pure-Rust local Qwen3-TTS rendering pipeline are implemented and verified. See [Current Limitations & Why](#current-limitations--why) before running it on a full novel.
 
 **Liseor** (*Old French*, attested in Frédéric Godefroy's *Dictionnaire de l'ancienne langue française*: *"he who reads / reads aloud"*, direct ancestor of modern French *liseur*) is a **local-first, Rust-first expressive French audiobook dubbing pipeline** designed for dense literary and Hard Sci-Fi novels (e.g., Neal Stephenson, Greg Egan, H. G. Wells).
 
@@ -51,7 +51,9 @@ See [`examples/audio_samples/README.md`](examples/audio_samples/README.md) for t
 - **4-Layer Whole-Book Character & Vocal Sheets (`cast-bible`):** Deterministic whole-book evidence mining compiled into an editable `cast_vocal_sheets.json` covering physical vocal anatomy (including speech impediments), core temperament, chapter arc modifiers, and single-narrator audible contrast cues.
 - **3-Source Valence × Arousal (+ Dominance) Emotion Arbitration:** Reconciles text semantics (`G_text`), English acoustic arousal (`G_audio`), optional `emotion2vec+ Large` ONNX Speech Emotion Recognition (`SER` valence), and character temperament priors — with OOD abstention, arousal coherence gating, and anti-flicker smoothing.
 - **Embedded Classic ML French Micro-Pause Predictor (`0 VRAM`, `< 0.05 ms/block`):** Pure-Rust `L2 Logistic Regression + Depth-3 GBDT` ensemble (`18 KB` embedded JSON, 28 features, `5-fold CV AUC = 0.8279` on clause breaths `>= 220 ms`) paired with 6 French syntactic safety guards (protecting tight nominal coordinations, `ne ... que`, and unbalanced subject relatives).
-- **Single-Narrator Expressive Synthesis & Studio Mastering (`audiobook-tts`):** Locked-voice `Qwen3-TTS-12Hz-1.7B-Base` ICL over a calibrated 7-emotion anchor bank (`neutral`, `ominous`, `tense`, `fear`, `whisper`, `warm`, `sad`), protected by a rolling-median sustained-F0 pitch-spike re-roll guard and Pure-Rust studio mastering DSP (`8.4 kHz` Butterworth defizz LPF, `-44 dBFS` amplitude-envelope soft noise expander, `-74 dBFS` warm studio room tone). Includes an optional Cloud Gemini TTS reference engine.
+- **French Hard Sci-Fi Text Normalizer (`normalize_fr` / `liseor normalize`):** Pure-Rust pre-TTS expansion of French cardinals/ordinals/decimals/fractions, scientific notation (`2,5×10^8 eV`, `10⁻⁹ s`), SI & computing units with singular/plural agreement, coordinates (`27° 7' 30"`), French enumerations (`1°`/`2°` -> *primo/secundo*), time expressions, chemical formulas (`CO₂`, `H₂O`), contextual Roman numerals (`XIXe`, `Chapitre XIV`), and abbreviations (`MM.`, `Dr`), plus a zero-VRAM residual hazard scanner.
+- **Single-Narrator Expressive Synthesis, Pure-Rust "La Boîte" & Studio Mastering (`audiobook-tts`):** Locked-voice `Qwen3-TTS-12Hz-1.7B-Base` ICL over a calibrated 7-emotion anchor bank (`liseor check-anchors` enforces poised `pause_ratio`, `art_cps`, pitch envelope, noise floor & clipping), protected by a rolling-median sustained-F0 pitch-spike re-roll guard, Pure-Rust **"La Boîte"** parenthetical aside DSP (`apply_parenthetical_aside_window`: `-1.8 dB`, `1.045x` WSOLA tightening, valley-snapped 30 ms crossfades), and Pure-Rust studio mastering DSP (`8.4 kHz` Butterworth defizz LPF, `-44 dBFS` amplitude-envelope soft noise expander, `-74 dBFS` warm studio room tone).
+- **Whole-Book Tooling (`liseor ingest-epub`, `liseor book`, `liseor package-m4b`):** Pure-Rust DRM-free EPUB chapter extraction, resumable multi-chapter orchestration sharing a whole-book `BookCastBible`, and chapter-marked AAC `.m4b` packaging (`FFMETADATA1` + `ffmpeg`).
 
 ---
 
@@ -124,12 +126,17 @@ cargo build --release -p audiobook-dag --bin liseor --no-default-features --feat
 Every stage in `liseor chapter` can also be invoked independently:
 
 ```powershell
-liseor force-align ...   # Stage 0: aligned.json via wav2vec2-rs (--features forced-align)
-liseor align       ...   # Stage 1: prosody.json + triple.json
-liseor dag         ...   # Stage 2: dag.json
-liseor cast-bible  ...   # Stage 3: cast_vocal_sheets.json (whole book)
-liseor arbitrate   ...   # Stage 4: dag_arbitrated.json
-liseor render      ...   # Stage 5: blocks.json + local/cloud WAV
+liseor force-align   ...   # Stage 0: aligned.json via wav2vec2-rs (--features forced-align)
+liseor align         ...   # Stage 1: prosody.json + triple.json
+liseor dag           ...   # Stage 2: dag.json
+liseor cast-bible    ...   # Stage 3: cast_vocal_sheets.json (whole book)
+liseor arbitrate     ...   # Stage 4: dag_arbitrated.json
+liseor render        ...   # Stage 5: blocks.json + local/cloud WAV
+liseor normalize     ...   # Utility (0 VRAM): French Hard Sci-Fi normalizer & hazard scanner
+liseor check-anchors ...   # Utility (0 VRAM): Acoustic QC scorecard for narrator anchor banks
+liseor ingest-epub   ...   # Book A  (0 VRAM): DRM-free EPUB -> paired chapter text files
+liseor book          ...   # Book B: Resumable whole-book orchestrator (+ optional .m4b)
+liseor package-m4b   ...   # Book C  (0 VRAM): Chapter WAVs -> FFMETADATA1 + chaptered .m4b
 ```
 
 Standalone component and benchmark CLIs (`audiobook-prosody`, `audiobook-align`, `audiobook-dag`, `audiobook-tts`, `cast-bible`, `ser-enrich`, `ab-test-narrator`, `book-audit`, `bench-attribution`, `render-chapter`) are also retained in the workspace. See [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) for complete flags and recipes.
@@ -141,7 +148,7 @@ Standalone component and benchmark CLIs (`audiobook-prosody`, `audiobook-align`,
 Because Liseor is an active **WIP**, several deliberate boundaries and known limitations remain:
 
 1. **Stage 0 `wav2vec2-rs` Integration Is Opt-In (`--features forced-align` / `forced-align-cuda`):** Liseor pulls [`Djoe-Denne/wav2vec2-rs`](https://github.com/Djoe-Denne/wav2vec2-rs) directly via Cargo git dependency (manual crates.io publication pending). Enabling `--features forced-align` adds a second Candle major version (`0.10` alongside `0.9` used by `qwen3-tts-rs`), so it is kept behind an opt-in Cargo feature to keep default builds fast.
-2. **Plain-Text Chapter Inputs & WAV Output (No EPUB/M4B Packaging Yet):** Chapters must currently be extracted as paired `chXX_en.txt` / `chXX_fr.txt` files and per-chapter WAV/PCM audio. Automated EPUB splitting and final `.m4b` chapter-marker muxing are not yet wired into `liseor`.
+2. **Whole-Book Pipeline Still Pending Full-Novel End-to-End GPU Run:** `liseor ingest-epub`, `liseor book`, and `liseor package-m4b` are implemented and verified on real EPUBs and WAVs, while full multi-hour novel GPU rendering + cross-chapter `.m4b` listening validation remains pending. `.m4b` muxing shells out to `ffmpeg` (metadata generation works standalone via `--dry-run`).
 3. **Local TTS Backbone Ceiling (Voice Texture, Tonic Stress & French Liaisons):** Local `Qwen3-TTS-12Hz-1.7B-Base` (12 Hz RVQ vocoder) produces clean, expressive, zero-hiss French narration with strong prosodic adherence, but large proprietary multimodal TTS models (e.g., Gemini TTS) still outperform it on micro-level voice texture, subtle French liaisons, and syllable-level tonic stress. Liseor keeps the TTS brick strictly modular so newer open-source TTS backbones can drop in without changing upstream stages.
 4. **Experimental LoRA Fine-Tuning Is Paused:** `scripts/build_lora_dataset.py` and `scripts/train_qwen3_lora.py` exist for offline PEFT distillation experiments, but LoRA v2 iteration is currently paused in favor of the deterministic 3-source arbitration + Classic ML micro-pause pipeline.
 5. **Some Offline Research & QA Utilities Remain in Python (`scripts/`):** Retraining the Classic ML micro-pause predictor (`MMS_FA`), Praat TD-PSOLA output rhythm/aside dipping ("La Boîte" parenthetical dip), Whisper pronunciation CER checks, and objective DTW oracle evaluation live in `scripts/` and are not yet ported to Pure Rust. None of them are required to run `liseor`.

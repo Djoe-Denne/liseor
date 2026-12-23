@@ -225,6 +225,48 @@ You can open and hand-edit `work\cast_bible\cast_vocal_sheets.json` before runni
 
 ---
 
+## 5.5 Zero-VRAM Utilities & Whole-Book Commands
+
+All of the following commands run **100% on CPU (`0 VRAM`)**:
+
+```powershell
+# Audit & normalize a French Hard Sci-Fi chapter or full novel before TTS
+.\target\release\liseor.exe normalize `
+  --input path\to\book_fr.txt `
+  --out work\book_fr_norm.txt `
+  --audit-json work\hazard_audit.json
+
+# Run acoustic QC on a narrator emotion anchor bank before spending GPU time
+.\target\release\liseor.exe check-anchors --anchors-dir path\to\narrator_anchors --strict
+
+# Extract paired chapters from DRM-free EN & FR EPUB files
+.\target\release\liseor.exe ingest-epub --epub path\to\novel_fr.epub --lang fr --out-dir work\chapters
+.\target\release\liseor.exe ingest-epub --epub path\to\novel_en.epub --lang en --out-dir work\chapters
+
+# Run whole-book multi-chapter pipeline (shares one Cast Bible, resumable, optional .m4b output)
+.\target\release\liseor.exe book `
+  --chapters-dir work\chapters `
+  --audio-dir work\audio_en `
+  --aligned-dir work\aligned `
+  --book-title "My Novel" `
+  --author "Author Name" `
+  --labse-dir models\LaBSE `
+  --base-model-dir models\Qwen3-TTS-12Hz-1.7B-Base `
+  --anchors-dir work\narrator_anchors `
+  --out-dir work\book_out `
+  --package-m4b work\book_out\my_novel_fr.m4b
+
+# Package rendered chapter WAVs into a chapter-marked AAC .m4b audiobook (add --dry-run to generate FFMETADATA1 only)
+.\target\release\liseor.exe package-m4b `
+  --chapters-wav-dir work\rendered_wavs `
+  --manifest-json work\chapters\book_manifest_fr.json `
+  --title "My Novel" `
+  --author "Author Name" `
+  --out-m4b work\my_novel_fr.m4b
+```
+
+---
+
 ## 6. Optional Offline Python Utilities (`scripts/`)
 
 None of these scripts are needed for normal `liseor` execution, but they support offline ML training, objective acoustic auditing, and experimental workflows:

@@ -32,6 +32,10 @@ pub struct AnchorAcoustics {
     pub median_f0_hz: Option<f32>,
     pub voiced_ratio: f32,
     pub rms_db: f32,
+    /// Peak sample amplitude in dBFS (detects clipping when `> -0.3 dBFS`).
+    pub peak_dbfs: f32,
+    /// 10th-percentile 20 ms frame RMS in dBFS (detects noisy room/hiss when `> -46 dBFS`).
+    pub noise_floor_p10_db: f32,
 }
 
 /// Validation result comparing an emotional anchor against the voice's `neutral` baseline.
@@ -44,6 +48,9 @@ pub struct AnchorValidation {
     pub pitch_delta_st: Option<f32>,
     pub passed: bool,
     pub issues: Vec<String>,
+    /// Non-blocking quality advisories (e.g., neutral anchor pause ratio below the poised 25% target).
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// Acoustic consistency envelope enforced across a single narrator's emotion anchor bank.
@@ -53,15 +60,27 @@ pub struct AnchorEnvelope {
     pub neutral_min_art_cps: f32,
     /// Maximum speech-only articulation rate (`art_cps`) for `neutral` literary narration.
     pub neutral_max_art_cps: f32,
+    /// Minimum internal pause ratio required on `neutral` (`0.15` hard floor).
+    pub neutral_min_pause_ratio: f32,
+    /// Recommended poised literary pause ratio (`0.25` advisory from A10 forensics).
+    pub neutral_poised_pause_ratio: f32,
+    /// Maximum allowed background noise floor `p10` (`-46.0 dBFS`).
+    pub max_noise_floor_db: f32,
+    /// Maximum allowed peak amplitude before flagging clipping (`-0.25 dBFS`).
+    pub max_peak_dbfs: f32,
 }
 
 impl Default for AnchorEnvelope {
     fn default() -> Self {
         Self {
             // Classic literary French audiobook narration sits around 15.8..19.5 active art_cps
-            // (~13.5..16.2 gross car/s) — avoids sleepy 13.9 art_cps and rushed 22+ art_cps.
+            // (~13.5..16.2 gross car/s) with >= 25% natural phrasing pauses (poised anchor rule).
             neutral_min_art_cps: 15.5,
             neutral_max_art_cps: 19.6,
+            neutral_min_pause_ratio: 0.15,
+            neutral_poised_pause_ratio: 0.25,
+            max_noise_floor_db: -46.0,
+            max_peak_dbfs: -0.25,
         }
     }
 }
@@ -87,6 +106,7 @@ pub fn measure_anchor_acoustics(
 
     // Compute active speech duration via 20 ms RMS frames (> -36 dBFS) so dramatic gasps/pauses
     // are measured separately from vocal articulation speed.
+    let mut frame_dbs: Vec<f32> = Vec::new();
     let active_speech_secs = if sample_rate > 0 && !trimmed.is_empty() {
         let hop = ((sample_rate as f32 * 0.020).round() as usize).max(16);
         let mut active_frames = 0usize;
@@ -94,7 +114,9 @@ pub fn measure_anchor_acoustics(
         let mut pos = 0usize;
         while pos + hop <= trimmed.len() {
             total_frames += 1;
-            if rms_db(&trimmed[pos..pos + hop]) > -36.0 {
+            let fdb = rms_db(&trimmed[pos..pos + hop]);
+            frame_dbs.push(fdb);
+            if fdb > -36.0 {
                 active_frames += 1;
             }
             pos += hop;
@@ -106,6 +128,19 @@ pub fn measure_anchor_acoustics(
         }
     } else {
         0.0
+    };
+    let noise_floor_p10_db = if frame_dbs.is_empty() {
+        -90.0
+    } else {
+        frame_dbs.sort_by(|a, b| a.total_cmp(b));
+        let idx = ((frame_dbs.len() - 1) as f32 * 0.10).round() as usize;
+        frame_dbs[idx]
+    };
+    let peak_amp = samples.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+    let peak_dbfs = if peak_amp > 1e-6 {
+        20.0 * peak_amp.log10()
+    } else {
+        -120.0
     };
 
     let alnum_chars = transcript.chars().filter(|c| c.is_alphanumeric()).count();
@@ -139,6 +174,8 @@ pub fn measure_anchor_acoustics(
         median_f0_hz,
         voiced_ratio,
         rms_db: db,
+        peak_dbfs,
+        noise_floor_p10_db,
     }
 }
 
@@ -148,9 +185,10 @@ pub fn measure_anchor_wav(path: &Path, transcript: &str) -> Result<AnchorAcousti
     Ok(measure_anchor_acoustics(&samples, sr, transcript))
 }
 
-/// Validate the baseline `neutral` anchor's articulation rate & signal quality.
+/// Validate the baseline `neutral` anchor's articulation rate, poised phrasing pauses & signal quality.
 pub fn validate_neutral_anchor(neutral: &AnchorAcoustics, env: AnchorEnvelope) -> AnchorValidation {
     let mut issues = Vec::new();
+    let mut warnings = Vec::new();
     if neutral.speech_duration_secs < 2.5 || neutral.speech_duration_secs > 15.0 {
         issues.push(format!(
             "neutral duration {:.2}s outside [2.5..15.0]s",
@@ -166,8 +204,33 @@ pub fn validate_neutral_anchor(neutral: &AnchorAcoustics, env: AnchorEnvelope) -
             neutral.art_chars_per_sec, env.neutral_min_art_cps, env.neutral_max_art_cps
         ));
     }
+    if neutral.pause_ratio < env.neutral_min_pause_ratio {
+        issues.push(format!(
+            "neutral pause_ratio {:.0}% < {:.0}% minimum (rushed wall-of-text hurts micro-pauses & comma intonation)",
+            neutral.pause_ratio * 100.0,
+            env.neutral_min_pause_ratio * 100.0
+        ));
+    } else if neutral.pause_ratio < env.neutral_poised_pause_ratio {
+        warnings.push(format!(
+            "neutral pause_ratio {:.0}% < {:.0}% poised literary target (prefer a multi-comma literary anchor)",
+            neutral.pause_ratio * 100.0,
+            env.neutral_poised_pause_ratio * 100.0
+        ));
+    }
     if neutral.rms_db < -38.0 {
         issues.push(format!("neutral too quiet ({:.1} dBFS)", neutral.rms_db));
+    }
+    if neutral.peak_dbfs > env.max_peak_dbfs {
+        issues.push(format!(
+            "neutral clipping detected (peak {:.2} dBFS > {:.2} dBFS)",
+            neutral.peak_dbfs, env.max_peak_dbfs
+        ));
+    }
+    if neutral.noise_floor_p10_db > env.max_noise_floor_db {
+        warnings.push(format!(
+            "elevated background noise floor (p10={:.1} dBFS > {:.1} dBFS)",
+            neutral.noise_floor_p10_db, env.max_noise_floor_db
+        ));
     }
     AnchorValidation {
         emotion: EmotionBucket::Neutral,
@@ -176,6 +239,7 @@ pub fn validate_neutral_anchor(neutral: &AnchorAcoustics, env: AnchorEnvelope) -
         pitch_delta_st: Some(0.0),
         passed: issues.is_empty(),
         issues,
+        warnings,
     }
 }
 
@@ -214,7 +278,9 @@ pub fn validate_anchor_against_neutral(
         EmotionBucket::Neutral => (0.95, 1.05, -0.5, 0.5),
     };
 
+    let env = AnchorEnvelope::default();
     let mut issues = Vec::new();
+    let mut warnings = Vec::new();
     if cand.alnum_chars > 0 && (rate_ratio < min_rate || rate_ratio > max_rate) {
         issues.push(format!(
             "art_cps ratio {:.2}x ({:.1} vs {:.1} art_cps) outside [{:.2}..{:.2}]x",
@@ -231,6 +297,18 @@ pub fn validate_anchor_against_neutral(
             ));
         }
     }
+    if cand.peak_dbfs > env.max_peak_dbfs {
+        issues.push(format!(
+            "clipping detected (peak {:.2} dBFS > {:.2} dBFS)",
+            cand.peak_dbfs, env.max_peak_dbfs
+        ));
+    }
+    if cand.noise_floor_p10_db > env.max_noise_floor_db {
+        warnings.push(format!(
+            "elevated noise floor (p10={:.1} dBFS > {:.1} dBFS)",
+            cand.noise_floor_p10_db, env.max_noise_floor_db
+        ));
+    }
 
     AnchorValidation {
         emotion,
@@ -239,6 +317,7 @@ pub fn validate_anchor_against_neutral(
         pitch_delta_st,
         passed: issues.is_empty(),
         issues,
+        warnings,
     }
 }
 
@@ -307,6 +386,40 @@ pub fn validate_anchor_bank(
     Ok(out)
 }
 
+/// Discover `<emotion>.wav` (+ optional `<emotion>.txt`) clips in a local anchors directory and
+/// run the full acoustic QC envelope against `neutral.wav` (`0 VRAM`, `< 100 ms`).
+pub fn validate_anchor_dir(dir: &Path) -> Result<Vec<AnchorValidation>> {
+    let mut anchors = HashMap::new();
+    for emo in EmotionBucket::ALL {
+        let wav_p = dir.join(format!("{}.wav", emo.as_str()));
+        if wav_p.exists()
+            && std::fs::metadata(&wav_p)
+                .map(|m| m.len() > 44)
+                .unwrap_or(false)
+        {
+            let txt_p = dir.join(format!("{}.txt", emo.as_str()));
+            let ref_text = std::fs::read_to_string(&txt_p)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| emo.french_anchor_sentence().to_string());
+            anchors.insert(
+                emo,
+                VoiceAnchorClip {
+                    wav_path: wav_p,
+                    ref_text: Some(ref_text),
+                },
+            );
+        }
+    }
+    anyhow::ensure!(
+        anchors.contains_key(&EmotionBucket::Neutral),
+        "No valid `neutral.wav` found in {}",
+        dir.display()
+    );
+    validate_anchor_bank(&anchors, None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,8 +437,25 @@ mod tests {
             median_f0_hz: Some(115.0),
             voiced_ratio: 0.70,
             rms_db: -20.0,
+            peak_dbfs: -2.5,
+            noise_floor_p10_db: -68.0,
         };
-        assert!(validate_neutral_anchor(&neutral, AnchorEnvelope::default()).passed);
+        let v_neu = validate_neutral_anchor(&neutral, AnchorEnvelope::default());
+        assert!(v_neu.passed);
+        assert!(
+            !v_neu.warnings.is_empty(),
+            "20% pause ratio should emit poised <25% advisory warning"
+        );
+
+        // Rushed wall-of-text neutral (<15% pause ratio) or clipped audio -> FAIL
+        let rushed_clipped = AnchorAcoustics {
+            pause_ratio: 0.08,
+            peak_dbfs: -0.05,
+            ..neutral
+        };
+        let v_rushed = validate_neutral_anchor(&rushed_clipped, AnchorEnvelope::default());
+        assert!(!v_rushed.passed);
+        assert_eq!(v_rushed.issues.len(), 2);
 
         // Slow heavy ominous anchor (0.86x art_cps, -0.5 st) -> PASS
         let good_ominous = AnchorAcoustics {
