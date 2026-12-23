@@ -1547,6 +1547,44 @@ fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
 
     let reuse = cmd.resume && !cmd.force;
 
+    // Guarantee Stage 3 (CastBible) is never silently skipped on single-chapter runs:
+    // if no whole-book `--cast-bible` was supplied, deterministically mine a chapter CastBible.
+    let effective_cast_bible = match &cmd.cast_bible {
+        Some(p) => Some(p.clone()),
+        None => {
+            let auto_bible_dir = cmd.out_dir.join("cast_bible");
+            let auto_bible_path = auto_bible_dir.join("cast_vocal_sheets.json");
+            if reuse && auto_bible_path.exists() {
+                println!(
+                    "[Stage 3/CastBible] Reusing auto-mined chapter CastBible ({})",
+                    auto_bible_path.display()
+                );
+            } else {
+                let fr_text = fs::read_to_string(&cmd.fr)
+                    .with_context(|| format!("Failed to read {}", cmd.fr.display()))?;
+                let chapters_slice = [fr_text.as_str()];
+                let roster = discover_book_roster_deterministic(&chapters_slice, 2);
+                let evidence = mine_book_character_evidence(&chapters_slice, &roster, 6);
+                let sheets = build_deterministic_character_sheets(&evidence);
+                let vocals = compile_vocal_sheets(&sheets);
+                let bible = BookCastBible {
+                    book_title: format!("Chapter {}", cmd.chapter),
+                    characters: sheets,
+                    vocal_sheets: vocals,
+                };
+                fs::create_dir_all(&auto_bible_dir)?;
+                fs::write(&auto_bible_path, serde_json::to_string_pretty(&bible)?)?;
+                println!(
+                    "[Stage 3/CastBible] Auto-mined {} character(s) from {} -> {}",
+                    bible.characters.len(),
+                    cmd.fr.display(),
+                    auto_bible_path.display()
+                );
+            }
+            Some(auto_bible_path)
+        }
+    };
+
     if cmd.fr_only {
         if reuse && arb_path.exists() {
             println!(
@@ -1556,7 +1594,7 @@ fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
         } else {
             run_dag_fr(&DagFrCmd {
                 fr: cmd.fr.clone(),
-                cast_bible: cmd.cast_bible.clone(),
+                cast_bible: effective_cast_bible.clone(),
                 chapter_index: cmd.chapter_index,
                 out: arb_path.clone(),
             })?;
@@ -1571,7 +1609,7 @@ fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
         run_render(&RenderCmd {
             dag_json: arb_path,
             prosody_json: None,
-            cast_bible: cmd.cast_bible.clone(),
+            cast_bible: effective_cast_bible.clone(),
             chapter_index: cmd.chapter_index,
             start_node: cmd.start_node,
             end_node: cmd.end_node,
@@ -1725,7 +1763,7 @@ fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
             audio_offset_ms: cmd.audio_offset_ms,
             ser_model_onnx: resolved_ser_onnx.clone(),
             reconcile_only: resolved_ser_onnx.is_none(),
-            cast_bible: cmd.cast_bible.clone(),
+            cast_bible: effective_cast_bible.clone(),
             chapter_index: Some(cmd.chapter_index),
             audio_arousal_weight: cmd.audio_arousal_weight,
             device: cmd.device.clone(),
@@ -1741,7 +1779,7 @@ fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
     run_render(&RenderCmd {
         dag_json: arb_path,
         prosody_json: Some(prosody_path),
-        cast_bible: cmd.cast_bible.clone(),
+        cast_bible: effective_cast_bible,
         chapter_index: cmd.chapter_index,
         start_node: cmd.start_node,
         end_node: cmd.end_node,

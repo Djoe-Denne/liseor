@@ -620,6 +620,225 @@ fn find_quietest_valley(
     best_pos
 }
 
+/// Detect abrupt neural EOS endings (`last 40 ms RMS >= -48 dBFS`) and synthesize a natural
+/// acoustic release tail so stitched inter-block pauses never sound like harsh digital cuts:
+/// - **Unvoiced fricative endings (`ZCR > 0.24`, e.g. `/s, f, ʃ, ʁ/`)**: extends the final `32 ms`
+///   fricative air texture over `140 ms` with an exponential decay envelope (`τ = 45 ms`).
+/// - **Voiced / resonant endings (`ZCR <= 0.24`)**: synthesizes a `165 ms` damped `1.8 kHz`
+///   studio room-decay tail (2-tap early reflection + exponential decay `τ = 55 ms`).
+/// - **Already-quiet natural endings (`< -48 dBFS`)**: applies only a gentle `35 ms` cosine taper
+///   without adding extra length.
+///
+/// Returns `true` if an adaptive decay tail was appended (the caller should NOT fade-cut back into
+/// the preceding speech).
+pub fn apply_adaptive_eos_tail_decay(samples: &mut Vec<f32>, sample_rate: u32) -> bool {
+    if samples.len() < 128 || sample_rate == 0 {
+        return false;
+    }
+    let tail_win = (((sample_rate as u64) * 40) / 1000)
+        .max(64)
+        .min(samples.len() as u64) as usize;
+    let tail = &samples[samples.len() - tail_win..];
+    let rms = (tail.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>() / tail.len() as f64)
+        .sqrt() as f32;
+    let rms_db = 20.0 * (rms + 1e-9).log10();
+
+    if rms_db < -48.0 {
+        // Clip already decays cleanly into natural air; apply gentle 35 ms cosine fade-out only.
+        let fade_len =
+            (((sample_rate as u64) * 35) / 1000).min((samples.len() / 4) as u64) as usize;
+        if fade_len > 1 {
+            let n = samples.len();
+            for i in 0..fade_len {
+                let t = i as f32 / (fade_len - 1) as f32;
+                samples[n - fade_len + i] *= 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
+            }
+        }
+        return false;
+    }
+
+    // Classify ending as unvoiced fricative vs voiced/resonant via zero-crossing rate.
+    let mut crossings = 0usize;
+    for w in tail.windows(2) {
+        if (w[0] < 0.0 && w[1] >= 0.0) || (w[0] >= 0.0 && w[1] < 0.0) {
+            crossings += 1;
+        }
+    }
+    let zcr = crossings as f32 / (tail.len().saturating_sub(1).max(1)) as f32;
+
+    if zcr > 0.24 {
+        // Unvoiced fricative tail: overlap-add the final 32 ms grain with exponential decay (140 ms).
+        let grain_len = (((sample_rate as u64) * 32) / 1000)
+            .max(64)
+            .min(samples.len() as u64) as usize;
+        let hop = (grain_len / 2).max(16);
+        let ext_len = (((sample_rate as u64) * 140) / 1000).max(grain_len as u64) as usize;
+        let xfade_len = (((sample_rate as u64) * 12) / 1000).min((grain_len / 2) as u64) as usize;
+        let tau = (sample_rate as f32) * 0.045;
+
+        let grain: Vec<f32> = samples[samples.len() - grain_len..].to_vec();
+        let hann: Vec<f32> = (0..grain_len)
+            .map(|i| {
+                let p = 2.0 * std::f32::consts::PI * i as f32 / (grain_len - 1).max(1) as f32;
+                0.5 * (1.0 - p.cos())
+            })
+            .collect();
+
+        let mut ext = vec![0.0f32; ext_len + grain_len];
+        let mut norm = vec![0.0f32; ext_len + grain_len];
+        let mut pos = 0usize;
+        let mut step_idx = 0usize;
+        while pos < ext_len {
+            // Alternate forward/reversed grain to suppress periodic comb ringing on unvoiced air.
+            let rev = step_idx % 2 == 1;
+            for i in 0..grain_len {
+                let src = if rev {
+                    grain[grain_len - 1 - i]
+                } else {
+                    grain[i]
+                };
+                ext[pos + i] += src * hann[i];
+                norm[pos + i] += hann[i];
+            }
+            pos += hop;
+            step_idx += 1;
+        }
+        ext.truncate(ext_len);
+        for (i, s) in ext.iter_mut().enumerate() {
+            let w = norm[i].max(0.25);
+            let env = (-(i as f32) / tau).exp();
+            // Extra smooth cosine taper over the final 25% of the tail to guarantee exact 0.0
+            let t = i as f32 / (ext_len - 1).max(1) as f32;
+            let end_taper = if t > 0.75 {
+                let u = (t - 0.75) / 0.25;
+                0.5 * (1.0 + (std::f32::consts::PI * u).cos())
+            } else {
+                1.0
+            };
+            *s = (*s / w) * env * end_taper;
+        }
+
+        // Crossfade smoothly across the last `xfade_len` samples of the clip.
+        let n = samples.len();
+        for i in 0..xfade_len.min(ext.len()) {
+            let t = i as f32 / xfade_len.max(1) as f32;
+            let a = (0.5 * std::f32::consts::PI * t).cos();
+            let b = (0.5 * std::f32::consts::PI * t).sin();
+            samples[n - xfade_len + i] = samples[n - xfade_len + i] * a + ext[i] * b;
+        }
+        if ext.len() > xfade_len {
+            samples.extend_from_slice(&ext[xfade_len..]);
+        }
+    } else {
+        // Voiced / resonant ending: subtle 165 ms damped low-passed studio room-decay tail.
+        let seed_len = (((sample_rate as u64) * 55) / 1000)
+            .max(64)
+            .min(samples.len() as u64) as usize;
+        let ext_len = (((sample_rate as u64) * 165) / 1000).max(128) as usize;
+        let xfade_len = (((sample_rate as u64) * 16) / 1000).min((seed_len / 2) as u64) as usize;
+        let seed = &samples[samples.len() - seed_len..];
+
+        // 1-pole 1.8 kHz low-pass + gentle 2-tap early room reflection (11 ms & 19 ms)
+        let dt = 1.0 / sample_rate as f32;
+        let rc = 1.0 / (2.0 * std::f32::consts::PI * 1_800.0);
+        let alpha = dt / (rc + dt);
+        let tap1 = (((sample_rate as u64) * 11) / 1000).max(8) as usize;
+        let tap2 = (((sample_rate as u64) * 19) / 1000).max(16) as usize;
+        let tau = (sample_rate as f32) * 0.052;
+
+        let mut buf = vec![0.0f32; ext_len];
+        let mut lp = 0.0f32;
+        for i in 0..ext_len {
+            // Mirror-index the final 55 ms seed smoothly without step discontinuities
+            let period = (seed_len - 1).max(1);
+            let cycle = i / period;
+            let rem = i % period;
+            let idx = if cycle.is_multiple_of(2) {
+                period - rem
+            } else {
+                rem
+            };
+            let drive = if i < seed_len {
+                seed[idx] * (1.0 - (i as f32 / seed_len as f32) * 0.5)
+            } else {
+                0.0
+            };
+            let fb1 = if i >= tap1 { buf[i - tap1] * 0.46 } else { 0.0 };
+            let fb2 = if i >= tap2 { buf[i - tap2] * 0.34 } else { 0.0 };
+            let raw = drive * 0.32 + fb1 + fb2;
+            lp += alpha * (raw - lp);
+            buf[i] = lp;
+        }
+
+        // Apply exponential room decay + final cosine zero-taper
+        for (i, s) in buf.iter_mut().enumerate() {
+            let env = (-(i as f32) / tau).exp();
+            let t = i as f32 / (ext_len - 1).max(1) as f32;
+            let end_taper = if t > 0.75 {
+                let u = (t - 0.75) / 0.25;
+                0.5 * (1.0 + (std::f32::consts::PI * u).cos())
+            } else {
+                1.0
+            };
+            *s = (*s * env * end_taper).clamp(-1.0, 1.0);
+        }
+
+        // Crossfade over the final `xfade_len` samples so speech glides smoothly into room decay
+        let n = samples.len();
+        for i in 0..xfade_len.min(buf.len()) {
+            let t = i as f32 / xfade_len.max(1) as f32;
+            let a = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
+            samples[n - xfade_len + i] = samples[n - xfade_len + i] * a + buf[i];
+        }
+        if buf.len() > xfade_len {
+            samples.extend_from_slice(&buf[xfade_len..]);
+        }
+    }
+
+    true
+}
+
+/// Pure-Rust anchor-side pitch shift (`±4.0` semitones max) via WSOLA time-scaling followed by
+/// 4-point Catmull-Rom cubic resampling back to the original duration.
+///
+/// Intended strictly for conditioning cached ICL reference anchors per character (never applied to
+/// final synthesized output speech) so Qwen3-TTS generates distinct character voices 100% neurally.
+pub fn pitch_shift_anchor_semitones(samples: &[f32], sample_rate: u32, semitones: f32) -> Vec<f32> {
+    if samples.len() < 256 || sample_rate == 0 || semitones.abs() < 0.15 {
+        return samples.to_vec();
+    }
+    let clamped_st = semitones.clamp(-4.0, 4.0);
+    let ratio = 2.0_f32.powf(clamped_st / 12.0);
+    // Step 1: WSOLA time-scale by `1 / ratio` so resampling at `ratio` restores original duration.
+    let stretched = time_scale_wsola(samples, sample_rate, 1.0 / ratio);
+    if stretched.len() < 8 {
+        return samples.to_vec();
+    }
+    // Step 2: 4-point Catmull-Rom cubic interpolation at stride `ratio`.
+    let out_len = samples.len();
+    let max_idx = (stretched.len() - 1) as isize;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let pos = (i as f64) * (ratio as f64);
+        let i0 = pos.floor() as isize;
+        let t = (pos - i0 as f64) as f32;
+        let sample_at = |idx: isize| -> f32 { stretched[idx.clamp(0, max_idx) as usize] };
+        let p0 = sample_at(i0 - 1);
+        let p1 = sample_at(i0);
+        let p2 = sample_at(i0 + 1);
+        let p3 = sample_at(i0 + 2);
+        let t2 = t * t;
+        let t3 = t2 * t;
+        let v = 0.5
+            * ((2.0 * p1)
+                + (-p0 + p2) * t
+                + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+                + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
+        out.push(v.clamp(-1.0, 1.0));
+    }
+    out
+}
+
 fn crossfade_join(left: &[f32], right: &[f32], xfade_samples: usize) -> Vec<f32> {
     let xf = xfade_samples.min(left.len() / 2).min(right.len() / 2);
     if xf < 4 {
@@ -885,6 +1104,71 @@ mod tests {
         assert!(
             aside_rms < prefix_rms * 0.88,
             "aside window must dip softly relative to narration (prefix={prefix_rms:.4}, aside={aside_rms:.4})"
+        );
+    }
+
+    #[test]
+    fn adaptive_eos_tail_decay_extends_abrupt_fricative_and_voiced_clips_only() {
+        let sr = 24_000u32;
+        // 1. Abrupt unvoiced fricative ending (high ZCR alternating noise at -24 dBFS)
+        let mut fric: Vec<f32> = (0..12_000)
+            .map(|i| {
+                let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+                0.08 * sign * ((i as f32 * 0.37).sin().abs() + 0.3)
+            })
+            .collect();
+        let orig_len = fric.len();
+        assert!(apply_adaptive_eos_tail_decay(&mut fric, sr));
+        assert!(
+            fric.len() > orig_len + 2_000,
+            "fricative tail must extend smoothly"
+        );
+        assert!(
+            fric.last().unwrap().abs() < 1e-4,
+            "extended tail must end at 0"
+        );
+
+        // 2. Abrupt voiced ending (120 Hz baritone vowel at -20 dBFS)
+        let mut voiced: Vec<f32> = (0..12_000)
+            .map(|i| 0.14 * (2.0 * std::f32::consts::PI * 120.0 * i as f32 / sr as f32).sin())
+            .collect();
+        assert!(apply_adaptive_eos_tail_decay(&mut voiced, sr));
+        assert!(
+            voiced.len() > orig_len + 2_500,
+            "voiced tail must add room decay"
+        );
+        assert!(
+            voiced.last().unwrap().abs() < 1e-4,
+            "room decay must taper to 0"
+        );
+
+        // 3. Clip already ending in silence -> no extension!
+        let mut quiet = vec![0.14f32; 6_000];
+        quiet.extend(vec![0.0f32; 4_000]);
+        let q_len = quiet.len();
+        assert!(!apply_adaptive_eos_tail_decay(&mut quiet, sr));
+        assert_eq!(quiet.len(), q_len);
+    }
+
+    #[test]
+    fn pitch_shift_anchor_preserves_duration_and_shifts_frequency() {
+        let sr = 24_000u32;
+        let f0 = 120.0f32;
+        let sig: Vec<f32> = (0..24_000)
+            .map(|i| 0.25 * (2.0 * std::f32::consts::PI * f0 * i as f32 / sr as f32).sin())
+            .collect();
+        let shifted = pitch_shift_anchor_semitones(&sig, sr, 2.0);
+        assert_eq!(shifted.len(), sig.len());
+
+        // Count zero crossings in steady middle region to verify ~+2 semitones (+12.2% freq)
+        let zc =
+            |xs: &[f32]| -> usize { xs.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count() };
+        let z_orig = zc(&sig[4_000..20_000]) as f32;
+        let z_shift = zc(&shifted[4_000..20_000]) as f32;
+        let ratio = z_shift / z_orig;
+        assert!(
+            (ratio - 2.0_f32.powf(2.0 / 12.0)).abs() < 0.04,
+            "expected +2 st freq ratio ~1.122, got {ratio:.3}"
         );
     }
 }

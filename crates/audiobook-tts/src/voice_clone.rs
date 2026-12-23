@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use qwen3_tts::{AudioBuffer, Language, QuantizeMode, Qwen3TTS, VoiceClonePrompt};
 
 use crate::emotion::EmotionBucket;
-use crate::postprocess::time_scale_wsola;
+use crate::postprocess::{pitch_shift_anchor_semitones, time_scale_wsola};
 use crate::voice_registry::{PersonaVoiceSpec, VoiceLibrary};
 use crate::{load_qwen3_model_quantized, ModelSource, SynthesisConfig, SynthesizedClip};
 
@@ -24,6 +24,18 @@ struct PromptCacheKey {
     /// Quantized WSOLA pace multiplier applied to the ICL reference anchor (`880` = 0.88x slow,
     /// `1000` = 1.00x native, `1120` = 1.12x brisk).
     pace_milli: u16,
+    /// Quantized character pitch shift in cents (`-150` = -1.5 st, `0` = narrator, `+250` = +2.5 st)
+    /// applied strictly to the cached ICL reference anchor.
+    pitch_centi: i16,
+}
+
+/// Quantize a continuous character pitch shift in semitones to `0.5 st` (`50`-cent) cache tiers
+/// clamped within `[-3.0, +3.0]` st so the single locked narrator stays natural across characters.
+pub fn quantize_icl_pitch_st(pitch_shift_st: f32) -> (i16, f32) {
+    let clamped = pitch_shift_st.clamp(-3.0, 3.0);
+    let half_steps = (clamped * 2.0).round() as i16;
+    let centi = half_steps * 50;
+    (centi, centi as f32 / 100.0)
 }
 
 /// Quantize a continuous English-derived pace ratio into 5 clean cached WSOLA anchor tiers
@@ -111,6 +123,35 @@ impl VoiceCloneEngine {
         language: Language,
         use_icl: bool,
         pace_multiplier: f32,
+        config: SynthesisConfig,
+    ) -> Result<SynthesizedClip> {
+        self.synthesize_persona_conditioned(
+            text,
+            persona,
+            requested_emotion,
+            library_base_dir,
+            language,
+            use_icl,
+            pace_multiplier,
+            0.0,
+            config,
+        )
+    }
+
+    /// Synthesize text with both WSOLA pace conditioning AND optional per-character pitch shift
+    /// (`pitch_shift_st`, quantized to `0.5 st` tiers within `[-3.0, +3.0]` st) applied ONLY to
+    /// the cached ICL reference anchor so character voices are rendered 100% neurally.
+    #[allow(clippy::too_many_arguments)]
+    pub fn synthesize_persona_conditioned(
+        &mut self,
+        text: &str,
+        persona: &PersonaVoiceSpec,
+        requested_emotion: EmotionBucket,
+        library_base_dir: Option<&Path>,
+        language: Language,
+        use_icl: bool,
+        pace_multiplier: f32,
+        pitch_shift_st: f32,
         mut config: SynthesisConfig,
     ) -> Result<SynthesizedClip> {
         let (resolved_emotion, anchor) = persona
@@ -128,11 +169,17 @@ impl VoiceCloneEngine {
         } else {
             (1000, 1.0)
         };
+        let (pitch_centi, pitch_factor_st) = if icl_active {
+            quantize_icl_pitch_st(pitch_shift_st)
+        } else {
+            (0, 0.0)
+        };
         let cache_key = PromptCacheKey {
             persona_id: persona.id.clone(),
             emotion: resolved_emotion,
             icl: icl_active,
             pace_milli,
+            pitch_centi,
         };
 
         if !self.prompt_cache.contains_key(&cache_key) {
@@ -156,6 +203,20 @@ impl VoiceCloneEngine {
                     scaled.len() as f32 / ref_audio.sample_rate.max(1) as f32
                 );
                 ref_audio = AudioBuffer::new(scaled, ref_audio.sample_rate);
+            }
+            if pitch_centi != 0 {
+                let shifted = pitch_shift_anchor_semitones(
+                    &ref_audio.samples,
+                    ref_audio.sample_rate,
+                    pitch_factor_st,
+                );
+                tracing::info!(
+                    "Character ICL anchor pitch conditioning: {}:{}:pitch={:+.1}st",
+                    persona.id,
+                    resolved_emotion.as_str(),
+                    pitch_factor_st
+                );
+                ref_audio = AudioBuffer::new(shifted, ref_audio.sample_rate);
             }
             let ref_text = if icl_active {
                 anchor.ref_text.as_deref()
@@ -191,11 +252,12 @@ impl VoiceCloneEngine {
             timing,
             wall_ms,
             Some(format!(
-                "clone:{}:{}:{}:p{:.2}",
+                "clone:{}:{}:{}:p{:.2}:st{:+.1}",
                 persona.id,
                 resolved_emotion.as_str(),
                 if icl_active { "icl" } else { "xvec" },
-                pace_factor
+                pace_factor,
+                pitch_factor_st
             )),
         ))
     }

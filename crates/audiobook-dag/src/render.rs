@@ -21,10 +21,10 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use audiobook_prosody::{hz_to_semitones, segment_pitch_guard_metrics, AcousticEnergyHint};
 use audiobook_tts::postprocess::{
-    apply_asymmetric_cosine_fades, apply_edge_fades, apply_internal_monologue_fx,
-    apply_parenthetical_aside_window, apply_soft_noise_expander, apply_split_band_deesser,
-    apply_vocoder_defizz_lpf, mix_studio_room_tone, normalize_rms_db, trim_silence,
-    trim_silence_asymmetric,
+    apply_adaptive_eos_tail_decay, apply_asymmetric_cosine_fades, apply_edge_fades,
+    apply_internal_monologue_fx, apply_parenthetical_aside_window, apply_soft_noise_expander,
+    apply_split_band_deesser, apply_vocoder_defizz_lpf, mix_studio_room_tone, normalize_rms_db,
+    trim_silence, trim_silence_asymmetric,
 };
 use audiobook_tts::{
     AudioBuffer, EmotionBucket, Language, Pacing, PersonaVoiceSpec, SegmentKind, SynthesisConfig,
@@ -33,7 +33,9 @@ use audiobook_tts::{
 use serde::{Deserialize, Serialize};
 
 use crate::anchor_qc::validate_anchor_bank;
-use crate::character_sheet::{resolve_vocal_direction, BookCastBible};
+use crate::character_sheet::{
+    resolve_vocal_direction, AgeBand, BaseCadence, BookCastBible, CharacterGender, VocalPlacement,
+};
 use crate::enrich::ensure_native_french_voice_prompt;
 use crate::micropause_ml::{inject_ml_micropauses, InjectedMicroPause, MicroPauseConfig};
 use crate::normalize_fr::PronunciationGlossary;
@@ -694,6 +696,13 @@ pub struct SingleNarratorBlock {
     /// WSOLA pace multiplier (`0.88` / `1.00` / `1.12`) applied to the ICL reference anchor.
     #[serde(default = "default_one_f32")]
     pub icl_pace_multiplier: f32,
+    /// Per-character pitch shift in semitones (`[-2.5..=+2.5]`) derived from `BookCastBible`
+    /// Layer 1–3 vocal sheets and applied strictly to the cached ICL reference anchor.
+    #[serde(default)]
+    pub character_pitch_shift_st: f32,
+    /// Per-character baseline cadence scale (`0.94` / `1.00` / `1.06`) from `BookCastBible`.
+    #[serde(default = "default_one_f32")]
+    pub character_pace_scale: f32,
     /// Auditable list of prosodic micro-pauses injected by the classic ML ensemble (`micropause_ml`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ml_micropauses: Vec<InjectedMicroPause>,
@@ -1044,6 +1053,8 @@ pub fn build_single_narrator_blocks_with_profile(
             en_z_rms,
             en_f0_p90_st,
             icl_pace_multiplier,
+            character_pitch_shift_st: 0.0,
+            character_pace_scale: 1.0,
             ml_micropauses: Vec::new(),
         });
     }
@@ -1159,6 +1170,35 @@ pub fn attach_cast_vocal_cues(
                 sheet.canonical_name
             ));
             attached += 1;
+        }
+
+        // Local Engine A ICL conditioning derived from Layer 1-3 VocalSheet.
+        // Respects the "Glokta Rule": apply physical vocal pitch/cadence shifts to spoken
+        // Dialogue only, keeping InternalMonologue crisp on the narrator's baseline voice.
+        if blk.has_dialogue {
+            let base_pitch = match vocal.placement {
+                VocalPlacement::ChestDeep => -1.5_f32,
+                VocalPlacement::LightSoft => match sheet.anatomy.gender {
+                    CharacterGender::Female => 2.5,
+                    _ => 1.5,
+                },
+                VocalPlacement::Neutral => match (sheet.anatomy.gender, sheet.anatomy.age_band) {
+                    (CharacterGender::Female, _) => 2.0,
+                    (_, AgeBand::Elderly) => -1.0,
+                    (_, AgeBand::Child) => 2.5,
+                    (_, AgeBand::YoungAdult) => 0.5,
+                    _ => 0.0,
+                },
+            };
+            blk.character_pitch_shift_st = base_pitch.clamp(-2.5, 2.5);
+            blk.character_pace_scale = match vocal.cadence {
+                BaseCadence::Unhurried => 0.94,
+                BaseCadence::Measured => 1.00,
+                BaseCadence::Brisk => 1.06,
+            };
+        } else {
+            blk.character_pitch_shift_st = 0.0;
+            blk.character_pace_scale = 1.00;
         }
     }
     attached
@@ -1465,13 +1505,16 @@ pub fn render_single_narrator_clone_with_profile(
                     let (lo, hi, p95_hi) = profile
                         .anchor_rule(blk.emotion, blk.has_dialogue)
                         .pitch_bounds_st;
-                    (nf0, lo, hi, p95_hi)
+                    let c_st = blk.character_pitch_shift_st;
+                    (nf0, lo + c_st, hi + c_st, p95_hi + c_st.max(0.0))
                 });
                 let synth_text = if use_lora_inline_tags {
                     format!("{} {}", lora_inline_tag_for_block(blk), blk.text)
                 } else {
                     blk.text.clone()
                 };
+                let effective_pace =
+                    (blk.icl_pace_multiplier * blk.character_pace_scale).clamp(0.84, 1.16);
                 let (clip, tries) = synthesize_clone_guarded(
                     engine,
                     &synth_text,
@@ -1480,7 +1523,8 @@ pub fn render_single_narrator_clone_with_profile(
                     blk.emotion,
                     library_base_dir,
                     blk.pacing,
-                    blk.icl_pace_multiplier,
+                    effective_pace,
+                    blk.character_pitch_shift_st,
                     pitch_guard,
                     5,
                 )?;
@@ -1518,7 +1562,10 @@ pub fn render_single_narrator_clone_with_profile(
         let timeline_start_ms =
             ((stitched_samples.len() as u64) * 1000) / (sample_rate as u64).max(1);
 
-        let trimmed = trim_silence_asymmetric(&raw_audio.samples, sample_rate, -54.0, 45, 135);
+        // Preserve generous 90 ms natural air head-pad at -60 dBFS so soft initial fricatives
+        // (/s, f, ʃ/) keep their full neural onset, then smooth abrupt EOS endings via adaptive
+        // fricative / studio room-decay release instead of fade-chopping into final consonants.
+        let trimmed = trim_silence_asymmetric(&raw_audio.samples, sample_rate, -60.0, 90, 140);
         let mut mastered = normalize_rms_db(&trimmed, blk.target_rms_db, -1.0);
         apply_mastering_preset(&mut mastered, sample_rate, mastering);
         if let Some(ref aside) = blk.parenthetical_aside {
@@ -1527,7 +1574,8 @@ pub fn render_single_narrator_clone_with_profile(
                     apply_parenthetical_aside_window(&mastered, sample_rate, sr_ratio, er_ratio);
             }
         }
-        apply_asymmetric_cosine_fades(&mut mastered, sample_rate, 14, 45);
+        apply_asymmetric_cosine_fades(&mut mastered, sample_rate, 22, 0);
+        let _extended_tail = apply_adaptive_eos_tail_decay(&mut mastered, sample_rate);
         let dur_secs = mastered.len() as f64 / sample_rate as f64;
         stitched_samples.extend_from_slice(&mastered);
 
@@ -1536,13 +1584,19 @@ pub fn render_single_narrator_clone_with_profile(
         let post_zeros = ((sample_rate as u64 * blk.pause_after_ms as u64) / 1000) as usize;
         stitched_samples.resize(stitched_samples.len() + post_zeros, 0.0);
 
+        let char_tag = if blk.character_pitch_shift_st.abs() >= 0.25 {
+            format!(" st={:+.1}", blk.character_pitch_shift_st)
+        } else {
+            String::new()
+        };
         println!(
-            "  [A {:02}/{:02}] B{:02} {:<7} p={:.2}x ({:.2}) | {:>5.2}s | {} | {}",
+            "  [A {:02}/{:02}] B{:02} {:<7} p={:.2}x{} ({:.2}) | {:>5.2}s | {} | {}",
             idx + 1,
             blocks.len(),
             blk.block_id,
             blk.emotion.as_str(),
-            blk.icl_pace_multiplier,
+            (blk.icl_pace_multiplier * blk.character_pace_scale).clamp(0.84, 1.16),
+            char_tag,
             blk.intensity,
             dur_secs,
             if cached {
@@ -1579,7 +1633,11 @@ pub fn render_single_narrator_clone_with_profile(
         });
     }
 
-    mix_studio_room_tone(&mut stitched_samples, -74.0);
+    let room_tone_db = match mastering {
+        MasteringPreset::StudioRaw => -60.0,
+        MasteringPreset::DefizzClean => -74.0,
+    };
+    mix_studio_room_tone(&mut stitched_samples, room_tone_db);
     let out_wav = out_dir.join(out_wav_name);
     let final_buf = AudioBuffer::new(stitched_samples, sample_rate);
     final_buf.save(&out_wav)?;
@@ -1746,6 +1804,7 @@ fn synthesize_clone_guarded(
     base_dir: Option<&Path>,
     pacing: Pacing,
     icl_pace_multiplier: f32,
+    character_pitch_shift_st: f32,
     pitch_guard: Option<(f32, f32, f32, f32)>,
     max_retries: u64,
 ) -> Result<(audiobook_tts::SynthesizedClip, u64)> {
@@ -1774,7 +1833,7 @@ fn synthesize_clone_guarded(
             max_frames,
             seed: Some(persona.default_seed.wrapping_add(attempt * 97)),
         };
-        let clip = engine.synthesize_persona_paced(
+        let clip = engine.synthesize_persona_conditioned(
             synth_text,
             persona,
             emotion,
@@ -1782,6 +1841,7 @@ fn synthesize_clone_guarded(
             Language::French,
             true, // ICL mode
             icl_pace_multiplier,
+            character_pitch_shift_st,
             cfg,
         )?;
         let hit_ceiling = clip.timing.generation_frames + 2 >= max_frames;
@@ -2074,6 +2134,8 @@ mod tests {
             en_z_rms: 0.0,
             en_f0_p90_st: 3.0,
             icl_pace_multiplier: 1.0,
+            character_pitch_shift_st: 0.0,
+            character_pace_scale: 1.0,
             ml_micropauses: Vec::new(),
         };
 
@@ -2359,5 +2421,116 @@ mod tests {
             hf_energy(&raw),
             hf_energy(&defizz)
         );
+    }
+
+    #[test]
+    fn cast_vocal_cues_wire_distinct_local_icl_character_shifts_and_glokta_rule() {
+        use crate::character_sheet::{
+            CharacterSheet, CoreTemperament, DictionAttitude, PhysicalVocalAnatomy,
+            TemperamentKind, VocalGrain, VocalSheet,
+        };
+
+        let bible = BookCastBible {
+            book_title: "Synthetic Novel".to_string(),
+            characters: vec![
+                CharacterSheet {
+                    character_id: "captain".to_string(),
+                    canonical_name: "Capitaine".to_string(),
+                    aliases: Vec::new(),
+                    social_role: None,
+                    anatomy: PhysicalVocalAnatomy {
+                        gender: CharacterGender::Male,
+                        age_band: AgeBand::Elderly,
+                        ..Default::default()
+                    },
+                    temperament: CoreTemperament {
+                        primary: TemperamentKind::BitingGruff,
+                        secondary_traits: Vec::new(),
+                    },
+                    arc_modifiers: Vec::new(),
+                },
+                CharacterSheet {
+                    character_id: "clara".to_string(),
+                    canonical_name: "Clara".to_string(),
+                    aliases: Vec::new(),
+                    social_role: None,
+                    anatomy: PhysicalVocalAnatomy {
+                        gender: CharacterGender::Female,
+                        age_band: AgeBand::YoungAdult,
+                        ..Default::default()
+                    },
+                    temperament: CoreTemperament {
+                        primary: TemperamentKind::Earnest,
+                        secondary_traits: Vec::new(),
+                    },
+                    arc_modifiers: Vec::new(),
+                },
+            ],
+            vocal_sheets: vec![
+                VocalSheet {
+                    character_id: "captain".to_string(),
+                    placement: VocalPlacement::ChestDeep,
+                    grain: VocalGrain::Gravelly,
+                    cadence: BaseCadence::Unhurried,
+                    attitude: DictionAttitude::ColloquialBlunt,
+                    lora_archetype_tag: "arch_gruff".to_string(),
+                    acting_cue: "gruff chest baritone".to_string(),
+                },
+                VocalSheet {
+                    character_id: "clara".to_string(),
+                    placement: VocalPlacement::LightSoft,
+                    grain: VocalGrain::Clean,
+                    cadence: BaseCadence::Brisk,
+                    attitude: DictionAttitude::WarmGentle,
+                    lora_archetype_tag: "arch_light".to_string(),
+                    acting_cue: "light brisk female voice".to_string(),
+                },
+            ],
+        };
+
+        let mk_blk = |id: usize, cid: &str, is_dlg: bool| SingleNarratorBlock {
+            block_id: id,
+            paragraph_id: id,
+            node_ids: vec![id],
+            speaker_roles: vec![cid.into()],
+            primary_character_id: Some(cid.into()),
+            character_vocal_cue: None,
+            has_dialogue: is_dlg,
+            has_attribution: false,
+            parenthetical_aside: None,
+            text: "Ligne de dialogue.".into(),
+            emotion: EmotionBucket::Neutral,
+            arousal_level: 1,
+            intensity: 0.5,
+            pacing: Pacing::Normal,
+            acting_note: None,
+            pause_before_ms: 400,
+            pause_after_ms: 0,
+            is_sudden_shift: false,
+            insert_soft_breath: false,
+            target_rms_db: -20.0,
+            en_art_rate_ratio: 1.0,
+            en_max_internal_pause_ms: 0,
+            en_z_rms: 0.0,
+            en_f0_p90_st: 0.0,
+            icl_pace_multiplier: 1.0,
+            character_pitch_shift_st: 0.0,
+            character_pace_scale: 1.0,
+            ml_micropauses: Vec::new(),
+        };
+
+        let mut blocks = vec![
+            mk_blk(0, "captain", true),
+            mk_blk(1, "clara", true),
+            mk_blk(2, "captain", false), // Internal monologue -> Glokta Rule!
+        ];
+        let attached = attach_cast_vocal_cues(&mut blocks, &bible, 1);
+        assert_eq!(attached, 3);
+        assert_eq!(blocks[0].character_pitch_shift_st, -1.5);
+        assert_eq!(blocks[0].character_pace_scale, 0.94);
+        assert_eq!(blocks[1].character_pitch_shift_st, 2.5);
+        assert_eq!(blocks[1].character_pace_scale, 1.06);
+        assert_eq!(blocks[2].character_pitch_shift_st, 0.0);
+        assert_eq!(blocks[2].character_pace_scale, 1.00);
     }
 }
