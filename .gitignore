@@ -75,4 +75,5 @@ Thumbs.db
 # Local Obsidian vault & QMD session notes (NEVER commit copyrighted names/excerpts)
 /obsidian-wiki/
 .obsidian/
+.serena/
 .rust-code-mcp/
