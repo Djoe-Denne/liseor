@@ -28,7 +28,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use audiobook_tts::{EmotionBucket, SegmentKind};
 use serde::{Deserialize, Serialize};
 
-use crate::characters::extract_narrative_character_mentions;
+use crate::characters::{extract_narrative_character_mentions, fold_diacritics_slug};
+use crate::parser::extract_incise_nominal_speakers;
 use crate::schema::GenderHint;
 
 /// Layer 1 gender / vocal anatomy class (explicitly supports post-human / AI entities in hard SF).
@@ -146,6 +147,21 @@ pub enum RhetoricalStance {
     Commanding,
 }
 
+/// Social / interpersonal posture governing vocal authority, submission, or menace across dialogue
+/// (editable directly by human-in-the-loop review or an LLM CastBible adapter).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SocialPosture {
+    #[default]
+    Neutral,
+    Commanding,
+    MenacingCalm,
+    SubmissiveWhiny,
+    Deferential,
+    Mocking,
+    Weary,
+}
+
 /// Complete whole-book character sheet persisted in editable `cast_vocal_sheets.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CharacterSheet {
@@ -155,6 +171,9 @@ pub struct CharacterSheet {
     pub aliases: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub social_role: Option<String>,
+    /// Power/hierarchy vocal posture (`commanding`, `menacing_calm`, `submissive_whiny`, etc.).
+    #[serde(default)]
+    pub social_posture: SocialPosture,
     pub anatomy: PhysicalVocalAnatomy,
     pub temperament: CoreTemperament,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -202,8 +221,9 @@ pub enum DictionAttitude {
     MeasuredNeutral,
 }
 
-/// Compiled single-narrator Vocal Sheet derived deterministically from a [`CharacterSheet`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Compiled single-narrator Vocal Sheet derived deterministically from a [`CharacterSheet`],
+/// with explicit optional overrides for Human-in-the-Loop or LLM CastBible adapters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VocalSheet {
     pub character_id: String,
     pub placement: VocalPlacement,
@@ -214,10 +234,32 @@ pub struct VocalSheet {
     pub lora_archetype_tag: String,
     /// Human-readable acting prompt for Gemini TTS or VoiceDesign bootstrapping.
     pub acting_cue: String,
+    /// Optional explicit pitch-shift override in semitones (`[-3.0..=+3.0]`) for ICL conditioning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pitch_shift_override_st: Option<f32>,
+    /// Optional explicit speaking cadence scale override (`[0.84..=1.18]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pace_scale_override: Option<f32>,
+    /// Optional explicit loudness offset override in dB (`[-3.0..=+3.0]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rms_offset_override_db: Option<f32>,
+    /// Optional default emotional anchor bias applied on unmarked `Neutral` dialogue lines
+    /// (e.g. `Sad`/`Fear` for `SubmissiveWhiny`, `Ominous` for `MenacingCalm`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_bias: Option<EmotionBucket>,
+    /// Optional character-specific reference WAV path for distinct accent/timbre cloning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_anchor_wav: Option<String>,
+    /// Optional transcript for `custom_anchor_wav`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_anchor_text: Option<String>,
+    /// Provenance tag (`"deterministic"`, `"human"`, `"llm"`) for HITL/adapter auditing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_by: Option<String>,
 }
 
 /// Editable whole-book manifest persisted once per novel (`cast_vocal_sheets.json`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BookCastBible {
     pub book_title: String,
     pub characters: Vec<CharacterSheet>,
@@ -492,7 +534,28 @@ pub fn compile_vocal_sheets(sheets: &[CharacterSheet]) -> Vec<VocalSheet> {
         }
 
         let lora_archetype_tag = pick_archetype_tag(placement, grain, cadence, attitude);
-        let acting_cue = build_acting_cue(sheet, placement, grain, cadence, attitude, true);
+        let mut acting_cue = build_acting_cue(sheet, placement, grain, cadence, attitude, true);
+        if sheet.social_posture != SocialPosture::Neutral {
+            let posture_desc = match sheet.social_posture {
+                SocialPosture::Neutral => "",
+                SocialPosture::Commanding => "commanding authoritative presence",
+                SocialPosture::MenacingCalm => "calm low-key menacing warrior authority",
+                SocialPosture::SubmissiveWhiny => "submissive anxious whiny subservient tone",
+                SocialPosture::Deferential => "deferential cautious hesitant politeness",
+                SocialPosture::Mocking => "dry mocking taunting edge",
+                SocialPosture::Weary => "weary drained resignation",
+            };
+            if !posture_desc.is_empty() {
+                acting_cue.push_str(", ");
+                acting_cue.push_str(posture_desc);
+            }
+        }
+        let anchor_bias = match sheet.social_posture {
+            SocialPosture::SubmissiveWhiny => Some(EmotionBucket::Sad),
+            SocialPosture::MenacingCalm => Some(EmotionBucket::Ominous),
+            SocialPosture::Mocking => Some(EmotionBucket::Ironic),
+            _ => None,
+        };
 
         out.push(VocalSheet {
             character_id: sheet.character_id.clone(),
@@ -502,6 +565,13 @@ pub fn compile_vocal_sheets(sheets: &[CharacterSheet]) -> Vec<VocalSheet> {
             attitude,
             lora_archetype_tag,
             acting_cue,
+            pitch_shift_override_st: None,
+            pace_scale_override: None,
+            rms_offset_override_db: None,
+            anchor_bias,
+            custom_anchor_wav: None,
+            custom_anchor_text: None,
+            reviewed_by: Some("deterministic".to_string()),
         });
     }
 
@@ -861,8 +931,11 @@ pub fn discover_book_roster_deterministic(
         "aboie",
         "aboya",
         "remarque",
+        "remarqua",
         "observe",
+        "observa",
         "risque",
+        "risqua",
         "marmonne",
         "marmotte",
         "maugrée",
@@ -1001,34 +1074,21 @@ pub fn discover_book_roster_deterministic(
         "encore",
     ];
 
-    // Curated multilingual literary role patterns (unnamed key characters in classic & SF novels)
-    const LITERARY_ROLES: &[(&str, &str, &[&str])] = &[
-        ("curate", "Le vicaire", &["vicaire", "curé", "curate"]),
-        (
-            "artilleryman",
-            "L'artilleur",
-            &["artilleur", "soldat", "artilleryman"],
-        ),
-        ("wife", "La femme du narrateur", &["ma femme", "my wife"]),
-        (
-            "brother",
-            "Le frère du narrateur",
-            &["mon frère", "my brother"],
-        ),
-        ("cousin", "Le cousin", &["mon cousin", "cousin"]),
-        ("innkeeper", "L'aubergiste", &["aubergiste", "landlord"]),
-        (
-            "driver",
-            "Le cocher / charretier",
-            &["charretier", "cocher", "cabman"],
-        ),
-        ("captain", "Le capitaine", &["capitaine", "captain"]),
-    ];
-
     let mut named_mentions: HashMap<String, (String, usize, usize)> = HashMap::new();
-    let mut role_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut nominal_incise_counts: BTreeMap<String, (String, usize)> = BTreeMap::new();
 
     for chap in chapters {
+        // Grammar-driven discovery of nominal speaking roles across any literary genre
+        // (`grommelle le thane`, `risque le petit contremaître`, `said the foreman` — zero
+        // hardcoded role list!).
+        for nom in extract_incise_nominal_speakers(chap) {
+            let slug = fold_diacritics_slug(&nom);
+            if slug.len() >= 4 {
+                let entry = nominal_incise_counts.entry(slug).or_insert((nom, 0));
+                entry.1 += 1;
+            }
+        }
+
         for raw_line in chap.lines() {
             let trimmed = raw_line.trim();
             if trimmed.is_empty() {
@@ -1040,12 +1100,6 @@ pub fn discover_book_roster_deterministic(
                     || sent.starts_with('—')
                     || sent.contains('«');
 
-                for (rid, _, aliases) in LITERARY_ROLES {
-                    if aliases.iter().any(|a| contains_whole_phrase(&s_low, a)) {
-                        *role_counts.entry(rid).or_insert(0) += 1;
-                    }
-                }
-
                 for (name, _, _) in extract_narrative_character_mentions("", sent) {
                     let norm = name.trim().to_lowercase();
                     if norm.len() < 3
@@ -1055,7 +1109,10 @@ pub fn discover_book_roster_deterministic(
                     {
                         continue;
                     }
-                    let key = norm.replace(' ', "_");
+                    let key = fold_diacritics_slug(&name);
+                    if key.len() < 3 {
+                        continue;
+                    }
                     let entry = named_mentions
                         .entry(key)
                         .or_insert_with(|| (name.clone(), 0, 0));
@@ -1068,19 +1125,6 @@ pub fn discover_book_roster_deterministic(
         }
     }
 
-    let mut roster: Vec<(String, String, Vec<String>)> = Vec::new();
-    // Always include unnamed literary roles that meet threshold
-    for (rid, label, aliases) in LITERARY_ROLES {
-        let cnt = role_counts.get(rid).copied().unwrap_or(0);
-        if cnt >= min_mentions {
-            roster.push((
-                (*rid).to_string(),
-                (*label).to_string(),
-                aliases.iter().map(|s| (*s).to_string()).collect(),
-            ));
-        }
-    }
-
     // Add named proper-noun characters that have real mentions + at least 1 speech/action context
     let mut named_sorted: Vec<(String, String, usize, usize)> = named_mentions
         .into_iter()
@@ -1089,7 +1133,8 @@ pub fn discover_book_roster_deterministic(
         .collect();
     named_sorted.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
 
-    for (key, disp, _, _) in named_sorted.into_iter().take(16) {
+    let mut roster: Vec<(String, String, Vec<String>)> = Vec::new();
+    for (key, disp, _, _) in named_sorted.into_iter().take(18) {
         let mut aliases = vec![disp.clone()];
         if let Some(last_tok) = disp.split_whitespace().last() {
             if last_tok.len() >= 4 && !aliases.iter().any(|a| a.eq_ignore_ascii_case(last_tok)) {
@@ -1099,7 +1144,194 @@ pub fn discover_book_roster_deterministic(
         roster.push((key, disp, aliases));
     }
 
+    // Automatically link nominal titles/epithets to proper-noun characters via generic EN/FR
+    // syntactic apposition (`<Name>, le <role>`, `le <role> <Name>`, `<Name> le <role>`),
+    // restricted strictly to nominal roles that actually spoke in a speech incise (`>= 1` hit)
+    // so inanimate objects (`le casque`, `la galerie`, `le charnier`) never pollute aliases!
+    let speaking_nominal_slugs: HashSet<String> = nominal_incise_counts.keys().cloned().collect();
+    let apposition_map =
+        mine_apposition_aliases_filtered(chapters, &roster, Some(&speaking_nominal_slugs));
+    let mut linked_nominal_slugs: HashSet<String> = HashSet::new();
+    for (cid, _, aliases) in &mut roster {
+        if let Some(extra_roles) = apposition_map.get(cid) {
+            for role in extra_roles {
+                linked_nominal_slugs.insert(fold_diacritics_slug(role));
+                if !aliases.iter().any(|a| a.eq_ignore_ascii_case(role)) {
+                    aliases.push(role.clone());
+                }
+                // Also record bare head noun (`Le thane` -> `thane`) when length >= 4
+                if let Some(head) = role.split_whitespace().last() {
+                    if head.chars().count() >= 4
+                        && !aliases.iter().any(|a| a.eq_ignore_ascii_case(head))
+                    {
+                        aliases.push(head.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // Keep unlinked nominal speaking roles (e.g. `Le petit contremaître`, `Le vicaire`,
+    // `L’artilleur`) that actually spoke in >= 2 explicit speech incises (or >= min_mentions)
+    // as standalone roles in the CastBible!
+    let mut nom_sorted: Vec<(String, String, usize)> = nominal_incise_counts
+        .into_iter()
+        .filter(|(slug, (_, cnt))| {
+            *cnt >= 2.min(min_mentions) && !linked_nominal_slugs.contains(slug)
+        })
+        .map(|(slug, (disp, cnt))| (slug, disp, cnt))
+        .collect();
+    nom_sorted.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+
+    for (slug, disp, _) in nom_sorted.into_iter().take(10) {
+        let mut aliases = vec![disp.clone()];
+        let stripped = disp
+            .trim_start_matches("Le ")
+            .trim_start_matches("La ")
+            .trim_start_matches("L’")
+            .trim_start_matches("L'")
+            .trim_start_matches("The ")
+            .trim();
+        if stripped.chars().count() >= 4
+            && !aliases.iter().any(|a| a.eq_ignore_ascii_case(stripped))
+        {
+            aliases.push(stripped.to_string());
+        }
+        roster.push((slug, disp, aliases));
+    }
+
     roster
+}
+
+/// Mine generic EN/FR apposition aliases linking named characters to titles or epithets
+/// (`<Name>, le <role>`, `<Name> le <role>`, `le <role> <Name>`, `<Name>, the <role>`)
+/// across whole-book chapters without any hardcoded title dictionary.
+pub fn mine_apposition_aliases(
+    chapters: &[&str],
+    named_roster: &[(String, String, Vec<String>)],
+) -> HashMap<String, Vec<String>> {
+    mine_apposition_aliases_filtered(chapters, named_roster, None)
+}
+
+fn mine_apposition_aliases_filtered(
+    chapters: &[&str],
+    named_roster: &[(String, String, Vec<String>)],
+    allowed_role_slugs: Option<&HashSet<String>>,
+) -> HashMap<String, Vec<String>> {
+    let mut votes: HashMap<String, HashMap<String, (String, usize)>> = HashMap::new();
+    let name_lookup: Vec<(String, String)> = named_roster
+        .iter()
+        .flat_map(|(cid, _, aliases)| {
+            aliases
+                .iter()
+                .filter(|a| a.chars().count() >= 3)
+                .map(move |a| (a.to_lowercase(), cid.clone()))
+        })
+        .collect();
+    let role_allowed =
+        |slug: &str| -> bool { allowed_role_slugs.is_none_or(|set| set.contains(slug)) };
+
+    for chap in chapters {
+        for line in chap.lines() {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            for i in 0..words.len() {
+                let raw_tok = words[i];
+                let clean = raw_tok
+                    .trim_matches(|c: char| !c.is_alphabetic() && c != '-' && c != '\'' && c != '’')
+                    .to_lowercase();
+                let Some((_, cid)) = name_lookup.iter().find(|(n, _)| n == &clean) else {
+                    continue;
+                };
+
+                // Pattern 1: `<Name>,? (le|la|l'|the) [adj]? <role>`
+                if i + 1 < words.len() {
+                    if let Some((role, _)) =
+                        crate::parser::extract_fr_nominal_subject(&words[i + 1..])
+                    {
+                        let slug = fold_diacritics_slug(&role);
+                        if role_allowed(&slug) {
+                            let entry = votes
+                                .entry(cid.clone())
+                                .or_default()
+                                .entry(slug)
+                                .or_insert((role, 0));
+                            entry.1 += if raw_tok.ends_with(',') { 2 } else { 1 };
+                        }
+                    } else if let Some(role) =
+                        crate::parser::extract_en_nominal_subject(&words[i + 1..])
+                    {
+                        let slug = fold_diacritics_slug(&role);
+                        if role_allowed(&slug) {
+                            let entry = votes
+                                .entry(cid.clone())
+                                .or_default()
+                                .entry(slug)
+                                .or_insert((role, 0));
+                            entry.1 += if raw_tok.ends_with(',') { 2 } else { 1 };
+                        }
+                    }
+                }
+
+                // Pattern 2: `(le|la|l'|the) [adj]? <role> <Name>` (look 2..=3 words back)
+                for back in [2usize, 3usize] {
+                    if i >= back {
+                        let slice = &words[i - back..i];
+                        if let Some((role, _)) = crate::parser::extract_fr_nominal_subject(slice) {
+                            if role.split_whitespace().count() >= back.saturating_sub(1) {
+                                let slug = fold_diacritics_slug(&role);
+                                if role_allowed(&slug) {
+                                    let entry = votes
+                                        .entry(cid.clone())
+                                        .or_default()
+                                        .entry(slug)
+                                        .or_insert((role, 0));
+                                    entry.1 += 2;
+                                    break;
+                                }
+                            }
+                        } else if let Some(role) = crate::parser::extract_en_nominal_subject(slice)
+                        {
+                            if role.split_whitespace().count() >= back.saturating_sub(1) {
+                                let slug = fold_diacritics_slug(&role);
+                                if role_allowed(&slug) {
+                                    let entry = votes
+                                        .entry(cid.clone())
+                                        .or_default()
+                                        .entry(slug)
+                                        .or_insert((role, 0));
+                                    entry.1 += 2;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Assign each role slug only to the single character with the highest vote count
+    let mut role_owner: HashMap<String, (String, String, usize)> = HashMap::new();
+    for (cid, map) in votes {
+        for (slug, (disp, cnt)) in map {
+            let replace = match role_owner.get(&slug) {
+                None => true,
+                Some((_, _, prev_cnt)) => cnt > *prev_cnt,
+            };
+            if replace {
+                role_owner.insert(slug, (cid.clone(), disp, cnt));
+            }
+        }
+    }
+
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for (_, (cid, disp, _)) in role_owner {
+        out.entry(cid).or_default().push(disp);
+    }
+    for roles in out.values_mut() {
+        roles.sort();
+    }
+    out
 }
 
 /// Pure-Rust zero-LLM fallback builder turning mined evidence into baseline 4-layer
@@ -1190,6 +1422,7 @@ pub fn build_deterministic_character_sheets(
             canonical_name: ev.canonical_name.clone(),
             aliases: ev.aliases.clone(),
             social_role: ev.role_or_age_sentences.first().cloned(),
+            social_posture: SocialPosture::Neutral,
             anatomy: PhysicalVocalAnatomy {
                 gender,
                 age_band,
@@ -1245,6 +1478,7 @@ mod tests {
             canonical_name: "Sand dan Glokta".into(),
             aliases: vec!["Glokta".into()],
             social_role: Some("Inquisitor".into()),
+            social_posture: SocialPosture::Mocking,
             anatomy: PhysicalVocalAnatomy {
                 gender: CharacterGender::Male,
                 age_band: AgeBand::MiddleAged,
@@ -1305,6 +1539,7 @@ mod tests {
             canonical_name: "Alpha".into(),
             aliases: vec![],
             social_role: None,
+            social_posture: SocialPosture::Neutral,
             anatomy: PhysicalVocalAnatomy {
                 gender: CharacterGender::Male,
                 age_band: AgeBand::Adult,
@@ -1359,5 +1594,39 @@ mod tests {
         let mined_p = mine_book_character_evidence(&[ch2_pronoun], &roster[..1], 5);
         assert_eq!(mined_p[0].voice_cue_sentences.len(), 1);
         assert!(mined_p[0].voice_cue_sentences[0].contains("sourd"));
+    }
+
+    #[test]
+    fn discovers_nominal_incise_roles_and_merges_apposition_aliases_without_hardcoding() {
+        let ch = "\
+Aldric, le commandant, observa la vallée en silence.\n\
+— Avancez ! aboie le commandant.\n\
+— Peut-être devrions-nous attendre, risque le petit apprenti.\n\
+Le commandant Aldric fronça les sourcils.\n\
+— Silence ! grommelle le commandant.\n\
+— Pardon, murmure le petit apprenti.\n\
+Aldric reprit sa marche.";
+        let roster = discover_book_roster_deterministic(&[ch], 2);
+        let aldric = roster
+            .iter()
+            .find(|(id, _, _)| id == "aldric")
+            .expect("named character Aldric discovered");
+        assert!(
+            aldric
+                .2
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case("Le commandant")
+                    || a.eq_ignore_ascii_case("commandant")),
+            "apposition must automatically merge 'le commandant' into Aldric's aliases: {:?}",
+            aldric.2
+        );
+        assert!(
+            !roster.iter().any(|(id, _, _)| id == "le_commandant"),
+            "merged apposition role must not duplicate standalone entry: {roster:?}"
+        );
+        assert!(
+            roster.iter().any(|(id, _, _)| id == "le_petit_apprenti"),
+            "unlinked nominal speaker 'le petit apprenti' must be discovered generically: {roster:?}"
+        );
     }
 }

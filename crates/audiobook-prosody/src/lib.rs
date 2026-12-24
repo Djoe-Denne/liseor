@@ -510,12 +510,22 @@ pub fn analyze_chapter(
         let z_tilt =
             ((raw_tilt[i] - median_spectral_tilt_db) / mad_spectral_tilt_db).clamp(-6.0, 6.0);
 
+        let active_ms = w.end_ms.saturating_sub(w.start_ms);
+        let alpha_len = w.word.chars().filter(|c| c.is_alphabetic()).count();
+        let internal_hesitation_ms = if alpha_len <= 3 && active_ms >= 600 {
+            let s0 = ms_to_sample(w.start_ms, sample_rate).min(samples.len());
+            let s1 = ms_to_sample(w.end_ms, sample_rate).clamp(s0, samples.len());
+            detect_internal_hesitation_dip_ms(&samples[s0..s1], sample_rate)
+        } else {
+            0
+        };
+
         words.push(WordProsody {
             word_index: i,
             word: w.word.clone(),
             start_ms: w.start_ms,
             end_ms: w.end_ms,
-            duration_ms: w.end_ms.saturating_sub(w.start_ms),
+            duration_ms: active_ms,
             pause_before_ms,
             pause_after_ms,
             confidence: w.confidence,
@@ -531,10 +541,11 @@ pub fn analyze_chapter(
             z_rate,
             z_tilt,
             hnr_db: raw_hnr[i],
-            active_duration_ms: w.end_ms.saturating_sub(w.start_ms),
+            active_duration_ms: active_ms,
             expected_duration_ms: 0,
             elongation_ratio: 1.0,
             z_duration: 0.0,
+            internal_hesitation_ms,
         });
     }
 
@@ -761,13 +772,22 @@ pub fn summarize_word_span(
     let mut internal_pause_count = 0usize;
     let mut internal_pause_total_ms = 0u64;
     let mut max_internal_pause_ms = 0u64;
-    for w in slice.iter().skip(1) {
-        if w.pause_before_ms > max_internal_pause_ms {
-            max_internal_pause_ms = w.pause_before_ms;
+    for (rel_i, w) in slice.iter().enumerate() {
+        if rel_i > 0 {
+            if w.pause_before_ms > max_internal_pause_ms {
+                max_internal_pause_ms = w.pause_before_ms;
+            }
+            if w.pause_before_ms >= 150 {
+                internal_pause_count += 1;
+                internal_pause_total_ms += w.pause_before_ms;
+            }
         }
-        if w.pause_before_ms >= 150 {
+        if w.internal_hesitation_ms >= 150 {
+            if w.internal_hesitation_ms > max_internal_pause_ms {
+                max_internal_pause_ms = w.internal_hesitation_ms;
+            }
             internal_pause_count += 1;
-            internal_pause_total_ms += w.pause_before_ms;
+            internal_pause_total_ms += w.internal_hesitation_ms;
         }
     }
     let pause_ratio = if duration_ms > 0 {
@@ -980,6 +1000,47 @@ fn compute_f0_slope_st_per_sec(slice: &[WordProsody]) -> f32 {
         0.0
     } else {
         (num / den).clamp(-20.0, 20.0)
+    }
+}
+
+fn detect_internal_hesitation_dip_ms(seg: &[f32], sample_rate: u32) -> u64 {
+    let win = ((sample_rate as usize) * 20 / 1000).max(32);
+    let hop = ((sample_rate as usize) * 10 / 1000).max(16);
+    if seg.len() < win + hop * 10 {
+        return 0;
+    }
+    let mut frame_dbs = Vec::new();
+    let mut peak = -120.0f32;
+    let mut pos = 0usize;
+    while pos + win <= seg.len() {
+        let db = rms_db(&seg[pos..pos + win]);
+        if db > peak {
+            peak = db;
+        }
+        frame_dbs.push(db);
+        pos += hop;
+    }
+    if peak < -35.0 {
+        return 0;
+    }
+    let dip_thresh = (peak - 10.0).min(-23.0);
+    let mut best_run = 0usize;
+    let mut cur_run = 0usize;
+    for db in frame_dbs {
+        if db <= dip_thresh {
+            cur_run += 1;
+            if cur_run > best_run {
+                best_run = cur_run;
+            }
+        } else {
+            cur_run = 0;
+        }
+    }
+    let dip_ms = (best_run as u64) * 10;
+    if dip_ms >= 150 {
+        dip_ms
+    } else {
+        0
     }
 }
 

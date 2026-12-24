@@ -36,7 +36,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::anchor_qc::validate_anchor_bank;
 use crate::character_sheet::{
-    resolve_vocal_direction, AgeBand, BaseCadence, BookCastBible, CharacterGender, VocalPlacement,
+    resolve_vocal_direction, AgeBand, BaseCadence, BookCastBible, CharacterGender, SocialPosture,
+    VocalPlacement,
 };
 use crate::enrich::ensure_native_french_voice_prompt;
 use crate::micropause_ml::{inject_ml_micropauses, InjectedMicroPause, MicroPauseConfig};
@@ -1081,11 +1082,20 @@ pub fn build_single_narrator_blocks_with_profile(
                 .breath_delta_l_threshold
                 .is_some_and(|thr| delta_l >= thr as u32);
 
-        // Continuous source-guided loudness contour bounded by `profile.rms_dynamic_range_db`
+        // Continuous source-guided loudness contour bounded by `profile.rms_dynamic_range_db`.
+        // Isolated high-energy shouts (`Anger`, no trailing calm incise, `intensity >= 0.88` or
+        // `en_f0_p90_st >= 12 st`) unlock a higher `-14.8 dB` ceiling so barks/shouts genuinely cut
+        // above tense dialogue instead of sounding flat!
+        let is_isolated_shout = resolved_emotion == EmotionBucket::Anger
+            && !has_attribution
+            && (dominant.directive.intensity >= 0.88 || en_f0_p90_st >= 12.0);
+        let shout_boost_db = if is_isolated_shout { 1.6 } else { 0.0 };
+        let rms_ceil_db = if is_isolated_shout { -14.8 } else { -16.5 };
         let target_rms_db = (arousal_target_rms_db(arousal_level)
             + anchor_rule.rms_offset_db
+            + shout_boost_db
             + (en_z_rms * 1.0).clamp(-profile.rms_dynamic_range_db, profile.rms_dynamic_range_db))
-        .clamp(-25.0, -16.5);
+        .clamp(-25.0, rms_ceil_db);
 
         blocks.push(SingleNarratorBlock {
             block_id: b_idx,
@@ -1448,8 +1458,9 @@ fn attach_cast_vocal_cues_with_aliases(
             attached += 1;
         }
 
-        // Local Engine A ICL conditioning derived from Layer 1-3 VocalSheet.
-        // Respects the "Glokta Rule": apply physical vocal pitch/cadence shifts to spoken
+        // Local Engine A ICL conditioning derived from Layer 1-3 VocalSheet + SocialPosture +
+        // explicit HITL/LLM overrides.
+        // Respects the "Glokta Rule": apply physical vocal pitch/cadence/loudness shifts to spoken
         // Dialogue only, keeping InternalMonologue crisp on the narrator's baseline voice.
         if blk.has_dialogue {
             let base_pitch = match vocal.placement {
@@ -1466,12 +1477,56 @@ fn attach_cast_vocal_cues_with_aliases(
                     _ => 0.0,
                 },
             };
-            blk.character_pitch_shift_st = base_pitch.clamp(-2.5, 2.5);
-            blk.character_pace_scale = match vocal.cadence {
-                BaseCadence::Unhurried => 0.94,
+            let posture_pitch_delta = match sheet.social_posture {
+                SocialPosture::SubmissiveWhiny => 1.2,
+                SocialPosture::Deferential => 0.6,
+                SocialPosture::MenacingCalm => -0.8,
+                SocialPosture::Commanding => -0.6,
+                SocialPosture::Weary => -0.4,
+                SocialPosture::Mocking => 0.4,
+                SocialPosture::Neutral => 0.0,
+            };
+            let pitch = vocal
+                .pitch_shift_override_st
+                .unwrap_or(base_pitch + posture_pitch_delta);
+            blk.character_pitch_shift_st = pitch.clamp(-3.0, 3.0);
+
+            let base_pace = match vocal.cadence {
+                BaseCadence::Unhurried => 0.94_f32,
                 BaseCadence::Measured => 1.00,
                 BaseCadence::Brisk => 1.06,
             };
+            let posture_pace_scale = match sheet.social_posture {
+                SocialPosture::MenacingCalm => 0.96,
+                SocialPosture::Weary => 0.94,
+                SocialPosture::SubmissiveWhiny => 1.03,
+                _ => 1.00,
+            };
+            blk.character_pace_scale = vocal
+                .pace_scale_override
+                .unwrap_or(base_pace * posture_pace_scale)
+                .clamp(0.84, 1.18);
+
+            let posture_rms_delta = match sheet.social_posture {
+                SocialPosture::Commanding => 0.8,
+                SocialPosture::SubmissiveWhiny => -1.2,
+                SocialPosture::Deferential => -0.6,
+                _ => 0.0,
+            };
+            let rms_delta = vocal
+                .rms_offset_override_db
+                .unwrap_or(posture_rms_delta)
+                .clamp(-3.0, 3.0);
+            if rms_delta.abs() > 0.05 {
+                blk.target_rms_db = (blk.target_rms_db + rms_delta).clamp(-25.0, -14.8);
+            }
+
+            // Optional per-character default emotional anchor bias on unmarked Neutral dialogue
+            if blk.emotion == EmotionBucket::Neutral {
+                if let Some(bias) = vocal.anchor_bias {
+                    blk.emotion = bias;
+                }
+            }
         } else {
             blk.character_pitch_shift_st = 0.0;
             blk.character_pace_scale = 1.00;
@@ -1826,53 +1881,71 @@ pub fn render_single_narrator_clone_with_options(
 
     for (idx, blk) in blocks.iter().enumerate() {
         let clip_wav = clips_dir.join(format!("block_{:04}.wav", blk.block_id));
-        let (raw_audio, cached, attempts, wall_ms, rtf, used_instruct) = if resume
-            && clip_wav.exists()
-            && is_non_empty_file(&clip_wav)
-        {
-            let buf = AudioBuffer::load(&clip_wav)?;
-            cached_reused += 1;
-            (buf, true, 0, 0.0, 0.0, "cached".to_string())
-        } else {
-            let effective_char_pitch =
-                clamp_character_pitch_for_narrator_f0(blk.character_pitch_shift_st, neutral_f0_hz);
-            let pitch_guard = neutral_f0_hz.map(|nf0| {
-                let (lo, hi, p95_hi) = profile
-                    .anchor_rule(blk.emotion, blk.has_dialogue)
-                    .pitch_bounds_st;
-                (
-                    nf0,
-                    lo + effective_char_pitch,
-                    hi + effective_char_pitch,
-                    p95_hi + effective_char_pitch.max(0.0),
-                )
-            });
-            let synth_text = if use_lora_inline_tags {
-                format!("{} {}", lora_inline_tag_for_block(blk), blk.text)
+        let (raw_audio, cached, attempts, wall_ms, rtf, used_instruct) =
+            if resume && clip_wav.exists() && is_non_empty_file(&clip_wav) {
+                let buf = AudioBuffer::load(&clip_wav)?;
+                cached_reused += 1;
+                (buf, true, 0, 0.0, 0.0, "cached".to_string())
             } else {
-                blk.text.clone()
+                let is_isolated_shout = blk.emotion == EmotionBucket::Anger
+                    && !blk.has_attribution
+                    && (blk.intensity >= 0.88 || blk.en_f0_p90_st >= 12.0);
+                let shout_pitch_lift = if is_isolated_shout && blk.en_f0_p90_st >= 12.0 {
+                    0.6_f32
+                } else {
+                    0.0
+                };
+                let shout_pace_lift = if is_isolated_shout && blk.en_f0_p90_st >= 12.0 {
+                    1.06_f32
+                } else {
+                    1.0
+                };
+                let effective_char_pitch = clamp_character_pitch_for_narrator_f0(
+                    blk.character_pitch_shift_st + shout_pitch_lift,
+                    neutral_f0_hz,
+                );
+                let pitch_guard = neutral_f0_hz.map(|nf0| {
+                    let (mut lo, hi, p95_hi) = profile
+                        .anchor_rule(blk.emotion, blk.has_dialogue)
+                        .pitch_bounds_st;
+                    if is_isolated_shout {
+                        // Reject flat mumbled takes of screamed/barked dialogue so Qwen3 rerolls for projection!
+                        lo = lo.max(0.4);
+                    }
+                    (
+                        nf0,
+                        lo + effective_char_pitch,
+                        hi + effective_char_pitch,
+                        p95_hi + effective_char_pitch.max(0.0),
+                    )
+                });
+                let synth_text = if use_lora_inline_tags {
+                    format!("{} {}", lora_inline_tag_for_block(blk), blk.text)
+                } else {
+                    blk.text.clone()
+                };
+                let effective_pace =
+                    (blk.icl_pace_multiplier * blk.character_pace_scale * shout_pace_lift)
+                        .clamp(0.84, 1.18);
+                let (clip, tries) = synthesize_clone_guarded(
+                    engine,
+                    &synth_text,
+                    &blk.text,
+                    narrator,
+                    blk.emotion,
+                    library_base_dir,
+                    blk.pacing,
+                    effective_pace,
+                    effective_char_pitch,
+                    pitch_guard,
+                    5,
+                )?;
+                clip.save_wav(&clip_wav)?;
+                live_wall_secs += clip.wall_ms / 1000.0;
+                live_audio_secs += clip.duration_secs;
+                let instr = clip.used_instruct.unwrap_or_default();
+                (clip.audio, false, tries, clip.wall_ms, clip.rtf, instr)
             };
-            let effective_pace =
-                (blk.icl_pace_multiplier * blk.character_pace_scale).clamp(0.84, 1.16);
-            let (clip, tries) = synthesize_clone_guarded(
-                engine,
-                &synth_text,
-                &blk.text,
-                narrator,
-                blk.emotion,
-                library_base_dir,
-                blk.pacing,
-                effective_pace,
-                effective_char_pitch,
-                pitch_guard,
-                5,
-            )?;
-            clip.save_wav(&clip_wav)?;
-            live_wall_secs += clip.wall_ms / 1000.0;
-            live_audio_secs += clip.duration_secs;
-            let instr = clip.used_instruct.unwrap_or_default();
-            (clip.audio, false, tries, clip.wall_ms, clip.rtf, instr)
-        };
 
         sample_rate = raw_audio.sample_rate;
         // Compensate for the natural air pad preserved by `trim_silence_asymmetric` without
@@ -2808,6 +2881,7 @@ mod tests {
                     canonical_name: "Capitaine".to_string(),
                     aliases: Vec::new(),
                     social_role: None,
+                    social_posture: SocialPosture::Neutral,
                     anatomy: PhysicalVocalAnatomy {
                         gender: CharacterGender::Male,
                         age_band: AgeBand::Elderly,
@@ -2824,6 +2898,7 @@ mod tests {
                     canonical_name: "Clara".to_string(),
                     aliases: Vec::new(),
                     social_role: None,
+                    social_posture: SocialPosture::Neutral,
                     anatomy: PhysicalVocalAnatomy {
                         gender: CharacterGender::Female,
                         age_band: AgeBand::YoungAdult,
@@ -2845,6 +2920,13 @@ mod tests {
                     attitude: DictionAttitude::ColloquialBlunt,
                     lora_archetype_tag: "arch_gruff".to_string(),
                     acting_cue: "gruff chest baritone".to_string(),
+                    pitch_shift_override_st: None,
+                    pace_scale_override: None,
+                    rms_offset_override_db: None,
+                    anchor_bias: None,
+                    custom_anchor_wav: None,
+                    custom_anchor_text: None,
+                    reviewed_by: None,
                 },
                 VocalSheet {
                     character_id: "clara".to_string(),
@@ -2854,6 +2936,13 @@ mod tests {
                     attitude: DictionAttitude::WarmGentle,
                     lora_archetype_tag: "arch_light".to_string(),
                     acting_cue: "light brisk female voice".to_string(),
+                    pitch_shift_override_st: None,
+                    pace_scale_override: None,
+                    rms_offset_override_db: None,
+                    anchor_bias: None,
+                    custom_anchor_wav: None,
+                    custom_anchor_text: None,
+                    reviewed_by: None,
                 },
             ],
         };
@@ -2933,6 +3022,7 @@ mod tests {
                 canonical_name: "Rayon".to_string(),
                 aliases: vec!["Rayon".to_string()],
                 social_role: None,
+                social_posture: SocialPosture::Neutral,
                 anatomy: PhysicalVocalAnatomy {
                     gender: CharacterGender::Female,
                     age_band: AgeBand::YoungAdult,
@@ -2952,6 +3042,13 @@ mod tests {
                 attitude: DictionAttitude::WarmGentle,
                 lora_archetype_tag: "arch_light".to_string(),
                 acting_cue: "light brisk female voice".to_string(),
+                pitch_shift_override_st: None,
+                pace_scale_override: None,
+                rms_offset_override_db: None,
+                anchor_bias: None,
+                custom_anchor_wav: None,
+                custom_anchor_text: None,
+                reviewed_by: None,
             }],
         };
 
@@ -3153,6 +3250,11 @@ mod tests {
         assert_eq!(blocks[0].word_emphases[0].fr_word, "vaste");
         assert_eq!(blocks[1].emotion, EmotionBucket::Anger);
         assert!(!blocks[1].has_attribution);
+        assert!(
+            blocks[1].target_rms_db > -16.5,
+            "isolated high-energy shout must unlock >-16.5 dB loudness ceiling, got {:.2}",
+            blocks[1].target_rms_db
+        );
         assert_eq!(blocks[2].emotion, EmotionBucket::Neutral);
     }
 }

@@ -267,6 +267,39 @@ const STOP_CAPITALS: &[&str] = &[
     "sud",
 ];
 
+/// Fold French diacritics into clean ASCII snake_case slugs so `contremaître` becomes
+/// `contremaitre` and `gnôme` becomes `gnome` rather than producing broken `_` gaps (`gn_me`).
+pub fn fold_diacritics_slug(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_us = false;
+    for ch in raw.trim().to_lowercase().chars() {
+        let mapped: Option<&str> = match ch {
+            'à' | 'á' | 'â' | 'ä' => Some("a"),
+            'ç' => Some("c"),
+            'è' | 'é' | 'ê' | 'ë' => Some("e"),
+            'ì' | 'í' | 'î' | 'ï' => Some("i"),
+            'ò' | 'ó' | 'ô' | 'ö' => Some("o"),
+            'ù' | 'ú' | 'û' | 'ü' => Some("u"),
+            'œ' => Some("oe"),
+            'æ' => Some("ae"),
+            c if c.is_ascii_alphanumeric() => {
+                out.push(c);
+                prev_us = false;
+                continue;
+            }
+            _ => None,
+        };
+        if let Some(s) = mapped {
+            out.push_str(s);
+            prev_us = false;
+        } else if !prev_us && !out.is_empty() {
+            out.push('_');
+            prev_us = true;
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
 /// Dynamic character ledger tracking confirmed speakers, mentions, gender hints, and recency.
 pub struct CharacterRegistry {
     entities: Vec<CharacterEntity>,
@@ -310,12 +343,37 @@ impl CharacterRegistry {
         reg
     }
 
-    /// Normalize a raw mention (`"Mr. Ogilvy"`, `"Ogilvy,"`, `"poor Ogilvy"`) to `(slug_id, display_name, gender)`.
+    /// Normalize a raw mention (`"Mr. Ogilvy"`, `"Ogilvy,"`, `"Le thane"`, `"Le petit contremaître"`)
+    /// to `(slug_id, display_name, gender)`.
     pub fn normalize_mention(raw: &str) -> Option<(String, String, GenderHint)> {
         let cleaned = raw
             .trim_matches(|c: char| !c.is_alphabetic() && c != '\'' && c != '’' && c != '-')
             .trim();
         if cleaned.is_empty() {
+            return None;
+        }
+
+        // Preserve grammar-extracted nominal speaking roles (`Le thane`, `La femme`,
+        // `Le petit contremaître`, `L’artilleur`, `The foreman`) as first-class role entities!
+        let low_full = cleaned.to_lowercase();
+        let is_nominal_role = (low_full.starts_with("le ")
+            || low_full.starts_with("la ")
+            || low_full.starts_with("l'")
+            || low_full.starts_with("l’")
+            || low_full.starts_with("the "))
+            && cleaned.chars().count() >= 5;
+        if is_nominal_role {
+            let gender = if low_full.starts_with("le ") {
+                GenderHint::Male
+            } else if low_full.starts_with("la ") {
+                GenderHint::Female
+            } else {
+                GenderHint::Unknown
+            };
+            let slug = fold_diacritics_slug(cleaned);
+            if slug.len() >= 3 {
+                return Some((slug, cleaned.to_string(), gender));
+            }
             return None;
         }
 
@@ -361,13 +419,7 @@ impl CharacterRegistry {
         }
 
         let display = kept_parts.join(" ");
-        let slug: String = display
-            .to_ascii_lowercase()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .collect::<String>()
-            .trim_matches('_')
-            .to_string();
+        let slug = fold_diacritics_slug(&display);
 
         if slug.len() < 2 || STOP_CAPITALS.contains(&slug.as_str()) {
             return None;
@@ -733,188 +785,229 @@ pub fn extract_narrative_character_mentions(
             ) {
                 continue;
             }
+            // Generic apposition personhood cue (zero hardcoded title list!):
+            // - Forward: `Name, le <role>` / `Name, the <role>`
+            // - Backward: `le <role> Name` / `the <role> Name`
+            let has_apposition_context = (raw.ends_with(',')
+                && matches!(next_lower.as_str(), "le" | "la" | "l" | "the"))
+                || (i >= 2
+                    && !prev_lower.is_empty()
+                    && matches!(
+                        tokens[i - 2]
+                            .trim_matches(|c: char| !c.is_alphabetic())
+                            .to_lowercase()
+                            .as_str(),
+                        "le" | "la" | "un" | "une" | "the"
+                    )
+                    && tokens[i - 1].chars().next().is_some_and(char::is_lowercase));
+
             // Check preceding/following word for a human title, action, speech, or cognition verb
             // (covering English + French past AND present-tense literary narration) to confirm personhood.
-            let has_person_context = matches!(
-                prev_lower.as_str(),
-                "mr" | "mrs"
-                    | "ms"
-                    | "miss"
-                    | "dr"
-                    | "lord"
-                    | "sir"
-                    | "lady"
-                    | "monsieur"
-                    | "madame"
-                    | "mademoiselle"
-                    | "seigneur"
-                    | "maître"
-                    | "dame"
-                    | "capitaine"
-                    | "lieutenant"
-                    | "sergent"
-                    | "colonel"
-                    | "docteur"
-                    | "professeur"
-                    | "poor"
-                    | "pauvre"
-                    | "saw"
-                    | "vit"
-                    | "voit"
-                    | "met"
-                    | "rencontra"
-                    | "rencontre"
-                    | "said"
-                    | "cried"
-                    | "called"
-                    | "asked"
-                    | "replied"
-                    | "dit"
-                    | "fit"
-                    | "fait"
-                    | "demanda"
-                    | "demande"
-                    | "répondit"
-                    | "répond"
-                    | "cria"
-                    | "crie"
-                    | "s'écria"
-                    | "s’écria"
-                    | "s'écrie"
-                    | "s’écrie"
-                    | "remarque"
-                    | "remarqua"
-                    | "observe"
-                    | "observa"
-                    | "grogne"
-                    | "grogna"
-                    | "grommelle"
-                    | "grommela"
-                    | "aboie"
-                    | "aboya"
-                    | "murmure"
-                    | "murmura"
-                    | "chuchote"
-                    | "chuchota"
-                    | "risque"
-                    | "risqua"
-                    | "marmonne"
-                    | "marmonna"
-                    | "marmotte"
-                    | "bredouille"
-                    | "maugrée"
-                    | "opine"
-                    | "confirme"
-                    | "ajoute"
-                    | "ajouta"
-                    | "reprend"
-                    | "reprit"
-                    | "soupire"
-                    | "soupira"
-                    | "ricane"
-                    | "ricana"
-                    | "hurle"
-                    | "hurla"
-                    | "lance"
-                    | "lança"
-                    | "tranche"
-                    | "rétorque"
-                    | "réplique"
-                    | "gronde"
-                    | "souffle"
-                    | "insiste"
-                    | "objecte"
-                    | "proteste"
-            ) || matches!(
-                next_lower.as_str(),
-                "said"
-                    | "cried"
-                    | "called"
-                    | "asked"
-                    | "replied"
-                    | "whispered"
-                    | "shouted"
-                    | "stood"
-                    | "rose"
-                    | "went"
-                    | "ran"
-                    | "walked"
-                    | "looked"
-                    | "saw"
-                    | "heard"
-                    | "found"
-                    | "was"
-                    | "had"
-                    | "did"
-                    | "felt"
-                    | "thought"
-                    | "who"
-                    | "described"
-                    | "stated"
-                    | "remained"
-                    | "tried"
-                    | "dropped"
-                    | "snatched"
-                    | "se"
-                    | "s'est"
-                    | "s’est"
-                    | "est"
-                    | "a"
-                    | "fait"
-                    | "dit"
-                    | "répond"
-                    | "demande"
-                    | "remarque"
-                    | "observe"
-                    | "grogne"
-                    | "grommelle"
-                    | "aboie"
-                    | "murmure"
-                    | "chuchote"
-                    | "risque"
-                    | "marmonne"
-                    | "soupire"
-                    | "ricane"
-                    | "hurle"
-                    | "crie"
-                    | "regarde"
-                    | "sourit"
-                    | "hausse"
-                    | "hoche"
-                    | "lève"
-                    | "prend"
-                    | "pose"
-                    | "porte"
-                    | "marche"
-                    | "court"
-                    | "monte"
-                    | "descend"
-                    | "tourne"
-                    | "tente"
-                    | "cherche"
-                    | "trouve"
-                    | "sait"
-                    | "pense"
-                    | "croit"
-                    | "veut"
-                    | "peut"
-                    | "doit"
-                    | "reste"
-                    | "fut"
-                    | "était"
-                    | "avait"
-                    | "resta"
-                    | "alla"
-                    | "courut"
-                    | "regarda"
-                    | "vit"
-                    | "décrivit"
-                    | "établit"
-                    | "qui"
-                    | "demeura"
-                    | "rencontra"
-                    | "dirigea"
-            );
+            let has_person_context = has_apposition_context
+                || matches!(
+                    prev_lower.as_str(),
+                    "mr" | "mrs"
+                        | "ms"
+                        | "miss"
+                        | "dr"
+                        | "lord"
+                        | "sir"
+                        | "lady"
+                        | "monsieur"
+                        | "madame"
+                        | "mademoiselle"
+                        | "seigneur"
+                        | "maître"
+                        | "dame"
+                        | "capitaine"
+                        | "lieutenant"
+                        | "sergent"
+                        | "colonel"
+                        | "docteur"
+                        | "professeur"
+                        | "poor"
+                        | "pauvre"
+                        | "saw"
+                        | "vit"
+                        | "voit"
+                        | "met"
+                        | "rencontra"
+                        | "rencontre"
+                        | "said"
+                        | "cried"
+                        | "called"
+                        | "asked"
+                        | "replied"
+                        | "dit"
+                        | "fit"
+                        | "fait"
+                        | "demanda"
+                        | "demande"
+                        | "répondit"
+                        | "répond"
+                        | "cria"
+                        | "crie"
+                        | "s'écria"
+                        | "s’écria"
+                        | "s'écrie"
+                        | "s’écrie"
+                        | "remarque"
+                        | "remarqua"
+                        | "observe"
+                        | "observa"
+                        | "grogne"
+                        | "grogna"
+                        | "grommelle"
+                        | "grommela"
+                        | "aboie"
+                        | "aboya"
+                        | "murmure"
+                        | "murmura"
+                        | "chuchote"
+                        | "chuchota"
+                        | "risque"
+                        | "risqua"
+                        | "marmonne"
+                        | "marmonna"
+                        | "marmotte"
+                        | "bredouille"
+                        | "maugrée"
+                        | "opine"
+                        | "confirme"
+                        | "ajoute"
+                        | "ajouta"
+                        | "reprend"
+                        | "reprit"
+                        | "soupire"
+                        | "soupira"
+                        | "ricane"
+                        | "ricana"
+                        | "hurle"
+                        | "hurla"
+                        | "lance"
+                        | "lança"
+                        | "tranche"
+                        | "rétorque"
+                        | "réplique"
+                        | "gronde"
+                        | "souffle"
+                        | "insiste"
+                        | "objecte"
+                        | "proteste"
+                )
+                || matches!(
+                    next_lower.as_str(),
+                    "said"
+                        | "cried"
+                        | "called"
+                        | "asked"
+                        | "replied"
+                        | "whispered"
+                        | "shouted"
+                        | "stood"
+                        | "rose"
+                        | "went"
+                        | "ran"
+                        | "walked"
+                        | "looked"
+                        | "saw"
+                        | "heard"
+                        | "found"
+                        | "was"
+                        | "had"
+                        | "did"
+                        | "felt"
+                        | "thought"
+                        | "who"
+                        | "described"
+                        | "stated"
+                        | "remained"
+                        | "tried"
+                        | "dropped"
+                        | "snatched"
+                        | "se"
+                        | "s'est"
+                        | "s’est"
+                        | "est"
+                        | "a"
+                        | "fait"
+                        | "dit"
+                        | "répond"
+                        | "demande"
+                        | "remarque"
+                        | "remarqua"
+                        | "observe"
+                        | "observa"
+                        | "grogne"
+                        | "grogna"
+                        | "grommelle"
+                        | "grommela"
+                        | "aboie"
+                        | "aboya"
+                        | "murmure"
+                        | "murmura"
+                        | "chuchote"
+                        | "chuchota"
+                        | "risque"
+                        | "risqua"
+                        | "marmonne"
+                        | "marmonna"
+                        | "soupire"
+                        | "soupira"
+                        | "ricane"
+                        | "ricana"
+                        | "hurle"
+                        | "hurla"
+                        | "crie"
+                        | "cria"
+                        | "reprit"
+                        | "reprend"
+                        | "ajouta"
+                        | "ajoute"
+                        | "répondit"
+                        | "demanda"
+                        | "parla"
+                        | "parle"
+                        | "fronça"
+                        | "fronce"
+                        | "regarde"
+                        | "sourit"
+                        | "hausse"
+                        | "hoche"
+                        | "lève"
+                        | "prend"
+                        | "pose"
+                        | "porte"
+                        | "marche"
+                        | "court"
+                        | "monte"
+                        | "descend"
+                        | "tourne"
+                        | "tente"
+                        | "cherche"
+                        | "trouve"
+                        | "sait"
+                        | "pense"
+                        | "croit"
+                        | "veut"
+                        | "peut"
+                        | "doit"
+                        | "reste"
+                        | "fut"
+                        | "était"
+                        | "avait"
+                        | "resta"
+                        | "alla"
+                        | "courut"
+                        | "regarda"
+                        | "vit"
+                        | "décrivit"
+                        | "établit"
+                        | "qui"
+                        | "demeura"
+                        | "rencontra"
+                        | "dirigea"
+                );
             if !has_person_context {
                 continue;
             }

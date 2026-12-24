@@ -40,10 +40,11 @@ pub use crate::book::{
     PairedChapterInputs,
 };
 pub use crate::character_sheet::{
-    compile_vocal_sheets, mine_book_character_evidence, resolve_vocal_direction, AgeBand,
-    ArcModifier, BaseCadence, BookCastBible, CharacterGender, CharacterSheet, CoreTemperament,
-    DictionAttitude, MinedCharacterEvidence, PhysicalVocalAnatomy, ResolvedVocalDirection,
-    RhetoricalStance, TemperamentKind, VocalGrain, VocalPlacement, VocalSheet,
+    compile_vocal_sheets, mine_apposition_aliases, mine_book_character_evidence,
+    resolve_vocal_direction, AgeBand, ArcModifier, BaseCadence, BookCastBible, CharacterGender,
+    CharacterSheet, CoreTemperament, DictionAttitude, MinedCharacterEvidence, PhysicalVocalAnatomy,
+    ResolvedVocalDirection, RhetoricalStance, SocialPosture, TemperamentKind, VocalGrain,
+    VocalPlacement, VocalSheet,
 };
 use crate::characters::{extract_narrative_character_mentions, CharacterRegistry, NARRATOR_ID};
 pub use crate::micropause_ml::{
@@ -141,6 +142,55 @@ pub fn build_chapter_dag(
         });
 
         let mut resolved_turn_speaker: Option<ResolvedTurnSpeaker> = None;
+
+        // If a unit opened with closing `»` and parsed cleanly as Narration (no dialogue left),
+        // close the paragraph's active dialogue turn so trailing narration stays Narration!
+        if !unit_has_dialogue
+            && atoms
+                .iter()
+                .any(|a| a.segment_kind == SegmentKind::Narration)
+        {
+            if let Some(st) = para_state.get_mut(&src_para) {
+                st.1 = false;
+            }
+        }
+
+        // Retroactively bind a standalone closing attribution (`» remarque Tecker.`) to the
+        // immediately preceding dialogue node(s) in the same paragraph!
+        if !unit_has_dialogue {
+            if let Some(inc) = atoms
+                .iter()
+                .find(|a| a.segment_kind == SegmentKind::Attribution)
+                .and_then(|a| a.incise.as_ref())
+            {
+                let (spk, _, src, conf, _) = resolve_turn_speaker(
+                    &mut registry,
+                    Some(inc),
+                    None,
+                    para_speaker.as_deref(),
+                    nodes.len(),
+                );
+                if spk != NARRATOR_ID {
+                    for prev_n in nodes.iter_mut().rev() {
+                        if prev_n.paragraph_id != para_id {
+                            break;
+                        }
+                        if prev_n.segment_kind == SegmentKind::Dialogue
+                            && (prev_n.speaker_id == NARRATOR_ID
+                                || prev_n.attribution_confidence < conf)
+                        {
+                            prev_n.speaker_id = spk.clone();
+                            prev_n.attribution_source = src;
+                            prev_n.attribution_confidence = conf;
+                        }
+                    }
+                    if let Some(st) = para_state.get_mut(&src_para) {
+                        st.2 = Some(spk.clone());
+                    }
+                    paragraphs[para_id].macro_speaker_id = spk;
+                }
+            }
+        }
 
         if unit_has_dialogue {
             let incise = atoms.iter().find_map(|a| a.incise.as_ref());
@@ -623,9 +673,11 @@ fn resolve_turn_speaker(
         }
     }
 
-    // Rule 3: Continuation inside the same dialogue paragraph (`[p=8]`, `[p=14]`, `[p=15]`)
+    // Rule 3: Continuation inside the same dialogue paragraph (`[p=8]`, `[p=14]`, `[p=15]`).
+    // Never keep `para_speaker` when the dialogue explicitly addresses that same character as a
+    // vocative (`"Tu peux aller voir, Tecker."` cannot be spoken BY Tecker!).
     if let Some(spk) = para_speaker {
-        if spk != NARRATOR_ID {
+        if spk != NARRATOR_ID && vocative_id != Some(spk) {
             registry.note_dialogue_speaker(spk, node_id);
             let addr = vocative_id
                 .filter(|&v| v != spk)
@@ -641,8 +693,22 @@ fn resolve_turn_speaker(
         }
     }
 
-    // Rule 4: Unattributed dialogue turn -> 2-person conversational alternation (`A <-> B`)
-    if let Some((alt_spk, alt_addr)) = registry.alternate_exchange_speaker() {
+    // Rule 4: Unattributed dialogue turn -> 2-person conversational alternation (`A <-> B`).
+    // Respect vocative exclusion: if the alternating candidate is the vocative addressee, flip
+    // to the other speaker in the active exchange pair.
+    if let Some((mut alt_spk, mut alt_addr)) = registry.alternate_exchange_speaker() {
+        if vocative_id == Some(alt_spk.as_str()) {
+            if let Some(other) = registry
+                .exchange_pair
+                .iter()
+                .flatten()
+                .find(|id| Some(id.as_str()) != vocative_id && id.as_str() != NARRATOR_ID)
+                .cloned()
+            {
+                alt_addr = Some(alt_spk);
+                alt_spk = other;
+            }
+        }
         registry.note_dialogue_speaker(&alt_spk, node_id);
         let addr = vocative_id
             .filter(|&v| v != alt_spk.as_str())

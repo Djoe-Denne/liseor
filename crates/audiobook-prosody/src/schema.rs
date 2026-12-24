@@ -106,6 +106,10 @@ pub struct WordProsody {
     /// Robust chapter-normalized log-duration z-score for content-word elongation detection.
     #[serde(default)]
     pub z_duration: f32,
+    /// Longest internal low-energy hesitation dip (ms) detected inside an abnormally stretched
+    /// short function word (`<= 3` chars, `>= 600 ms`) where the aligner swallowed a mid-clause pause.
+    #[serde(default)]
+    pub internal_hesitation_ms: u64,
 }
 
 /// Source-language content word detected as expressively elongated beyond its phonological

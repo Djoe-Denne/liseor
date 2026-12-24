@@ -317,7 +317,8 @@ NEVER put transient local states like nervous/ironic/analytical here.\n\
 3. Layer 3 (`arc_modifiers`): ONLY include an arc modifier if the mined evidence shows a genuine multi-chapter \
 shift in how the character speaks (e.g., Curate collapsing into exhaustion/madness across chapters, or major timeline ageing). \
 Leave `arc_modifiers` empty if no multi-chapter shift is evidenced.\n\
-4. Merge any obvious duplicate alias rows if needed, exclude non-speaking species/crowds, \
+4. Merge any title/epithet roles (e.g., 'le commandant' -> 'Aldric') into the matching named character's `aliases` array whenever the evidence proves they are the same person, exclude non-speaking species/crowds, \
+set `social_posture` (`commanding`, `menacing_calm`, `submissive_whiny`, `deferential`, `mocking`, `weary`, `neutral`) when clearly grounded in the character's hierarchy/dialogue, \
 ignore French sound-effect idioms like 'bruit sourd'/'grincement sourd' (dull rumble, NOT deafness), \
 and keep canonical `character_id` clean snake_case.\n\n\
 MINED BOOK EVIDENCE:\n{ev_json}"
@@ -335,6 +336,7 @@ MINED BOOK EVIDENCE:\n{ev_json}"
                             "canonical_name": { "type": "STRING" },
                             "aliases": { "type": "ARRAY", "items": { "type": "STRING" } },
                             "social_role": { "type": "STRING", "nullable": true },
+                            "social_posture": { "type": "STRING", "enum": ["neutral", "commanding", "menacing_calm", "submissive_whiny", "deferential", "mocking", "weary"] },
                             "anatomy": {
                                 "type": "OBJECT",
                                 "properties": {

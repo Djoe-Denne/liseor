@@ -1845,6 +1845,7 @@ mod tests {
                 canonical_name: "Captain".into(),
                 aliases: vec![],
                 social_role: None,
+                social_posture: crate::character_sheet::SocialPosture::Neutral,
                 anatomy: PhysicalVocalAnatomy::default(),
                 temperament: CoreTemperament {
                     primary: TemperamentKind::Choleric,

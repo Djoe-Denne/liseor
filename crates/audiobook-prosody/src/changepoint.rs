@@ -261,6 +261,7 @@ mod tests {
             expected_duration_ms: dur_ms,
             elongation_ratio: 1.0,
             z_duration: 0.0,
+            internal_hesitation_ms: 0,
         }
     }
 

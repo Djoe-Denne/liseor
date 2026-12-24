@@ -372,7 +372,43 @@ pub fn parse_unit_atoms(
         }
     }
 
-    // 2. Determine whether this unit belongs to direct dialogue.
+    // 2. Check closing French guillemet at start of unit (`» remarque Tecker.` or
+    //    `» Le vieux huskarl a l'air surpris.`): closes the preceding quote cleanly instead of
+    //    spilling narration into `Dialogue`!
+    if fr_trim.starts_with('»') || fr_trim.starts_with('”') {
+        let sep_len = fr_trim.chars().next().map_or(1, char::len_utf8);
+        let after_close = fr_trim[sep_len..].trim();
+        if after_close.is_empty() {
+            return Vec::new();
+        }
+        if let Some((inc_len, inc_info)) = match_fr_incise_prefix(after_close) {
+            let inc_str = after_close[..inc_len].trim();
+            let rest = after_close[inc_len..].trim();
+            let mut out = vec![ParsedAtom {
+                fr_text: inc_str.to_string(),
+                segment_kind: SegmentKind::Attribution,
+                incise: Some(inc_info),
+                vocative_addressee: None,
+            }];
+            if !rest.is_empty() {
+                out.push(ParsedAtom {
+                    fr_text: rest.to_string(),
+                    segment_kind: SegmentKind::Narration,
+                    incise: None,
+                    vocative_addressee: None,
+                });
+            }
+            return out;
+        }
+        return vec![ParsedAtom {
+            fr_text: after_close.to_string(),
+            segment_kind: SegmentKind::Narration,
+            incise: None,
+            vocative_addressee: None,
+        }];
+    }
+
+    // 3. Determine whether this unit belongs to direct dialogue.
     let starts_fr_dash = starts_with_dialogue_dash(fr_trim);
     let starts_fr_guillemet = fr_trim.starts_with('«');
     let en_is_dialogue = is_en_dialogue_unit(en_text);
@@ -839,9 +875,24 @@ fn match_fr_incise_prefix(s: &str) -> Option<(usize, InciseInfo)> {
                 c.chars().next().is_some_and(char::is_uppercase)
                     || matches!(c.to_ascii_lowercase().as_str(), "m" | "mme" | "mlle" | "mr")
             })
+            .map(|tok| {
+                tok.trim_matches(|ch: char| {
+                    !ch.is_alphabetic() && ch != '-' && ch != '\'' && ch != '’'
+                })
+            })
+            .filter(|tok| !tok.is_empty())
             .collect();
         if !name_tokens.is_empty() {
             explicit_name = Some(name_tokens.join(" "));
+        } else if let Some((nom_role, nom_gender)) =
+            extract_fr_nominal_subject(&words[name_start_idx..])
+        {
+            // Generic book-agnostic nominal speaker in incise (`grommelle le thane`,
+            // `risque le petit contremaître`, `dit la femme`, `marmonne le vieux capitaine`).
+            explicit_name = Some(nom_role);
+            if pronoun_gender == GenderHint::Unknown && nom_gender != GenderHint::Unknown {
+                pronoun_gender = nom_gender;
+            }
         }
     }
 
@@ -855,6 +906,226 @@ fn match_fr_incise_prefix(s: &str) -> Option<(usize, InciseInfo)> {
             is_first_person,
         },
     ))
+}
+
+/// Non-speaker common nouns (manner, body parts, environment) excluded from generic nominal
+/// speaker discovery in speech incises (`d'une voix rauque`, `le silence`, `le moment`).
+const NON_SPEAKER_NOMINAL_HEADS: &[&str] = &[
+    "voix", "ton", "air", "silence", "moment", "temps", "coup", "suite", "mot", "mots", "phrase",
+    "bras", "tête", "main", "mains", "œil", "yeux", "regard", "visage", "cœur", "corps", "geste",
+    "sourire", "rire", "soupir", "pas", "porte", "sol", "mur", "ciel", "nuit", "jour", "vent",
+    "feu", "sang", "eau", "terre", "pierre", "table", "salle", "pièce", "chemin", "route", "fond",
+    "bout", "côté", "début", "fin", "reste", "monde", "chose", "truc", "rien", "tout", "peur",
+    "colère", "fureur", "marche", "course", "souffle", "haleine", "voix", "place", "garde",
+    "suite", "voice", "tone", "moment", "time", "silence", "word", "words", "hand", "head", "eye",
+    "eyes", "look", "face", "door", "room", "way", "side", "end", "rest", "thing",
+];
+
+/// Extract a generic French nominal speaker phrase right after a speech verb
+/// (`le thane`, `le petit contremaître`, `l’artilleur`, `la femme`, `le vieux capitaine`)
+/// without any hardcoded title dictionary.
+pub fn extract_fr_nominal_subject(tail_words: &[&str]) -> Option<(String, GenderHint)> {
+    let first_raw = tail_words
+        .first()?
+        .trim_matches(|c: char| !c.is_alphabetic() && c != '\'' && c != '’' && c != '-');
+    if first_raw.is_empty() {
+        return None;
+    }
+    let first_low = first_raw.to_lowercase();
+
+    // Case A: Elided article `l'<noun>` (`l’artilleur`, `l'aubergiste`, `l’inquisiteur`)
+    if first_low.starts_with("l'") || first_low.starts_with("l’") {
+        let sep_len = first_low[1..].chars().next().map_or(1, char::len_utf8);
+        let head = first_low[1 + sep_len..].trim_matches(|c: char| !c.is_alphabetic() && c != '-');
+        if head.chars().count() < 3 || NON_SPEAKER_NOMINAL_HEADS.contains(&head) {
+            return None;
+        }
+        let mut parts = vec![format!("L’{head}")];
+        // Optional short post-nominal adjective (`l'homme âgé` -> `L’homme âgé`)
+        if let Some(next_raw) = tail_words.get(1) {
+            let next = next_raw
+                .trim_matches(|c: char| !c.is_alphabetic() && c != '-')
+                .to_lowercase();
+            if is_valid_nominal_modifier(&next) {
+                parts.push(next);
+            }
+        }
+        return Some((parts.join(" "), GenderHint::Unknown));
+    }
+
+    // Case B: Definite / demonstrative determiner + 1..=2 noun/adj words.
+    // Note: omit `son`/`sa` because `<verb> son/sa <noun>` in French is overwhelmingly a direct
+    // object (`reprit sa marche`, `secoua sa tête`), not an inverted speaking subject!
+    let (det_display, gender) = match first_low.as_str() {
+        "le" | "un" | "ce" | "cet" | "mon" => ("Le", GenderHint::Male),
+        "la" | "une" | "cette" | "ma" => ("La", GenderHint::Female),
+        _ => return None,
+    };
+
+    let mut content: Vec<String> = Vec::new();
+    for raw in tail_words.iter().skip(1).take(3) {
+        let has_trailing_stop = raw.ends_with(['.', ',', ';', ':', '!', '?']);
+        let tok = raw
+            .trim_matches(|c: char| !c.is_alphabetic() && c != '-')
+            .to_lowercase();
+        if tok.len() < 2 || is_fr_incise_clause_stopper(&tok) {
+            break;
+        }
+        content.push(tok);
+        if has_trailing_stop || content.len() >= 2 {
+            break;
+        }
+    }
+
+    let head = content.last()?.as_str();
+    if head.chars().count() < 3 || NON_SPEAKER_NOMINAL_HEADS.contains(&head) {
+        return None;
+    }
+    // Reject if the extracted tokens are solely adverbs/verbs (e.g. `le bien`, `le plus`)
+    if matches!(
+        head,
+        "plus" | "moins" | "bien" | "mal" | "trop" | "très" | "peu" | "même" | "autre" | "autres"
+    ) {
+        return None;
+    }
+
+    Some((format!("{det_display} {}", content.join(" ")), gender))
+}
+
+fn is_fr_incise_clause_stopper(tok: &str) -> bool {
+    matches!(
+        tok,
+        "en" | "avec"
+            | "sans"
+            | "dans"
+            | "sur"
+            | "sous"
+            | "pour"
+            | "par"
+            | "qui"
+            | "que"
+            | "qu"
+            | "dont"
+            | "où"
+            | "et"
+            | "ou"
+            | "mais"
+            | "car"
+            | "donc"
+            | "puis"
+            | "alors"
+            | "tandis"
+            | "comme"
+            | "après"
+            | "avant"
+            | "vers"
+            | "chez"
+            | "au"
+            | "aux"
+            | "du"
+            | "des"
+            | "de"
+            | "d"
+            | "à"
+            | "se"
+            | "s"
+            | "ne"
+            | "n"
+            | "pas"
+            | "tout"
+            | "tous"
+            | "toute"
+            | "toutes"
+            | "d'un"
+            | "d’un"
+            | "d'une"
+            | "d’une"
+    )
+}
+
+fn is_valid_nominal_modifier(tok: &str) -> bool {
+    tok.chars().count() >= 3
+        && !is_fr_incise_clause_stopper(tok)
+        && !NON_SPEAKER_NOMINAL_HEADS.contains(&tok)
+        && !FR_SPEECH_VERBS.contains(&tok)
+}
+
+/// Extract a generic English nominal speaker phrase right after a speech verb
+/// (`said the foreman`, `barked the old captain`).
+pub fn extract_en_nominal_subject(tail_words: &[&str]) -> Option<String> {
+    let first_low = tail_words
+        .first()?
+        .trim_matches(|c: char| !c.is_alphabetic())
+        .to_ascii_lowercase();
+    // Only match unambiguous English determiners (`the`/`an`/`this`/`that`) — omit bare `a`
+    // because in French prose `a` is the 3rd-person auxiliary verb *avoir* (`Aldric a monté`).
+    if !matches!(first_low.as_str(), "the" | "an" | "this" | "that") {
+        return None;
+    }
+    let mut content: Vec<String> = Vec::new();
+    for raw in tail_words.iter().skip(1).take(2) {
+        let has_stop = raw.ends_with(['.', ',', ';', ':', '!', '?']);
+        let tok = raw
+            .trim_matches(|c: char| !c.is_alphabetic() && c != '-')
+            .to_ascii_lowercase();
+        if tok.len() < 3
+            || matches!(
+                tok.as_str(),
+                "in" | "on"
+                    | "at"
+                    | "with"
+                    | "without"
+                    | "as"
+                    | "while"
+                    | "who"
+                    | "that"
+                    | "from"
+                    | "to"
+                    | "by"
+                    | "of"
+                    | "and"
+                    | "or"
+                    | "but"
+                    | "for"
+            )
+        {
+            break;
+        }
+        content.push(tok);
+        if has_stop {
+            break;
+        }
+    }
+    let head = content.last()?.as_str();
+    if NON_SPEAKER_NOMINAL_HEADS.contains(&head) {
+        return None;
+    }
+    Some(format!("The {}", content.join(" ")))
+}
+
+/// Scan any chapter text (FR or EN) for grammar-grounded nominal speakers appearing in speech
+/// incises (`grommelle le thane`, `risque le petit contremaître`, `said the foreman`), allowing
+/// whole-book `CastBible` discovery with zero hardcoded role dictionaries.
+pub fn extract_incise_nominal_speakers(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for line in text.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        for (i, w) in words.iter().enumerate() {
+            let clean = w
+                .trim_matches(|c: char| !c.is_alphabetic() && c != '\'' && c != '’' && c != '-')
+                .to_lowercase();
+            if FR_SPEECH_VERBS.contains(&clean.as_str()) {
+                if let Some((role, _)) = extract_fr_nominal_subject(&words[i + 1..]) {
+                    found.push(role);
+                }
+            } else if EN_SPEECH_VERBS.contains(&clean.as_str()) {
+                if let Some(role) = extract_en_nominal_subject(&words[i + 1..]) {
+                    found.push(role);
+                }
+            }
+        }
+    }
+    found
 }
 
 fn extract_fr_incise(s: &str) -> Option<InciseInfo> {
@@ -940,6 +1211,12 @@ pub fn extract_en_incise(en_text: &str) -> Option<InciseInfo> {
             }
         }
 
+        if explicit_name.is_none() && !is_first_person {
+            if let Some(role) = extract_en_nominal_subject(&tokens[i + 1..]) {
+                explicit_name = Some(role);
+            }
+        }
+
         if is_first_person || explicit_name.is_some() || pronoun_gender != GenderHint::Unknown {
             return Some(InciseInfo {
                 verb: lower,
@@ -974,12 +1251,88 @@ fn strip_quoted_spans(s: &str) -> String {
     out
 }
 
-/// Detect if a short opening dialogue utterance is purely a vocative name (`"Henderson!"`, `"Ogilvy,"`).
+/// Detect a vocative addressee inside a dialogue utterance:
+/// - Single-word exclamation (`"Henderson!"`, `"Ogilvy,"`)
+/// - Trailing vocative after a comma (`"Si ça te chante, tu peux aller voir, Tecker."`)
+/// - Leading vocative before a comma (`"Tecker, viens voir ceci."`)
 fn detect_vocative_addressee(utterance: &str) -> Option<String> {
-    let words: Vec<&str> = utterance.split_whitespace().collect();
+    const NON_VOCATIVE_STARTERS: &[&str] = &[
+        "finalement",
+        "mais",
+        "alors",
+        "non",
+        "oui",
+        "peut-être",
+        "sans",
+        "quand",
+        "comme",
+        "pourtant",
+        "cependant",
+        "certes",
+        "tiens",
+        "bon",
+        "bien",
+        "hélas",
+        "allons",
+        "voyons",
+        "écoute",
+        "attends",
+        "voici",
+        "voilà",
+        "well",
+        "yes",
+        "no",
+        "now",
+        "then",
+        "wait",
+        "listen",
+        "look",
+        "still",
+        "perhaps",
+        "maybe",
+        "however",
+        "yet",
+    ];
+    let trimmed = utterance.trim();
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.is_empty() {
+        return None;
+    }
+    // 1. Single-word vocative (`"Henderson!"`)
     if words.len() == 1 {
         let clean = words[0].trim_matches(|c: char| !c.is_alphabetic());
-        if clean.chars().count() >= 3 && clean.chars().next().is_some_and(char::is_uppercase) {
+        let low = clean.to_lowercase();
+        if clean.chars().count() >= 3
+            && clean.chars().next().is_some_and(char::is_uppercase)
+            && !NON_VOCATIVE_STARTERS.contains(&low.as_str())
+        {
+            return Some(clean.to_string());
+        }
+        return None;
+    }
+    // 2. Trailing vocative after comma (`"Tu peux aller voir, Tecker."`)
+    if let Some(comma_pos) = trimmed.rfind(',') {
+        let after_comma = trimmed[comma_pos + 1..].trim();
+        let after_words: Vec<&str> = after_comma.split_whitespace().collect();
+        if after_words.len() == 1 {
+            let clean = after_words[0].trim_matches(|c: char| !c.is_alphabetic() && c != '-');
+            let low = clean.to_lowercase();
+            if clean.chars().count() >= 3
+                && clean.chars().next().is_some_and(char::is_uppercase)
+                && !NON_VOCATIVE_STARTERS.contains(&low.as_str())
+            {
+                return Some(clean.to_string());
+            }
+        }
+    }
+    // 3. Leading vocative before comma (`"Tecker, viens ici."`)
+    if words[0].ends_with(',') || words[0].ends_with('!') {
+        let clean = words[0].trim_matches(|c: char| !c.is_alphabetic() && c != '-');
+        let low = clean.to_lowercase();
+        if clean.chars().count() >= 3
+            && clean.chars().next().is_some_and(char::is_uppercase)
+            && !NON_VOCATIVE_STARTERS.contains(&low.as_str())
+        {
             return Some(clean.to_string());
         }
     }
@@ -1138,6 +1491,47 @@ mod tests {
         assert_eq!(
             a4[2].fr_text,
             "Maintenant je dois aller porter mon témoignage!"
+        );
+    }
+
+    #[test]
+    fn extracts_generic_nominal_incise_speakers_trailing_vocatives_and_closing_guillemets() {
+        let a1 = parse_unit_atoms("— Non, arrêtez tout! aboie le commandant.", "", false);
+        assert_eq!(a1.len(), 2);
+        assert_eq!(a1[0].segment_kind, SegmentKind::Dialogue);
+        assert_eq!(a1[1].segment_kind, SegmentKind::Attribution);
+        assert_eq!(
+            a1[1].incise.as_ref().unwrap().explicit_name.as_deref(),
+            Some("Le commandant")
+        );
+        assert_eq!(
+            a1[1].incise.as_ref().unwrap().pronoun_gender,
+            GenderHint::Male
+        );
+
+        let a2 = parse_unit_atoms(
+            "— Peut-être pourrions-nous essayer, risque le petit apprenti.",
+            "",
+            false,
+        );
+        assert_eq!(
+            a2[1].incise.as_ref().unwrap().explicit_name.as_deref(),
+            Some("Le petit apprenti")
+        );
+
+        let a3 = parse_unit_atoms("« Si ça te chante, tu peux y aller, Valen.", "", false);
+        assert_eq!(a3[0].vocative_addressee.as_deref(), Some("Valen"));
+
+        let a4 = parse_unit_atoms("» Le vieux soldat a l’air surpris.", "", true);
+        assert_eq!(a4.len(), 1);
+        assert_eq!(a4[0].segment_kind, SegmentKind::Narration);
+
+        let a5 = parse_unit_atoms("» remarque Valen.", "", true);
+        assert_eq!(a5.len(), 1);
+        assert_eq!(a5[0].segment_kind, SegmentKind::Attribution);
+        assert_eq!(
+            a5[0].incise.as_ref().unwrap().explicit_name.as_deref(),
+            Some("Valen")
         );
     }
 }
