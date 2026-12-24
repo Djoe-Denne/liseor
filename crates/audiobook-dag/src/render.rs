@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+use audiobook_align::{tokenize_french_words, ProjectedWordEmphasis};
 use audiobook_prosody::{hz_to_semitones, segment_pitch_guard_metrics, AcousticEnergyHint};
 use audiobook_tts::postprocess::{
     apply_adaptive_eos_tail_decay, apply_asymmetric_cosine_fades, apply_edge_fades,
@@ -27,8 +28,9 @@ use audiobook_tts::postprocess::{
     trim_silence, trim_silence_asymmetric,
 };
 use audiobook_tts::{
-    AudioBuffer, EmotionBucket, Language, Pacing, PersonaVoiceSpec, SegmentKind, SynthesisConfig,
-    VoiceCloneEngine, VoiceDesignEngine, VoiceLibrary,
+    apply_tonic_emphases_to_clip, AudioBuffer, EmotionBucket, Language, Pacing, PersonaVoiceSpec,
+    SegmentKind, SynthesisConfig, TonicEmphasisTarget, VoiceCloneEngine, VoiceDesignEngine,
+    VoiceLibrary,
 };
 use serde::{Deserialize, Serialize};
 
@@ -706,6 +708,9 @@ pub struct SingleNarratorBlock {
     /// Auditable list of prosodic micro-pauses injected by the classic ML ensemble (`micropause_ml`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ml_micropauses: Vec<InjectedMicroPause>,
+    /// Projected source-language word elongations to apply strictly on the French tonic vowel nucleus.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub word_emphases: Vec<ProjectedWordEmphasis>,
 }
 
 fn default_arousal_level() -> u8 {
@@ -792,9 +797,33 @@ pub fn build_single_narrator_blocks_with_profile(
                     emotion_arousal_level(prev.directive.emotion, prev.directive.intensity);
                 let cur_l = emotion_arousal_level(node.directive.emotion, node.directive.intensity);
 
+                let prev_is_high_energy_shout = prev.segment_kind == SegmentKind::Dialogue
+                    && (prev.directive.emotion == EmotionBucket::Anger
+                        && prev.directive.intensity >= 0.85
+                        || prev
+                            .prosody
+                            .as_ref()
+                            .is_some_and(|p| p.f0_p90_semitones >= 12.0)
+                        || prev.speech_verb.as_deref().is_some_and(|v| {
+                            matches!(
+                                v.to_lowercase().as_str(),
+                                "aboie"
+                                    | "aboya"
+                                    | "hurle"
+                                    | "hurla"
+                                    | "crie"
+                                    | "cria"
+                                    | "rugit"
+                                    | "tonne"
+                                    | "tonna"
+                            )
+                        }));
+
                 if is_attribution_attach {
-                    // Generic Rule #2: Always weld `"Ciel!"` + `"s'écria Ogilvy,"` into one breath!
-                    false
+                    // Keep shouted/barked dialogue isolated when followed by a genuine beat
+                    // (>= 350 ms) so calm `"aboie le thane."` never drags down the shout energy!
+                    // Ordinary short dialogue+incise (`"Ciel! s'écria Ogilvy,"`) stays welded.
+                    prev_is_high_energy_shout && measured_pause_ms >= 350
                 } else if same_narration_comma {
                     // Generic Rule #2: Never split a single narration sentence mid-comma!
                     false
@@ -880,11 +909,42 @@ pub fn build_single_narrator_blocks_with_profile(
             0.0
         };
 
-        let mut text = grp
-            .iter()
-            .map(|n| sanitize_fr_for_tts(&n.fr_text))
-            .collect::<Vec<_>>()
-            .join(" ");
+        let mut text_parts = Vec::with_capacity(grp.len());
+        let mut word_emphases: Vec<ProjectedWordEmphasis> = Vec::new();
+        let mut word_offset = 0usize;
+        for n in &grp {
+            let clean_part = sanitize_fr_for_tts(&n.fr_text);
+            let part_words = tokenize_french_words(&clean_part);
+            if n.segment_kind != SegmentKind::Attribution && !n.word_emphases.is_empty() {
+                for we in &n.word_emphases {
+                    let local_idx = part_words
+                        .get(we.fr_word_index)
+                        .filter(|w| w.eq_ignore_ascii_case(&we.fr_word))
+                        .map(|_| we.fr_word_index)
+                        .or_else(|| {
+                            part_words
+                                .iter()
+                                .position(|w| w.eq_ignore_ascii_case(&we.fr_word))
+                        });
+                    if let Some(li) = local_idx {
+                        let mut shifted = we.clone();
+                        shifted.fr_word_index = word_offset + li;
+                        word_emphases.push(shifted);
+                    }
+                }
+            }
+            word_offset += part_words.len();
+            text_parts.push(clean_part);
+        }
+        let mut text = text_parts.join(" ");
+        let total_blk_words = word_offset.max(1);
+        for we in &mut word_emphases {
+            we.fr_relative_pos = if total_blk_words <= 1 {
+                0.5
+            } else {
+                we.fr_word_index as f32 / (total_blk_words - 1) as f32
+            };
+        }
 
         let has_dialogue = grp.iter().any(|n| n.segment_kind == SegmentKind::Dialogue);
         let has_attribution = grp
@@ -1056,6 +1116,7 @@ pub fn build_single_narrator_blocks_with_profile(
             character_pitch_shift_st: 0.0,
             character_pace_scale: 1.0,
             ml_micropauses: Vec::new(),
+            word_emphases,
         });
     }
 
@@ -1272,11 +1333,6 @@ pub fn resolve_cross_lingual_cast_map(
         for pnode in para_nodes {
             let weight = match pnode.segment_kind {
                 SegmentKind::Attribution => 4usize,
-                SegmentKind::Narration
-                    if (pnode.node_id as isize - node.node_id as isize).abs() <= 1 =>
-                {
-                    1usize
-                }
                 _ => 0usize,
             };
             if weight == 0 {
@@ -1313,7 +1369,7 @@ pub fn resolve_cross_lingual_cast_map(
         ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         if let Some((best_id, best_score)) = ranked.first() {
             let runner_up = ranked.get(1).map(|(_, s)| *s).unwrap_or(0);
-            if *best_score >= 3 && *best_score > runner_up {
+            if *best_score >= 4 && *best_score > runner_up {
                 resolved.insert(sid, best_id.clone());
             }
         }
@@ -1689,6 +1745,41 @@ pub fn render_single_narrator_clone_with_profile(
     profile: &ReadingProfile,
     mastering: MasteringPreset,
 ) -> Result<ChapterRenderManifest> {
+    render_single_narrator_clone_with_options(
+        blocks,
+        narrator,
+        library_base_dir,
+        engine,
+        out_dir,
+        clips_subdir,
+        out_wav_name,
+        breath_enabled,
+        use_lora_inline_tags,
+        resume,
+        profile,
+        mastering,
+        true,
+    )
+}
+
+/// Same as [`render_single_narrator_clone_with_profile`], additionally allowing explicit control
+/// over surgical TD-PSOLA French tonic-vowel elongation (`tonic_emphasis_enabled`).
+#[allow(clippy::too_many_arguments)]
+pub fn render_single_narrator_clone_with_options(
+    blocks: &[SingleNarratorBlock],
+    narrator: &PersonaVoiceSpec,
+    library_base_dir: Option<&Path>,
+    engine: &mut VoiceCloneEngine,
+    out_dir: &Path,
+    clips_subdir: &str,
+    out_wav_name: &str,
+    breath_enabled: bool,
+    use_lora_inline_tags: bool,
+    resume: bool,
+    profile: &ReadingProfile,
+    mastering: MasteringPreset,
+    tonic_emphasis_enabled: bool,
+) -> Result<ChapterRenderManifest> {
     let t_total = Instant::now();
     let clips_dir = out_dir.join(clips_subdir);
     fs::create_dir_all(&clips_dir)?;
@@ -1820,6 +1911,34 @@ pub fn render_single_narrator_clone_with_profile(
             if let Some((sr_ratio, er_ratio)) = parenthetical_aside_char_ratios(&blk.text, aside) {
                 mastered =
                     apply_parenthetical_aside_window(&mastered, sample_rate, sr_ratio, er_ratio);
+            }
+        }
+        if tonic_emphasis_enabled && !blk.word_emphases.is_empty() {
+            let targets: Vec<TonicEmphasisTarget> = blk
+                .word_emphases
+                .iter()
+                .map(|we| TonicEmphasisTarget {
+                    fr_word: we.fr_word.clone(),
+                    fr_word_index: we.fr_word_index,
+                    target_add_ms: we.target_vowel_stretch_ms,
+                })
+                .collect();
+            let (stretched, reps) =
+                apply_tonic_emphases_to_clip(&mastered, sample_rate, &blk.text, &targets, None);
+            if !reps.is_empty() {
+                mastered = stretched;
+                for rep in &reps {
+                    println!(
+                        "    [TonicStress] B{:02} '{}' (/{}/) +{:.0}ms ({} periods @ {:.0}Hz, t={}ms)",
+                        blk.block_id,
+                        rep.word,
+                        rep.grapheme,
+                        rep.added_ms,
+                        rep.periods_inserted,
+                        rep.pitch_hz,
+                        rep.nucleus_center_ms
+                    );
+                }
             }
         }
         apply_asymmetric_cosine_fades(&mut mastered, sample_rate, 22, 0);
@@ -2386,6 +2505,7 @@ mod tests {
             character_pitch_shift_st: 0.0,
             character_pace_scale: 1.0,
             ml_micropauses: Vec::new(),
+            word_emphases: Vec::new(),
         };
 
         // Ch1 case: single 0.83x sentence flanked by 0.90x and 0.96x -> stays 1.00x (no wobble!)
@@ -2527,6 +2647,7 @@ mod tests {
             audio_voice_cluster: None,
             narrator_voice_similarity: None,
             prosody: None,
+            word_emphases: Vec::new(),
             directive: DeliveryDirective {
                 segment_kind: kind,
                 emotion,
@@ -2766,6 +2887,7 @@ mod tests {
             character_pitch_shift_st: 0.0,
             character_pace_scale: 1.0,
             ml_micropauses: Vec::new(),
+            word_emphases: Vec::new(),
         };
 
         let mut blocks = vec![
@@ -2848,6 +2970,7 @@ mod tests {
             audio_voice_cluster: None,
             narrator_voice_similarity: None,
             prosody: None,
+            word_emphases: Vec::new(),
             directive: DeliveryDirective::new(EmotionBucket::Neutral).with_segment_kind(kind),
             rhetorical_stance: None,
             arbitration: None,
@@ -2903,5 +3026,133 @@ mod tests {
         assert_eq!(attached, 1);
         assert_eq!(blocks[0].character_pitch_shift_st, 2.5);
         assert_eq!(blocks[0].character_pace_scale, 1.06);
+    }
+
+    #[test]
+    fn splits_high_energy_shout_from_calm_incise_and_propagates_word_emphases() {
+        use crate::schema::{AttributionSource, DagCoverageStats};
+        use audiobook_tts::DeliveryDirective;
+
+        let mk_node = |id: usize,
+                       kind: SegmentKind,
+                       fr: &str,
+                       emo: EmotionBucket,
+                       intensity: f32,
+                       verb: Option<&str>,
+                       pause_ms: u32,
+                       emph: Vec<ProjectedWordEmphasis>| DeliveryNode {
+            node_id: id,
+            paragraph_id: 0,
+            source_unit_index: id,
+            fr_text: fr.to_string(),
+            en_text: fr.to_string(),
+            segment_kind: kind,
+            speaker_id: if kind == SegmentKind::Dialogue {
+                "captain".into()
+            } else {
+                "narrator".into()
+            },
+            addressee_id: None,
+            attribution_source: AttributionSource::ExplicitIncise,
+            attribution_confidence: 1.0,
+            speech_verb: verb.map(str::to_string),
+            audio_voice_cluster: None,
+            narrator_voice_similarity: None,
+            prosody: None,
+            word_emphases: emph,
+            directive: DeliveryDirective::new(emo)
+                .with_segment_kind(kind)
+                .with_intensity(intensity),
+            rhetorical_stance: None,
+            arbitration: None,
+            pause_before_ms: pause_ms,
+            pause_after_ms: 0,
+            needs_llm_escalation: false,
+            escalation_reasons: Vec::new(),
+        };
+
+        let emph = ProjectedWordEmphasis {
+            source_word: "VAST".into(),
+            fr_word: "vaste".into(),
+            fr_word_index: 3,
+            fr_relative_pos: 1.0,
+            source_elongation_ratio: 1.80,
+            source_z_duration: 2.2,
+            alignment_confidence: 0.95,
+            target_vowel_stretch_ms: 58,
+        };
+        let dag = ChapterDag {
+            scenes: Vec::new(),
+            paragraphs: Vec::new(),
+            characters: Vec::new(),
+            audio_clusters: Vec::new(),
+            nodes: vec![
+                mk_node(
+                    0,
+                    SegmentKind::Narration,
+                    "Une salle très vaste.",
+                    EmotionBucket::Neutral,
+                    0.45,
+                    None,
+                    200,
+                    vec![emph],
+                ),
+                mk_node(
+                    1,
+                    SegmentKind::Dialogue,
+                    "Non, arrêtez tout !",
+                    EmotionBucket::Anger,
+                    0.92,
+                    Some("aboie"),
+                    600,
+                    Vec::new(),
+                ),
+                mk_node(
+                    2,
+                    SegmentKind::Attribution,
+                    "aboie le capitaine.",
+                    EmotionBucket::Neutral,
+                    0.35,
+                    Some("aboie"),
+                    500,
+                    Vec::new(),
+                ),
+            ],
+            edges: Vec::new(),
+            stats: DagCoverageStats {
+                total_nodes: 3,
+                narration_nodes: 1,
+                dialogue_nodes: 1,
+                attribution_nodes: 1,
+                internal_monologue_nodes: 0,
+                free_indirect_nodes: 0,
+                characters_discovered: 1,
+                dialogue_attributed_without_llm: 1,
+                dialogue_attribution_pct: 100.0,
+                total_resolved_without_llm: 3,
+                total_resolved_without_llm_pct: 100.0,
+                llm_escalation_count: 0,
+                llm_escalation_pct: 0.0,
+                audio_clusters_found: 0,
+                text_audio_conflicts: 0,
+            },
+        };
+
+        let blocks = build_single_narrator_blocks_with_profile(
+            &dag,
+            None,
+            None,
+            &ReadingProfile::from_style(ReadingStyle::Theatrical),
+        );
+        assert_eq!(
+            blocks.len(),
+            3,
+            "high-energy shout followed by >=350ms pause must split from calm attribution incise"
+        );
+        assert_eq!(blocks[0].word_emphases.len(), 1);
+        assert_eq!(blocks[0].word_emphases[0].fr_word, "vaste");
+        assert_eq!(blocks[1].emotion, EmotionBucket::Anger);
+        assert!(!blocks[1].has_attribution);
+        assert_eq!(blocks[2].emotion, EmotionBucket::Neutral);
     }
 }

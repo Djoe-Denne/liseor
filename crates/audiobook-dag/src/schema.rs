@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use audiobook_align::ProjectedWordEmphasis;
 use audiobook_prosody::ProsodicSpanSummary;
 use audiobook_tts::{DeliveryDirective, SegmentKind};
 use serde::{Deserialize, Serialize};
@@ -158,6 +159,9 @@ pub struct DeliveryNode {
     pub narrator_voice_similarity: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prosody: Option<ProsodicSpanSummary>,
+    /// Source-language word elongations projected onto this node's French words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub word_emphases: Vec<ProjectedWordEmphasis>,
     pub directive: DeliveryDirective,
     /// Optional Layer 4 local rhetorical stance (analytical, ironic, sarcastic, hesitant, etc.).
     #[serde(default, skip_serializing_if = "Option::is_none")]

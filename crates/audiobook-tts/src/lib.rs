@@ -16,6 +16,7 @@
 pub mod custom_voice;
 pub mod emotion;
 pub mod postprocess;
+pub mod tonic_stress;
 pub mod voice_clone;
 pub mod voice_design;
 pub mod voice_registry;
@@ -31,6 +32,10 @@ use serde::{Deserialize, Serialize};
 pub use custom_voice::{CustomVoiceEngine, DEFAULT_CUSTOM_VOICE_MODEL_ID};
 pub use emotion::{DeliveryDirective, EmotionBucket, Pacing, SegmentKind};
 pub use postprocess::{stitch_clauses, StitchedClause};
+pub use tonic_stress::{
+    apply_tonic_emphases_to_clip, elongate_tonic_vowel_td_psola, find_french_tonic_vowel,
+    FrenchTonicVowel, TonicEmphasisTarget, TonicStretchReport,
+};
 pub use voice_clone::{VoiceCloneEngine, DEFAULT_VOICE_CLONE_MODEL_ID};
 pub use voice_design::{VoiceDesignEngine, DEFAULT_VOICE_DESIGN_MODEL_ID};
 pub use voice_registry::{CustomSpeakerId, PersonaVoiceSpec, VoiceAnchorClip, VoiceLibrary};

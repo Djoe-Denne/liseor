@@ -22,8 +22,8 @@ pub use dsp::{
 };
 pub use schema::{
     AcousticEnergyHint, AcousticPacingHint, AcousticShiftKind, AlignedTranscript, AlignedWord,
-    ChangePoint, ChapterBaseline, ChapterProsodyReport, ProsodicSpanSummary, SerEmotionLabel,
-    SerEmotionScores, TextSpan, WordProsody,
+    ChangePoint, ChapterBaseline, ChapterProsodyReport, EmphasizedWord, ProsodicSpanSummary,
+    SerEmotionLabel, SerEmotionScores, TextSpan, WordProsody,
 };
 #[cfg(feature = "ser-onnx")]
 pub use ser::Emotion2VecClassifier;
@@ -63,6 +63,311 @@ pub fn load_aligned_transcript(path: &Path) -> Result<AlignedTranscript> {
         .with_context(|| format!("Failed to parse alignment JSON {}", path.display()))
 }
 
+/// Acoustically refine forced-aligned word boundaries against the actual 10 ms frame RMS
+/// envelope to remove leading and trailing silence bleeding (such as CTC blank-expansion or
+/// Whisper pre-pause drift) while preserving onset plosives (`20 ms`) and release fricatives (`30 ms`).
+pub fn tighten_aligned_words(
+    samples: &[f32],
+    sample_rate: u32,
+    aligned_words: &[AlignedWord],
+) -> Vec<AlignedWord> {
+    if aligned_words.is_empty() || samples.is_empty() || sample_rate == 0 {
+        return aligned_words.to_vec();
+    }
+
+    // Estimate chapter active speech level to derive an adaptive noise/silence floor.
+    let mut active_word_rms = Vec::with_capacity(aligned_words.len());
+    for w in aligned_words {
+        let s0 = ms_to_sample(w.start_ms, sample_rate).min(samples.len());
+        let s1 = ms_to_sample(w.end_ms, sample_rate).clamp(s0, samples.len());
+        if s1 > s0 + 16 {
+            let db = rms_db(&samples[s0..s1]);
+            if db > -65.0 {
+                active_word_rms.push(db);
+            }
+        }
+    }
+    if active_word_rms.is_empty() {
+        return aligned_words.to_vec();
+    }
+    let med_rms = median_f32(&active_word_rms);
+    let speech_floor_db = (med_rms - 22.0).clamp(-46.0, -34.0);
+
+    let win_len = ((sample_rate as usize) * 20 / 1000).max(32);
+    let hop_len = ((sample_rate as usize) * 10 / 1000).max(16);
+    let total_ms = ((samples.len() as u64) * 1000) / (sample_rate as u64);
+
+    let mut refined = aligned_words.to_vec();
+    for i in 0..refined.len() {
+        let orig_start = refined[i].start_ms.min(total_ms);
+        let orig_end = refined[i].end_ms.clamp(orig_start, total_ms);
+        if orig_end.saturating_sub(orig_start) <= 50 {
+            continue;
+        }
+        let s0 = ms_to_sample(orig_start, sample_rate).min(samples.len());
+        let s1 = ms_to_sample(orig_end, sample_rate).clamp(s0, samples.len());
+        if s1.saturating_sub(s0) < win_len {
+            continue;
+        }
+
+        let seg = &samples[s0..s1];
+        let mut first_active: Option<usize> = None;
+        let mut last_active: Option<usize> = None;
+        let mut frame_idx = 0usize;
+        let mut pos = 0usize;
+        while pos + win_len <= seg.len() {
+            let db = rms_db(&seg[pos..pos + win_len]);
+            if db > speech_floor_db {
+                if first_active.is_none() {
+                    first_active = Some(frame_idx);
+                }
+                last_active = Some(frame_idx);
+            }
+            pos += hop_len;
+            frame_idx += 1;
+        }
+
+        let (Some(fa), Some(la)) = (first_active, last_active) else {
+            continue;
+        };
+        let n_frames = frame_idx.max(1);
+        let lead_sil_ms = (fa as u64) * 10;
+        let tail_sil_ms = ((n_frames - 1).saturating_sub(la) as u64) * 10;
+
+        let mut new_start = if lead_sil_ms >= 30 {
+            orig_start + lead_sil_ms.saturating_sub(20)
+        } else {
+            orig_start
+        };
+        let mut new_end = if tail_sil_ms >= 40 {
+            orig_end.saturating_sub(tail_sil_ms.saturating_sub(30))
+        } else {
+            orig_end
+        };
+
+        // Keep at least 40 ms and preserve monotonic non-overlapping order.
+        if new_end < new_start + 40 {
+            let mid = (new_start + new_end) / 2;
+            new_start = mid.saturating_sub(20).max(orig_start);
+            new_end = (new_start + 40).min(orig_end);
+        }
+        if i > 0 && new_start < refined[i - 1].end_ms {
+            new_start = refined[i - 1].end_ms;
+            if new_end < new_start {
+                new_end = new_start;
+            }
+        }
+        refined[i].start_ms = new_start;
+        refined[i].end_ms = new_end;
+    }
+
+    refined
+}
+
+/// Language-aware phonological weight approximating spoken phoneme count for English and French
+/// words (accounts for silent trailing `-e`/`-es`/`-ent`, common digraphs/trigraphs, and doubled
+/// consonants so expected word duration is not skewed by orthographic silent letters).
+pub fn phonological_weight(word: &str) -> f32 {
+    let mut letters: Vec<char> = word
+        .chars()
+        .filter(|c| c.is_alphabetic())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    if letters.is_empty() {
+        return 1.0;
+    }
+    // Strip common silent plural/mute-e endings on polysyllabic words
+    if letters.len() >= 4 {
+        let len = letters.len();
+        if letters[len - 1] == 's' && letters[len - 2] == 'e' && !is_vowel_ch(letters[len - 3]) {
+            letters.truncate(len - 2);
+        } else if letters[len - 1] == 'e' && !is_vowel_ch(letters[len - 2]) {
+            letters.truncate(len - 1);
+        } else if len >= 6
+            && letters[len - 3..] == ['e', 'n', 't']
+            && letters[len - 4] != 'm'
+            && letters[len - 4] != 'i'
+            && letters[len - 4] != 's'
+        {
+            letters.truncate(len - 3);
+        }
+    }
+
+    let n = letters.len();
+    let mut weight = 0.0f32;
+    let mut i = 0usize;
+    while i < n {
+        if i + 2 < n {
+            let tri = [letters[i], letters[i + 1], letters[i + 2]];
+            if matches!(
+                tri,
+                ['e', 'a', 'u']
+                    | ['o', 'i', 'n']
+                    | ['a', 'i', 'n']
+                    | ['e', 'i', 'n']
+                    | ['g', 'h', 't']
+                    | ['s', 'c', 'h']
+                    | ['t', 'c', 'h']
+                    | ['o', 'u', 'g']
+            ) {
+                weight += 1.2;
+                i += 3;
+                continue;
+            }
+        }
+        if i + 1 < n {
+            let a = letters[i];
+            let b = letters[i + 1];
+            if a == b && !is_vowel_ch(a) {
+                weight += 1.0;
+                i += 2;
+                continue;
+            }
+            if matches!(
+                (a, b),
+                ('c', 'h')
+                    | ('s', 'h')
+                    | ('t', 'h')
+                    | ('p', 'h')
+                    | ('q', 'u')
+                    | ('g', 'n')
+                    | ('k', 'n')
+                    | ('w', 'r')
+                    | ('w', 'h')
+                    | ('c', 'k')
+                    | ('g', 'h')
+                    | ('n', 'g')
+                    | ('o', 'u')
+                    | ('a', 'u')
+                    | ('a', 'i')
+                    | ('e', 'i')
+                    | ('e', 'u')
+                    | ('o', 'i')
+                    | ('o', 'e')
+                    | ('e', 'a')
+                    | ('e', 'e')
+                    | ('o', 'o')
+                    | ('a', 'n')
+                    | ('e', 'n')
+                    | ('i', 'n')
+                    | ('o', 'n')
+                    | ('u', 'n')
+            ) {
+                weight += 1.0;
+                i += 2;
+                continue;
+            }
+        }
+        weight += 1.0;
+        i += 1;
+    }
+
+    weight.max(1.0)
+}
+
+fn is_vowel_ch(c: char) -> bool {
+    matches!(
+        c,
+        'a' | 'e'
+            | 'i'
+            | 'o'
+            | 'u'
+            | 'y'
+            | 'à'
+            | 'â'
+            | 'ä'
+            | 'é'
+            | 'è'
+            | 'ê'
+            | 'ë'
+            | 'î'
+            | 'ï'
+            | 'ô'
+            | 'ö'
+            | 'ù'
+            | 'û'
+            | 'ü'
+            | 'œ'
+            | 'æ'
+    )
+}
+
+fn is_emphasis_stopword(word: &str) -> bool {
+    let clean: String = word
+        .chars()
+        .filter(|c| c.is_alphabetic())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    matches!(
+        clean.as_str(),
+        // English high-frequency function words
+        "the"
+            | "and"
+            | "that"
+            | "with"
+            | "from"
+            | "this"
+            | "they"
+            | "them"
+            | "their"
+            | "there"
+            | "then"
+            | "than"
+            | "what"
+            | "when"
+            | "where"
+            | "which"
+            | "while"
+            | "were"
+            | "been"
+            | "have"
+            | "into"
+            | "onto"
+            | "over"
+            | "under"
+            | "about"
+            | "would"
+            | "could"
+            | "should"
+            | "will"
+            | "just"
+            | "some"
+            | "said"
+            | "chapter"
+            // French high-frequency function words
+            | "pour"
+            | "dans"
+            | "avec"
+            | "sans"
+            | "mais"
+            | "comme"
+            | "alors"
+            | "cette"
+            | "leurs"
+            | "notre"
+            | "votre"
+            | "nous"
+            | "vous"
+            | "elles"
+            | "sont"
+            | "était"
+            | "avait"
+            | "fait"
+            | "tout"
+            | "tous"
+            | "plus"
+            | "très"
+            | "aussi"
+            | "donc"
+            | "chez"
+            | "vers"
+            | "entre"
+            | "après"
+            | "avant"
+            | "chapitre"
+    )
+}
+
 /// Analyze an entire chapter's audio against its word-level forced alignment.
 pub fn analyze_chapter(
     samples: &[f32],
@@ -98,6 +403,9 @@ pub fn analyze_chapter(
             change_points: Vec::new(),
         };
     }
+
+    let tightened = tighten_aligned_words(samples, sample_rate, aligned_words);
+    let aligned_words = tightened.as_slice();
 
     let n = aligned_words.len();
     let mut raw_rms = Vec::with_capacity(n);
@@ -223,6 +531,10 @@ pub fn analyze_chapter(
             z_rate,
             z_tilt,
             hnr_db: raw_hnr[i],
+            active_duration_ms: w.end_ms.saturating_sub(w.start_ms),
+            expected_duration_ms: 0,
+            elongation_ratio: 1.0,
+            z_duration: 0.0,
         });
     }
 
@@ -282,6 +594,49 @@ pub fn ensure_rhythm_baseline(report: &mut ChapterProsodyReport) {
         let speech_frac =
             (total_speech_ms as f32 / report.baseline.total_duration_ms as f32).clamp(0.0, 1.0);
         report.baseline.global_pause_ratio = 1.0 - speech_frac;
+    }
+
+    // Populate per-word phonological expected duration, elongation ratio, and robust log-duration
+    // z-score across the chapter (automatically adjusts for natural phrase-final lengthening).
+    let mut weight_rates: Vec<f32> = Vec::with_capacity(report.words.len());
+    for w in &mut report.words {
+        if w.active_duration_ms == 0 {
+            w.active_duration_ms = w.duration_ms;
+        }
+        let wt = phonological_weight(&w.word);
+        if wt >= 2.5 && w.active_duration_ms >= 80 && w.pause_after_ms < 220 {
+            weight_rates.push(wt / (w.active_duration_ms as f32 / 1000.0));
+        }
+    }
+    let med_weight_rate = if weight_rates.is_empty() {
+        report.baseline.median_art_cps.max(8.0) * 0.85
+    } else {
+        median_f32(&weight_rates).clamp(5.0, 30.0)
+    };
+
+    let mut content_log_ratios: Vec<f32> = Vec::with_capacity(report.words.len());
+    for w in &mut report.words {
+        let wt = phonological_weight(&w.word);
+        let pre_pausal_factor = if w.pause_after_ms >= 220 { 1.18 } else { 1.0 };
+        let exp_ms = ((wt / med_weight_rate) * 1000.0 * pre_pausal_factor)
+            .round()
+            .clamp(50.0, 2_000.0) as u64;
+        let ratio = (w.active_duration_ms as f32 / exp_ms.max(1) as f32).clamp(0.2, 6.0);
+        w.expected_duration_ms = exp_ms;
+        w.elongation_ratio = ratio;
+        if wt >= 2.5 && !is_emphasis_stopword(&w.word) && w.active_duration_ms >= 80 {
+            content_log_ratios.push(ratio.ln());
+        }
+    }
+    let med_log = if content_log_ratios.is_empty() {
+        0.0
+    } else {
+        median_f32(&content_log_ratios)
+    };
+    let mad_log = robust_mad_f32(&content_log_ratios, med_log, 0.18);
+    for w in &mut report.words {
+        let lr = w.elongation_ratio.max(0.1).ln();
+        w.z_duration = ((lr - med_log) / mad_log).clamp(-6.0, 6.0);
     }
 }
 
@@ -452,6 +807,52 @@ pub fn summarize_word_span(
         _ => 0.0,
     };
 
+    // Detect expressively elongated content words inside this span (capped at top 2 by z_duration).
+    let span_len = slice.len().max(1);
+    let min_active_rms = report.baseline.median_rms_db - 18.0;
+    let mut emphasized_words: Vec<EmphasizedWord> = slice
+        .iter()
+        .enumerate()
+        .filter_map(|(rel_idx, w)| {
+            let wt = phonological_weight(&w.word);
+            let active_ms = if w.active_duration_ms > 0 {
+                w.active_duration_ms
+            } else {
+                w.duration_ms
+            };
+            if wt < 2.8
+                || is_emphasis_stopword(&w.word)
+                || active_ms < 350
+                || w.elongation_ratio < 1.45
+                || w.z_duration < 1.45
+                || w.rms_db < min_active_rms
+            {
+                return None;
+            }
+            let relative_pos = if span_len <= 1 {
+                0.5
+            } else {
+                rel_idx as f32 / (span_len - 1) as f32
+            };
+            Some(EmphasizedWord {
+                word_index: w.word_index,
+                word: w.word.clone(),
+                relative_pos,
+                active_duration_ms: active_ms,
+                expected_duration_ms: w.expected_duration_ms,
+                elongation_ratio: w.elongation_ratio,
+                z_duration: w.z_duration,
+                z_rms: w.z_rms,
+                f0_semitones: w.f0_semitones,
+            })
+        })
+        .collect();
+    if emphasized_words.len() > 2 {
+        emphasized_words.sort_by(|a, b| b.z_duration.total_cmp(&a.z_duration));
+        emphasized_words.truncate(2);
+        emphasized_words.sort_by_key(|e| e.word_index);
+    }
+
     Some(ProsodicSpanSummary {
         start_word,
         end_word_exclusive: end,
@@ -491,6 +892,7 @@ pub fn summarize_word_span(
         hnr_db,
         f0_iqr_semitones,
         ser_emotion: None,
+        emphasized_words,
     })
 }
 
@@ -731,5 +1133,81 @@ mod tests {
         assert!(crash_span.art_rate_ratio > calm_span.art_rate_ratio * 1.5);
         assert!(crash_span.f0_p90_semitones > calm_span.f0_p90_semitones + 4.0);
         assert!(report.baseline.median_art_cps > 5.0);
+    }
+
+    #[test]
+    fn tighten_aligned_words_strips_silence_bleed_and_detects_real_elongation() {
+        let sr = 16_000u32;
+        let mut audio = vec![0.0f32; sr as usize * 6];
+        let mut add_tone = |start_ms: u64, dur_ms: u64| {
+            let s0 = ms_to_sample(start_ms, sr);
+            let s1 = ms_to_sample(start_ms + dur_ms, sr).min(audio.len());
+            for (k, slot) in audio[s0..s1].iter_mut().enumerate() {
+                *slot = 0.25 * (2.0 * std::f32::consts::PI * 140.0 * k as f32 / sr as f32).sin();
+            }
+        };
+
+        // Six ordinary 4-5 letter words (~240ms speech each), one fake bleed word (240ms speech + 560ms silence),
+        // and one genuinely elongated word ("VAST" = 620ms of real speech).
+        let mut words = Vec::new();
+        let mut t = 100u64;
+        for (idx, w) in ["stone", "table", "light", "blade", "crown", "field"]
+            .iter()
+            .enumerate()
+        {
+            add_tone(t, 240);
+            let end = if idx == 2 { t + 800 } else { t + 240 }; // "light" has +560ms dead silence bleed!
+            words.push(AlignedWord {
+                word: (*w).to_string(),
+                start_ms: t,
+                end_ms: end,
+                confidence: 0.95,
+                source_span: None,
+            });
+            t = end + 80;
+        }
+        // Truly elongated word ("vast" = 620ms actual speech!)
+        add_tone(t, 620);
+        words.push(AlignedWord {
+            word: "vast".to_string(),
+            start_ms: t,
+            end_ms: t + 620,
+            confidence: 0.95,
+            source_span: None,
+        });
+        t += 680;
+        add_tone(t, 240);
+        words.push(AlignedWord {
+            word: "chamber".to_string(),
+            start_ms: t,
+            end_ms: t + 240,
+            confidence: 0.95,
+            source_span: None,
+        });
+
+        let report = analyze_chapter(&audio, sr, &words, ProsodyConfig::default());
+        // Word 2 ("light") must have its +560ms trailing silence bleed removed and restored to pause_after_ms!
+        assert!(
+            report.words[2].active_duration_ms <= 300,
+            "bled silence on 'light' must be stripped, got {}ms",
+            report.words[2].active_duration_ms
+        );
+        assert!(
+            report.words[2].pause_after_ms >= 500,
+            "stripped silence must become pause_after_ms, got {}ms",
+            report.words[2].pause_after_ms
+        );
+
+        let span = summarize_word_span(&report, 0, report.words.len()).unwrap();
+        assert!(
+            span.emphasized_words.iter().any(|e| e.word == "vast"),
+            "genuinely elongated 'vast' must be flagged in emphasized_words: {:?}",
+            span.emphasized_words
+        );
+        assert!(
+            !span.emphasized_words.iter().any(|e| e.word == "light"),
+            "silence-bled 'light' must NOT trigger false elongation: {:?}",
+            span.emphasized_words
+        );
     }
 }

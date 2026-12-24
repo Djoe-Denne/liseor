@@ -24,7 +24,7 @@ pub mod voice_cluster;
 use std::collections::BTreeMap;
 
 use anyhow::Result;
-use audiobook_align::TripleAlignmentReport;
+use audiobook_align::{tokenize_french_words, ProjectedWordEmphasis, TripleAlignmentReport};
 use audiobook_tts::SegmentKind;
 
 pub use crate::arbitrate::{
@@ -58,8 +58,8 @@ use crate::reconcile::{check_audio_cluster_consistency, reconcile_node};
 pub use crate::render::{
     apply_mastering_preset, build_single_narrator_blocks,
     build_single_narrator_blocks_with_profile, render_single_narrator_clone,
-    render_single_narrator_clone_with_profile, AnchorProfileRule, MasteringPreset, ReadingProfile,
-    ReadingStyle,
+    render_single_narrator_clone_with_options, render_single_narrator_clone_with_profile,
+    AnchorProfileRule, MasteringPreset, ReadingProfile, ReadingStyle,
 };
 pub use crate::schema::{
     AttributionSource, AudioVoiceCluster, ChapterDag, CharacterEntity, DagCoverageStats, DagEdge,
@@ -237,6 +237,29 @@ pub fn build_chapter_dag(
             let (pause_before_ms, pause_after_ms) =
                 compute_pauses(unit.prosody.as_ref(), a_idx, atom_count, atom.segment_kind);
 
+            let atom_emphases: Vec<ProjectedWordEmphasis> =
+                if unit.word_emphases.is_empty() || atom.segment_kind == SegmentKind::Attribution {
+                    Vec::new()
+                } else {
+                    let atom_words = tokenize_french_words(&atom.fr_text);
+                    unit.word_emphases
+                        .iter()
+                        .filter_map(|we| {
+                            let idx = atom_words
+                                .iter()
+                                .position(|w| w.eq_ignore_ascii_case(&we.fr_word))?;
+                            let mut reindexed = we.clone();
+                            reindexed.fr_word_index = idx;
+                            reindexed.fr_relative_pos = if atom_words.len() <= 1 {
+                                0.5
+                            } else {
+                                idx as f32 / (atom_words.len() - 1) as f32
+                            };
+                            Some(reindexed)
+                        })
+                        .collect()
+                };
+
             nodes.push(DeliveryNode {
                 node_id,
                 paragraph_id: para_id,
@@ -252,6 +275,7 @@ pub fn build_chapter_dag(
                 audio_voice_cluster: None,
                 narrator_voice_similarity: None,
                 prosody: unit.prosody.clone(),
+                word_emphases: atom_emphases,
                 directive,
                 rhetorical_stance: None,
                 arbitration: None,
@@ -522,6 +546,7 @@ pub fn build_fr_only_chapter_dag(
                 en_span: None,
                 fr_span: None,
                 prosody: None,
+                word_emphases: Vec::new(),
             });
             unit_index += 1;
         }
@@ -756,6 +781,7 @@ mod tests {
             en_span: None,
             fr_span: None,
             prosody: None,
+            word_emphases: Vec::new(),
         }
     }
 

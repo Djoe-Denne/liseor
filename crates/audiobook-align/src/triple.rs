@@ -9,7 +9,9 @@ use audiobook_prosody::{summarize_word_span, ChapterProsodyReport, ProsodicSpanS
 use serde::{Deserialize, Serialize};
 
 use crate::dp::BitextBead;
+use crate::embedder::MultilingualEmbedder;
 use crate::segment::{split_french_at_relative_pos, TextSentence};
+use crate::word_align::{project_word_emphases, ProjectedWordEmphasis};
 
 /// One projected French delivery unit enriched with its aligned English source text,
 /// exact English audiobook time window, and acoustic prosody summary.
@@ -29,6 +31,9 @@ pub struct ProjectedUnit {
     pub fr_span: Option<TextSpan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prosody: Option<ProsodicSpanSummary>,
+    /// Expressively elongated source-language words projected onto target French words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub word_emphases: Vec<ProjectedWordEmphasis>,
 }
 
 /// Complete triple-source alignment report for one chapter.
@@ -87,6 +92,7 @@ pub fn project_bitext_only(
                 en_span,
                 fr_span,
                 prosody: None,
+                word_emphases: Vec::new(),
             }
         })
         .collect();
@@ -112,6 +118,27 @@ pub fn project_triple_source(
     fr_sentences: &[TextSentence],
     beads: &[BitextBead],
     prosody: &ChapterProsodyReport,
+) -> TripleAlignmentReport {
+    project_triple_source_with_embedder(
+        en_source_text,
+        en_sentences,
+        fr_sentences,
+        beads,
+        prosody,
+        None,
+    )
+}
+
+/// Same as [`project_triple_source`], additionally using an optional [`MultilingualEmbedder`]
+/// (`LaBSE` / `XLM-RoBERTa`) to project expressively elongated non-cognate source words onto their
+/// target French words.
+pub fn project_triple_source_with_embedder(
+    en_source_text: &str,
+    en_sentences: &[TextSentence],
+    fr_sentences: &[TextSentence],
+    beads: &[BitextBead],
+    prosody: &ChapterProsodyReport,
+    embedder: Option<&MultilingualEmbedder>,
 ) -> TripleAlignmentReport {
     let mut units = Vec::with_capacity(beads.len() + prosody.change_points.len());
     let mut changepoint_splits = 0usize;
@@ -164,6 +191,15 @@ pub fn project_triple_source(
                     let right_sum = summarize_word_span(prosody, cp_word, w1);
                     changepoint_splits += 1;
 
+                    let left_emph = left_sum
+                        .as_ref()
+                        .map(|s| project_word_emphases(&fr_left, &s.emphasized_words, embedder))
+                        .unwrap_or_default();
+                    let right_emph = right_sum
+                        .as_ref()
+                        .map(|s| project_word_emphases(&fr_right, &s.emphasized_words, embedder))
+                        .unwrap_or_default();
+
                     units.push(ProjectedUnit {
                         unit_index: units.len(),
                         bead_index: bead.bead_index,
@@ -176,6 +212,7 @@ pub fn project_triple_source(
                         en_span,
                         fr_span,
                         prosody: left_sum,
+                        word_emphases: left_emph,
                     });
                     units.push(ProjectedUnit {
                         unit_index: units.len(),
@@ -189,11 +226,17 @@ pub fn project_triple_source(
                         en_span,
                         fr_span,
                         prosody: right_sum,
+                        word_emphases: right_emph,
                     });
                     continue;
                 }
             }
         }
+
+        let unit_emph = summary
+            .as_ref()
+            .map(|s| project_word_emphases(&bead.fr_text, &s.emphasized_words, embedder))
+            .unwrap_or_default();
 
         units.push(ProjectedUnit {
             unit_index: units.len(),
@@ -207,6 +250,7 @@ pub fn project_triple_source(
             en_span,
             fr_span,
             prosody: summary,
+            word_emphases: unit_emph,
         });
     }
 

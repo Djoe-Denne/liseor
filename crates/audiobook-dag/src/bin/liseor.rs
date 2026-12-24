@@ -20,8 +20,8 @@ use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use audiobook_align::{
-    align_bitext, project_triple_source, segment_sentences, AlignConfig, MultilingualEmbedder,
-    SpanEmbeddingBank, TripleAlignmentReport,
+    align_bitext, project_triple_source_with_embedder, project_word_emphases, segment_sentences,
+    AlignConfig, MultilingualEmbedder, SpanEmbeddingBank, TripleAlignmentReport,
 };
 use audiobook_dag::anchor_qc::{calibrate_anchor_dir, validate_anchor_dir, AnchorValidation};
 use audiobook_dag::book::{
@@ -39,7 +39,7 @@ use audiobook_dag::modern_qa::ModernBookNlpQa;
 use audiobook_dag::reconcile::{smooth_dag_emotions, SmoothingConfig};
 use audiobook_dag::render::{
     apply_glossary_to_blocks, apply_ml_micropauses_to_blocks, attach_cast_vocal_cues_with_dag,
-    build_single_narrator_blocks_with_profile, render_single_narrator_clone_with_profile,
+    build_single_narrator_blocks_with_profile, render_single_narrator_clone_with_options,
     MasteringPreset, ReadingProfile, ReadingStyle,
 };
 use audiobook_dag::{
@@ -426,6 +426,10 @@ struct RenderCmd {
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     ml_micropauses: bool,
 
+    /// Enable surgical TD-PSOLA elongation strictly on French tonic vowel nuclei for emphasized words.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    tonic_emphasis: bool,
+
     /// Enable synthetic inhalation breaths on large rising shocks (default `false`).
     #[arg(long, default_value_t = false)]
     breath: bool,
@@ -585,6 +589,10 @@ struct ChapterCmd {
     /// Enable embedded Pure-Rust Classic ML French micro-pauses (default `true`).
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     ml_micropauses: bool,
+
+    /// Enable surgical TD-PSOLA elongation on French tonic vowel nuclei for emphasized words.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    tonic_emphasis: bool,
 
     #[arg(long, default_value_t = false)]
     breath: bool,
@@ -864,19 +872,27 @@ fn refresh_dag_prosody(dag: &mut ChapterDag, prosody_path: &Path) -> Result<()> 
     let mut report: ChapterProsodyReport = serde_json::from_str(&raw)?;
     ensure_rhythm_baseline(&mut report);
     let mut refreshed = 0usize;
+    let mut emph_refreshed = 0usize;
     for node in &mut dag.nodes {
         if let Some(ref old_p) = node.prosody {
             if let Some(mut new_p) =
                 summarize_word_span(&report, old_p.start_word, old_p.end_word_exclusive)
             {
                 new_p.ser_emotion = old_p.ser_emotion;
+                if node.word_emphases.is_empty() && !new_p.emphasized_words.is_empty() {
+                    node.word_emphases =
+                        project_word_emphases(&node.fr_text, &new_p.emphasized_words, None);
+                    if !node.word_emphases.is_empty() {
+                        emph_refreshed += 1;
+                    }
+                }
                 node.prosody = Some(new_p);
                 refreshed += 1;
             }
         }
     }
     println!(
-        "Refreshed EN rhythm prosody on {refreshed}/{} nodes (EN median_art_cps={:.2}, pause={:.1}%)",
+        "Refreshed EN rhythm prosody on {refreshed}/{} nodes (EN median_art_cps={:.2}, pause={:.1}%, word_emphases={emph_refreshed})",
         dag.nodes.len(),
         report.baseline.median_art_cps,
         report.baseline.global_pause_ratio * 100.0
@@ -1060,9 +1076,15 @@ fn run_align(cmd: &AlignCmd) -> Result<()> {
         &fr_bank,
         AlignConfig::default(),
     );
+    let report = project_triple_source_with_embedder(
+        &en_text,
+        &en_sents,
+        &fr_sents,
+        &beads,
+        &prosody,
+        Some(&embedder),
+    );
     drop(embedder);
-
-    let report = project_triple_source(&en_text, &en_sents, &fr_sents, &beads, &prosody);
     if let Some(parent) = cmd.out_triple.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1461,7 +1483,7 @@ fn run_render(cmd: &RenderCmd) -> Result<()> {
             &cmd.device,
             quantize,
         )?;
-        let manifest = render_single_narrator_clone_with_profile(
+        let manifest = render_single_narrator_clone_with_options(
             &blocks,
             &narrator,
             None,
@@ -1474,6 +1496,7 @@ fn run_render(cmd: &RenderCmd) -> Result<()> {
             cmd.resume,
             &profile,
             mastering_preset,
+            cmd.tonic_emphasis,
         )?;
         drop(engine);
         println!(
@@ -1633,6 +1656,7 @@ fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
             cloud_out_wav: format!("{}_liseor_cloud.wav", cmd.chapter),
             glossary: cmd.glossary.clone(),
             ml_micropauses: cmd.ml_micropauses,
+            tonic_emphasis: cmd.tonic_emphasis,
             breath: cmd.breath,
             lora_inline_tags: cmd.lora_inline_tags,
             style: cmd.style.clone(),
@@ -1803,6 +1827,7 @@ fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
         cloud_out_wav: format!("{}_liseor_cloud.wav", cmd.chapter),
         glossary: cmd.glossary.clone(),
         ml_micropauses: cmd.ml_micropauses,
+        tonic_emphasis: cmd.tonic_emphasis,
         breath: cmd.breath,
         lora_inline_tags: cmd.lora_inline_tags,
         style: cmd.style.clone(),
@@ -2117,6 +2142,7 @@ fn run_book(cmd: &BookCmd) -> Result<()> {
             end_node: None,
             stop_after: cmd.stop_after,
             ml_micropauses: true,
+            tonic_emphasis: true,
             breath: false,
             lora_inline_tags: false,
             style: cmd.style.clone(),

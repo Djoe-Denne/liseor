@@ -257,6 +257,10 @@ mod tests {
             z_rate,
             z_tilt: 0.0,
             hnr_db: 0.0,
+            active_duration_ms: dur_ms,
+            expected_duration_ms: dur_ms,
+            elongation_ratio: 1.0,
+            z_duration: 0.0,
         }
     }
 

@@ -1524,6 +1524,7 @@ mod tests {
             hnr_db: 4.0,
             f0_iqr_semitones: 2.0,
             ser_emotion: ser.map(|p| SerEmotionScores::from_probs(&p)),
+            emphasized_words: Vec::new(),
         }
     }
 
@@ -1557,6 +1558,7 @@ mod tests {
             audio_voice_cluster: None,
             narrator_voice_similarity: None,
             prosody: Some(pros),
+            word_emphases: Vec::new(),
             directive: DeliveryDirective::new(EmotionBucket::Neutral).with_segment_kind(kind),
             rhetorical_stance: None,
             arbitration: None,

@@ -94,6 +94,35 @@ pub struct WordProsody {
     /// Median Harmonics-to-Noise Ratio (dB) over voiced frames (lower = dry/creaky/skeptical phonation).
     #[serde(default)]
     pub hnr_db: f32,
+    /// Active acoustic speech duration (ms) after stripping leading/trailing silence bleed.
+    #[serde(default)]
+    pub active_duration_ms: u64,
+    /// Expected word duration (ms) from phonological weight, chapter articulation rate, and pre-pausal baseline.
+    #[serde(default)]
+    pub expected_duration_ms: u64,
+    /// Expressive elongation ratio (`active_duration_ms / expected_duration_ms`).
+    #[serde(default)]
+    pub elongation_ratio: f32,
+    /// Robust chapter-normalized log-duration z-score for content-word elongation detection.
+    #[serde(default)]
+    pub z_duration: f32,
+}
+
+/// Source-language content word detected as expressively elongated beyond its phonological
+/// and phrase-final expectation (ready for cross-lingual projection onto the French target word).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EmphasizedWord {
+    pub word_index: usize,
+    pub word: String,
+    /// Relative position of this word inside its enclosing span `[0.0..=1.0]`.
+    pub relative_pos: f32,
+    pub active_duration_ms: u64,
+    pub expected_duration_ms: u64,
+    pub elongation_ratio: f32,
+    pub z_duration: f32,
+    pub z_rms: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub f0_semitones: Option<f32>,
 }
 
 /// Dominant type of prosodic shift detected at an acoustic change-point.
@@ -338,6 +367,9 @@ pub struct ProsodicSpanSummary {
     /// Optional 9-class Speech Emotion Recognition scores from `emotion2vec+` ONNX.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ser_emotion: Option<SerEmotionScores>,
+    /// Source-language content words expressively elongated inside this span (`z_duration >= 1.45`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub emphasized_words: Vec<EmphasizedWord>,
 }
 
 /// Complete acoustic analysis output for one chapter.

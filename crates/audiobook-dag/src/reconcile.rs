@@ -970,7 +970,9 @@ mod tests {
                 hnr_db: 0.0,
                 f0_iqr_semitones: 0.0,
                 ser_emotion: None,
+                emphasized_words: Vec::new(),
             }),
+            word_emphases: Vec::new(),
             directive: DeliveryDirective::new(emo)
                 .with_segment_kind(kind)
                 .with_intensity(intensity),
@@ -1324,6 +1326,7 @@ mod tests {
             hnr_db: 0.0,
             f0_iqr_semitones: 0.0,
             ser_emotion: Some(SerEmotionScores::from_probs(&probs)),
+            emphasized_words: Vec::new(),
         };
 
         let p_angry = mk_pros([0.74, 0.01, 0.08, 0.01, 0.12, 0.01, 0.01, 0.02, 0.0], 1.1);
