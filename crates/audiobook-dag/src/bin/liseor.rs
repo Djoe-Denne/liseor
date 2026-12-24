@@ -112,6 +112,12 @@ enum Commands {
 
     /// Book Stage C (0 VRAM): Package chapter WAVs into a chapter-marked AAC `.m4b` audiobook via `ffmpeg`.
     PackageM4b(PackageM4bCmd),
+
+    /// Human-in-the-Loop Studio (0 VRAM): Launch local HTTP server + React/MUI editor for CastBible & ChapterDag.
+    Studio(StudioCmd),
+
+    /// Headless Review Adapter (0 VRAM): Replay a portable `ReviewPatchFile` JSON onto CastBible and/or ChapterDag.
+    ApplyReview(ApplyReviewCmd),
 }
 
 #[derive(Args, Debug)]
@@ -243,6 +249,14 @@ struct DagCmd {
     /// Device for ECAPA-TDNN / ModernBookNLP (`auto`, `cuda`, `cpu`).
     #[arg(long, default_value = "auto")]
     device: String,
+
+    /// Optional content-addressed DAG cache directory (defaults to sibling `.liseor_cache` or `LISEOR_CACHE_DIR`).
+    #[arg(long)]
+    dag_cache_dir: Option<PathBuf>,
+
+    /// Enable content-addressed DAG caching (`--cache-dag=false` to force fresh rebuild & LLM call).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    cache_dag: bool,
 
     /// Output path for the `ChapterDag` JSON.
     #[arg(long)]
@@ -377,6 +391,15 @@ struct RenderCmd {
     /// Optional inclusive last `node_id` (omit to render full chapter).
     #[arg(long)]
     end_node: Option<usize>,
+
+    /// Optional source audio window start time (`MM:SS`, `HH:MM:SS`, `MM:SS.mmm`, `120s`, or ms).
+    /// Renders only nodes overlapping `[start_time, end_time]` while preserving full upstream DAG/SER/CastBible context.
+    #[arg(long)]
+    start_time: Option<String>,
+
+    /// Optional source audio window end time (`MM:SS`, `HH:MM:SS`, `MM:SS.mmm`, `120s`, or ms).
+    #[arg(long)]
+    end_time: Option<String>,
 
     /// Output directory for `blocks.json`, cached per-block WAVs, and stitched audio.
     #[arg(long)]
@@ -581,6 +604,23 @@ struct ChapterCmd {
     /// Optional inclusive last `node_id` to render.
     #[arg(long)]
     end_node: Option<usize>,
+
+    /// Optional source audio window start time (`MM:SS`, `HH:MM:SS`, `MM:SS.mmm`, `120s`, or ms)
+    /// to render only that slice through the full pipeline.
+    #[arg(long)]
+    start_time: Option<String>,
+
+    /// Optional source audio window end time (`MM:SS`, `HH:MM:SS`, `MM:SS.mmm`, `120s`, or ms).
+    #[arg(long)]
+    end_time: Option<String>,
+
+    /// Optional content-addressed DAG cache directory (defaults to `<out_dir>/.liseor_cache` or `LISEOR_CACHE_DIR`).
+    #[arg(long)]
+    dag_cache_dir: Option<PathBuf>,
+
+    /// Enable content-addressed DAG caching (`--cache-dag=false` to force rebuild & LLM call).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    cache_dag: bool,
 
     /// Stop cleanly after a given stage so you can inspect or hand-edit JSON checkpoints before resuming.
     #[arg(long, value_enum, default_value_t = StopAfter::Render)]
@@ -850,6 +890,92 @@ struct PackageM4bCmd {
     dry_run: bool,
 }
 
+#[derive(Args, Debug)]
+struct StudioCmd {
+    /// Whole-book `cast_vocal_sheets.json` to inspect and edit.
+    #[arg(long)]
+    cast_bible: Option<PathBuf>,
+
+    /// Chapter `dag_arbitrated.json` (or `dag.json`) to inspect and edit.
+    #[arg(long)]
+    dag_json: Option<PathBuf>,
+
+    /// Optional `prosody.json` to refresh rhythm features before serving.
+    #[arg(long)]
+    prosody_json: Option<PathBuf>,
+
+    /// Optional source audiobook `.wav`/`.f32` to stream reference audio slices per line.
+    #[arg(long)]
+    audio: Option<PathBuf>,
+
+    /// 1-based chapter index for Layer-3 arc modifier preview.
+    #[arg(long, default_value_t = 1)]
+    chapter_index: usize,
+
+    /// Default reading profile for live compiled block preview (`neutral`, `literary`, `theatrical`, `faithful`).
+    #[arg(long, default_value = "theatrical")]
+    style: String,
+
+    /// Directory containing the built React/MUI frontend (`studio/dist`).
+    #[arg(long, default_value = "studio/dist")]
+    static_dir: PathBuf,
+
+    /// Bind host (default `127.0.0.1`).
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+
+    /// Bind port (default `3410`).
+    #[arg(long, default_value_t = 3410)]
+    port: u16,
+
+    /// Optional local `Qwen3-TTS-12Hz-1.7B-Base` directory enabling live on-the-fly voice auditioning.
+    #[arg(long)]
+    base_model_dir: Option<PathBuf>,
+
+    /// Optional directory of calibrated emotion anchor WAVs (`neutral/ominous/tense/fear/whisper/warm/sad/anger.wav`).
+    #[arg(long)]
+    anchors_dir: Option<PathBuf>,
+
+    /// Optional single fallback neutral reference WAV (if `--anchors-dir` is omitted).
+    #[arg(long)]
+    ref_neutral_wav: Option<PathBuf>,
+
+    /// Exact French transcript of `--ref-neutral-wav`.
+    #[arg(long)]
+    ref_neutral_text: Option<String>,
+
+    /// Device for live Studio TTS audition (`cuda` or `cpu`).
+    #[arg(long, default_value = "cuda")]
+    device: String,
+
+    /// Weight quantization for live Studio TTS audition (`none`, `q8`, `q4`).
+    #[arg(long, default_value = "none")]
+    quantize: String,
+
+    /// Mastering preset for live Studio TTS audition (`studio-raw` or `defizz-clean`).
+    #[arg(long, default_value = "studio-raw")]
+    mastering: String,
+
+    /// Apply surgical TD-PSOLA French tonic-vowel elongation during live auditions.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    tonic_emphasis: bool,
+}
+
+#[derive(Args, Debug)]
+struct ApplyReviewCmd {
+    /// Input portable `ReviewPatchFile` JSON (exported by Studio or an external LLM adapter).
+    #[arg(long)]
+    patch: PathBuf,
+
+    /// Optional `cast_vocal_sheets.json` to update in place (atomically).
+    #[arg(long)]
+    cast_bible: Option<PathBuf>,
+
+    /// Optional `dag_arbitrated.json` to update in place (atomically).
+    #[arg(long)]
+    dag_json: Option<PathBuf>,
+}
+
 fn load_audio_trimmed(path: &Path, sample_rate: u32, offset_ms: u64) -> Result<(Vec<f32>, u32)> {
     decode_audio_to_mono_f32(path, sample_rate, offset_ms, None)
 }
@@ -1102,12 +1228,200 @@ fn run_align(cmd: &AlignCmd) -> Result<()> {
     Ok(())
 }
 
+fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    *hash ^= 0xff;
+    *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+}
+
+fn resolve_dag_cache_path(cmd: &DagCmd, triple_bytes: &[u8]) -> PathBuf {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a_update(&mut hash, b"liseor_dag_cache_v1");
+    fnv1a_update(&mut hash, triple_bytes);
+    fnv1a_update(&mut hash, &cmd.cluster_threshold.to_bits().to_le_bytes());
+    fnv1a_update(&mut hash, &cmd.sample_rate.to_le_bytes());
+    fnv1a_update(&mut hash, &cmd.audio_offset_ms.to_le_bytes());
+    if let Some(ref audio) = cmd.audio {
+        fnv1a_update(&mut hash, audio.to_string_lossy().as_bytes());
+        if let Ok(meta) = fs::metadata(audio) {
+            fnv1a_update(&mut hash, &meta.len().to_le_bytes());
+        }
+    }
+    if let Some(ref spk) = cmd.speaker_model_dir {
+        fnv1a_update(&mut hash, spk.to_string_lossy().as_bytes());
+    }
+    if let Some(ref mqa) = cmd.modern_qa_dir {
+        fnv1a_update(&mut hash, mqa.to_string_lossy().as_bytes());
+    }
+    if let Some(ref model) = cmd.gemini_model {
+        fnv1a_update(&mut hash, model.as_bytes());
+    }
+    if let Some(ref en_path) = cmd.en {
+        if let Ok(en_bytes) = fs::read(en_path) {
+            fnv1a_update(&mut hash, &en_bytes);
+        }
+    }
+
+    let base_dir = cmd
+        .dag_cache_dir
+        .clone()
+        .or_else(|| {
+            std::env::var_os("LISEOR_CACHE_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| {
+            cmd.out
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .join(".liseor_cache")
+        });
+    base_dir.join(format!("dag_{hash:016x}.json"))
+}
+
+/// Parse a flexible timer string (`MM:SS`, `HH:MM:SS`, `MM:SS.mmm`, `120s`, `120000ms`, or raw ms)
+/// into milliseconds.
+fn parse_time_to_ms(raw: &str) -> Result<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        bail!("Empty time value");
+    }
+    if let Some(ms_str) = s.strip_suffix("ms") {
+        let v: f64 = ms_str
+            .trim()
+            .parse()
+            .with_context(|| format!("Invalid millisecond timer '{raw}'"))?;
+        anyhow::ensure!(
+            v.is_finite() && v >= 0.0,
+            "Timer must be non-negative: '{raw}'"
+        );
+        return Ok(v.round() as u64);
+    }
+    if let Some(sec_str) = s.strip_suffix('s') {
+        let v: f64 = sec_str
+            .trim()
+            .parse()
+            .with_context(|| format!("Invalid second timer '{raw}'"))?;
+        anyhow::ensure!(
+            v.is_finite() && v >= 0.0,
+            "Timer must be non-negative: '{raw}'"
+        );
+        return Ok((v * 1000.0).round() as u64);
+    }
+    if s.contains(':') {
+        let parts: Vec<&str> = s.split(':').collect();
+        let secs = match parts.as_slice() {
+            [mm, ss] => {
+                let m: u64 = mm
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("Invalid minutes in timer '{raw}'"))?;
+                let sec: f64 = ss
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("Invalid seconds in timer '{raw}'"))?;
+                anyhow::ensure!(
+                    sec.is_finite() && (0.0..60.0).contains(&sec),
+                    "Seconds out of range in '{raw}'"
+                );
+                m as f64 * 60.0 + sec
+            }
+            [hh, mm, ss] => {
+                let h: u64 = hh
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("Invalid hours in timer '{raw}'"))?;
+                let m: u64 = mm
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("Invalid minutes in timer '{raw}'"))?;
+                let sec: f64 = ss
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("Invalid seconds in timer '{raw}'"))?;
+                anyhow::ensure!(
+                    m < 60 && sec.is_finite() && (0.0..60.0).contains(&sec),
+                    "Time component out of range in '{raw}'"
+                );
+                h as f64 * 3600.0 + m as f64 * 60.0 + sec
+            }
+            _ => bail!("Unsupported timer format '{raw}' (expected MM:SS, HH:MM:SS, 120s, or ms)"),
+        };
+        return Ok((secs * 1000.0).round() as u64);
+    }
+    let ms: u64 = s.parse().with_context(|| {
+        format!("Invalid timer '{raw}' (expected MM:SS, HH:MM:SS, 120s, or ms)")
+    })?;
+    Ok(ms)
+}
+
+/// Resolve `[start_time, end_time]` audio boundaries into inclusive `(start_node, end_node)` IDs
+/// over a prosody-aligned [`ChapterDag`].
+fn resolve_node_range_from_time_window(
+    dag: &ChapterDag,
+    start_time: Option<&str>,
+    end_time: Option<&str>,
+) -> Result<(Option<usize>, Option<usize>)> {
+    let start_ms = start_time.map(parse_time_to_ms).transpose()?;
+    let end_ms = end_time.map(parse_time_to_ms).transpose()?;
+    if let (Some(s), Some(e)) = (start_ms, end_ms) {
+        anyhow::ensure!(
+            e >= s,
+            "Invalid time window: --end-time ({e} ms) must be >= --start-time ({s} ms)"
+        );
+    }
+    let lo = start_ms.unwrap_or(0);
+    let hi = end_ms.unwrap_or(u64::MAX);
+    let matched: Vec<usize> = dag
+        .nodes
+        .iter()
+        .filter_map(|n| {
+            let p = n.prosody.as_ref()?;
+            if p.end_ms >= lo && p.start_ms <= hi {
+                Some(n.node_id)
+            } else {
+                None
+            }
+        })
+        .collect();
+    anyhow::ensure!(
+        !matched.is_empty(),
+        "No DAG nodes with prosody timestamps overlap [{lo} ms .. {hi} ms]"
+    );
+    Ok((Some(matched[0]), Some(*matched.last().unwrap())))
+}
+
 fn run_dag(cmd: &DagCmd) -> Result<()> {
     let t0 = Instant::now();
-    let triple: TripleAlignmentReport = serde_json::from_str(
-        &fs::read_to_string(&cmd.triple)
-            .with_context(|| format!("Failed to read {}", cmd.triple.display()))?,
-    )?;
+    let triple_raw = fs::read_to_string(&cmd.triple)
+        .with_context(|| format!("Failed to read {}", cmd.triple.display()))?;
+    let cache_path = resolve_dag_cache_path(cmd, triple_raw.as_bytes());
+    if cmd.cache_dag && cache_path.exists() {
+        let cached_raw = fs::read_to_string(&cache_path)
+            .with_context(|| format!("Failed to read cached DAG {}", cache_path.display()))?;
+        let cached_dag: ChapterDag = serde_json::from_str(&cached_raw)
+            .with_context(|| format!("Invalid cached DAG {}", cache_path.display()))?;
+        if let Some(parent) = cmd.out.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        audiobook_dag::atomic_write_json(&cmd.out, &cached_dag)?;
+        println!(
+            "[Stage 2/DAG] CACHE HIT ({}) -> reused {} nodes (0 LLM cost) -> {}",
+            cache_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("dag"),
+            cached_dag.nodes.len(),
+            cmd.out.display()
+        );
+        return Ok(());
+    }
+
+    let triple: TripleAlignmentReport = serde_json::from_str(&triple_raw)?;
 
     let loaded_audio = match &cmd.audio {
         Some(path) => Some(load_audio_trimmed(
@@ -1167,14 +1481,25 @@ fn run_dag(cmd: &DagCmd) -> Result<()> {
     if let Some(parent) = cmd.out.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(&cmd.out, serde_json::to_string_pretty(&dag)?)?;
+    audiobook_dag::atomic_write_json(&cmd.out, &dag)?;
+    if cmd.cache_dag {
+        if let Some(parent) = cache_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        audiobook_dag::atomic_write_json(&cache_path, &dag)?;
+    }
     println!(
-        "[Stage 2/DAG] DONE in {:.2}s | nodes={} (dlg={}, 0-LLM={:.1}%) -> {}",
+        "[Stage 2/DAG] DONE in {:.2}s | nodes={} (dlg={}, 0-LLM={:.1}%) -> {}{}",
         t0.elapsed().as_secs_f64(),
         dag.nodes.len(),
         dag.stats.dialogue_nodes,
         dag.stats.dialogue_attribution_pct,
-        cmd.out.display()
+        cmd.out.display(),
+        if cmd.cache_dag {
+            format!(" [cached: {}]", cache_path.display())
+        } else {
+            String::new()
+        }
     );
     Ok(())
 }
@@ -1416,8 +1741,30 @@ fn run_render(cmd: &RenderCmd) -> Result<()> {
         profile.pause_scale
     );
 
+    let (eff_start_node, eff_end_node) = if cmd.start_time.is_some() || cmd.end_time.is_some() {
+        anyhow::ensure!(
+            cmd.start_node.is_none() && cmd.end_node.is_none(),
+            "Do not combine --start-time/--end-time with --start-node/--end-node"
+        );
+        let (sn, en) = resolve_node_range_from_time_window(
+            &dag,
+            cmd.start_time.as_deref(),
+            cmd.end_time.as_deref(),
+        )?;
+        println!(
+            "  Time Window [{} .. {}] -> nodes #{}..=#{}",
+            cmd.start_time.as_deref().unwrap_or("0:00"),
+            cmd.end_time.as_deref().unwrap_or("end"),
+            sn.unwrap_or(0),
+            en.unwrap_or(0)
+        );
+        (sn, en)
+    } else {
+        (cmd.start_node, cmd.end_node)
+    };
+
     let mut blocks =
-        build_single_narrator_blocks_with_profile(&dag, cmd.start_node, cmd.end_node, &profile);
+        build_single_narrator_blocks_with_profile(&dag, eff_start_node, eff_end_node, &profile);
     if cmd.ml_micropauses {
         let injected = apply_ml_micropauses_to_blocks(&mut blocks, &MicroPauseConfig::default());
         println!(
@@ -1636,6 +1983,8 @@ fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
             chapter_index: cmd.chapter_index,
             start_node: cmd.start_node,
             end_node: cmd.end_node,
+            start_time: cmd.start_time.clone(),
+            end_time: cmd.end_time.clone(),
             out_dir: cmd.out_dir.clone(),
             base_model_dir: if dry_blocks {
                 None
@@ -1761,6 +2110,8 @@ fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
             gemini_model: cmd.gemini_enrich_model.clone(),
             env_file: cmd.env_file.clone(),
             device: cmd.device.clone(),
+            dag_cache_dir: cmd.dag_cache_dir.clone(),
+            cache_dag: cmd.cache_dag && !cmd.force,
             out: dag_path.clone(),
         })?;
     }
@@ -1807,6 +2158,8 @@ fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
         chapter_index: cmd.chapter_index,
         start_node: cmd.start_node,
         end_node: cmd.end_node,
+        start_time: cmd.start_time.clone(),
+        end_time: cmd.end_time.clone(),
         out_dir: cmd.out_dir.clone(),
         base_model_dir: if dry_blocks {
             None
@@ -2140,6 +2493,10 @@ fn run_book(cmd: &BookCmd) -> Result<()> {
             out_dir: ch_out.clone(),
             start_node: None,
             end_node: None,
+            start_time: None,
+            end_time: None,
+            dag_cache_dir: None,
+            cache_dag: true,
             stop_after: cmd.stop_after,
             ml_micropauses: true,
             tonic_emphasis: true,
@@ -2320,5 +2677,214 @@ fn main() -> Result<()> {
         Commands::IngestM4b(cmd) => run_ingest_m4b(&cmd),
         Commands::Book(cmd) => run_book(&cmd),
         Commands::PackageM4b(cmd) => run_package_m4b(&cmd),
+        Commands::Studio(cmd) => run_studio(&cmd),
+        Commands::ApplyReview(cmd) => run_apply_review(&cmd),
+    }
+}
+
+#[cfg(feature = "studio")]
+fn run_studio(cmd: &StudioCmd) -> Result<()> {
+    let style: ReadingStyle = cmd.style.parse()?;
+    let static_dir = if cmd.static_dir.exists() {
+        Some(cmd.static_dir.clone())
+    } else {
+        None
+    };
+    let audition = if let Some(ref model_dir) = cmd.base_model_dir {
+        let anchors = load_anchor_bank(
+            cmd.anchors_dir.as_deref(),
+            cmd.ref_neutral_wav.as_deref(),
+            cmd.ref_neutral_text.as_deref(),
+        )?;
+        let quantize: QuantizeMode = cmd.quantize.parse()?;
+        let mastering: MasteringPreset = cmd.mastering.parse()?;
+        Some(audiobook_dag::studio::StudioAuditionConfig {
+            base_model_dir: model_dir.clone(),
+            anchors,
+            device: cmd.device.clone(),
+            quantize,
+            mastering,
+            tonic_emphasis: cmd.tonic_emphasis,
+        })
+    } else {
+        None
+    };
+    audiobook_dag::studio::run_studio_server(audiobook_dag::studio::StudioConfig {
+        host: cmd.host.clone(),
+        port: cmd.port,
+        cast_bible_path: cmd.cast_bible.clone(),
+        dag_path: cmd.dag_json.clone(),
+        prosody_path: cmd.prosody_json.clone(),
+        audio_path: cmd.audio.clone(),
+        chapter_index: cmd.chapter_index,
+        style,
+        static_dir,
+        audition,
+    })
+}
+
+#[cfg(not(feature = "studio"))]
+fn run_studio(_cmd: &StudioCmd) -> Result<()> {
+    bail!("This binary was built without the `studio` feature. Rebuild with `--features studio`.")
+}
+
+fn run_apply_review(cmd: &ApplyReviewCmd) -> Result<()> {
+    let adapter = audiobook_dag::FileReviewPatchAdapter::load(&cmd.patch)?;
+    let mut cast_bible = match &cmd.cast_bible {
+        Some(p) => Some(load_cast_bible(p)?),
+        None => None,
+    };
+    let mut dag = match &cmd.dag_json {
+        Some(p) => {
+            let raw = fs::read_to_string(p)
+                .with_context(|| format!("Failed to read DAG {}", p.display()))?;
+            let parsed: ChapterDag = serde_json::from_str(&raw)?;
+            Some(parsed)
+        }
+        None => None,
+    };
+
+    let (merges, nodes) = adapter.apply_joint(cast_bible.as_mut(), dag.as_mut())?;
+    let cast_upd = adapter.cast_update_count();
+    if let (Some(ref p), Some(ref cb)) = (&cmd.cast_bible, &cast_bible) {
+        audiobook_dag::atomic_write_json(p, cb)?;
+    }
+    if let (Some(ref p), Some(ref d)) = (&cmd.dag_json, &dag) {
+        audiobook_dag::atomic_write_json(p, d)?;
+    }
+    println!(
+        "[ReviewAdapter: {}] Applied {merges} character merge(s), {cast_upd} cast update(s), and {nodes} node patch(es) cleanly.",
+        adapter.patch_path().display()
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_flexible_timer_formats() {
+        assert_eq!(parse_time_to_ms("98:30").unwrap(), 5_910_000);
+        assert_eq!(parse_time_to_ms("01:38:30.5").unwrap(), 5_910_500);
+        assert_eq!(parse_time_to_ms("42s").unwrap(), 42_000);
+        assert_eq!(parse_time_to_ms("1250ms").unwrap(), 1_250);
+        assert_eq!(parse_time_to_ms("1250").unwrap(), 1_250);
+        assert!(parse_time_to_ms("1:99").is_err());
+    }
+
+    #[test]
+    fn resolves_dag_node_range_from_time_window() {
+        use audiobook_dag::{AttributionSource, DagCoverageStats, DeliveryNode};
+        use audiobook_prosody::{AcousticEnergyHint, AcousticPacingHint, ProsodicSpanSummary};
+        use audiobook_tts::{DeliveryDirective, Pacing, SegmentKind};
+
+        let make_node = |id: usize, s: u64, e: u64| DeliveryNode {
+            node_id: id,
+            paragraph_id: 0,
+            source_unit_index: id,
+            fr_text: "test".into(),
+            en_text: "test".into(),
+            segment_kind: SegmentKind::Narration,
+            speaker_id: "narrator".into(),
+            addressee_id: None,
+            attribution_source: AttributionSource::NarratorDefault,
+            attribution_confidence: 1.0,
+            speech_verb: None,
+            audio_voice_cluster: None,
+            narrator_voice_similarity: None,
+            prosody: Some(ProsodicSpanSummary {
+                start_word: id,
+                end_word_exclusive: id + 1,
+                start_ms: s,
+                end_ms: e,
+                duration_ms: e - s,
+                word_count: 1,
+                pause_before_ms: 0,
+                pause_after_ms: 0,
+                rms_db: -20.0,
+                z_rms: 0.0,
+                f0_median_hz: None,
+                f0_range_semitones: 0.0,
+                z_f0: 0.0,
+                voiced_ratio: 0.5,
+                spectral_tilt_db: 0.0,
+                z_tilt: 0.0,
+                words_per_sec: 2.0,
+                z_rate: 0.0,
+                pacing_hint: AcousticPacingHint::Normal,
+                energy_hint: AcousticEnergyHint::Normal,
+                internal_change_point_words: Vec::new(),
+                speech_duration_ms: e - s,
+                art_chars_per_sec: 10.0,
+                art_rate_ratio: 1.0,
+                internal_pause_count: 0,
+                internal_pause_total_ms: 0,
+                max_internal_pause_ms: 0,
+                pause_ratio: 0.0,
+                f0_p90_semitones: 0.0,
+                f0_slope_st_per_sec: 0.0,
+                rms_p90_z: 0.0,
+                rms_dynamic_range_db: 0.0,
+                final_f0_slope_st_per_sec: 0.0,
+                final_f0_delta_st: 0.0,
+                rms_tail_db: 0.0,
+                hnr_db: 0.0,
+                f0_iqr_semitones: 0.0,
+                ser_emotion: None,
+                emphasized_words: Vec::new(),
+            }),
+            word_emphases: Vec::new(),
+            directive: DeliveryDirective {
+                segment_kind: SegmentKind::Narration,
+                emotion: EmotionBucket::Neutral,
+                intensity: 0.5,
+                pacing: Pacing::Normal,
+                free_note: None,
+            },
+            rhetorical_stance: None,
+            arbitration: None,
+            pause_before_ms: 0,
+            pause_after_ms: 0,
+            needs_llm_escalation: false,
+            escalation_reasons: Vec::new(),
+        };
+
+        let dag = ChapterDag {
+            nodes: vec![
+                make_node(0, 0, 5_000),
+                make_node(1, 5_200, 12_000),
+                make_node(2, 12_500, 20_000),
+                make_node(3, 21_000, 25_000),
+            ],
+            paragraphs: Vec::new(),
+            scenes: Vec::new(),
+            edges: Vec::new(),
+            characters: Vec::new(),
+            audio_clusters: Vec::new(),
+            stats: DagCoverageStats {
+                total_nodes: 4,
+                narration_nodes: 4,
+                dialogue_nodes: 0,
+                attribution_nodes: 0,
+                internal_monologue_nodes: 0,
+                free_indirect_nodes: 0,
+                characters_discovered: 0,
+                dialogue_attributed_without_llm: 0,
+                dialogue_attribution_pct: 100.0,
+                total_resolved_without_llm: 4,
+                total_resolved_without_llm_pct: 100.0,
+                llm_escalation_count: 0,
+                llm_escalation_pct: 0.0,
+                audio_clusters_found: 0,
+                text_audio_conflicts: 0,
+            },
+        };
+
+        assert_eq!(
+            resolve_node_range_from_time_window(&dag, Some("0:06"), Some("0:19")).unwrap(),
+            (Some(1), Some(2))
+        );
+        assert!(resolve_node_range_from_time_window(&dag, Some("1:00"), Some("2:00")).is_err());
     }
 }

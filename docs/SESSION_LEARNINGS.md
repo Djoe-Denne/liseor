@@ -78,3 +78,45 @@ Three mechanisms previously caused rendered audio to run shorter than human narr
 - **Mid-paragraph anchor switching:** Switching `Neutral <-> Ironic` anchors mid-paragraph creates audible pitch/timbre stitch cliffs on Base ICL; keep dubitative overrides non-splitting on Base ICL.
 - **Whisper ASR transcripts:** Always collapse spaces around French hyphens/apostrophes (`Peut -être` -> `Peut-être`), balance unclosed guillemets `«`, and normalize proper-noun variants before running `CastBible` and TTS.
 - **EN↔FR `CastBible` ID alignment:** When running `EN->FR` triple-source alignment with a French-language `CastBible`, ensure speaker IDs / aliases resolve across both languages so vocal cues attach consistently.
+- **Gemini model availability:** `gemini-2.5-flash` may return HTTP 404 for new accounts; use `gemini-3.8-flash` (or verify current active Flash models).
+
+---
+
+## 8. Base-Model Controllability Ceiling & Alternative Backbone Trade-Offs
+
+- **`Qwen3-TTS-12Hz-1.7B-Base` has no `instruct` channel:** Editing free-text accent, sociolect, or physical-grain fields in a `CastBible` produces no direct audible change on Base ICL, which only receives cached reference WAVs (WSOLA tempo + Catmull-Rom pitch shift + RMS gain).
+- **Cross-language `x-vector` accent transfer (experimental):** On `Qwen3-TTS-12Hz-1.7B-Base`, setting `x_vector_only_mode=True` with French target text and a foreign language token (observed on Italian and Russian; English produced no shift and Spanish degraded) yields foreign phonetic coloration (including rolled Rs) while preserving the cloned speaker identity.
+- **Alternative open-weight / GGUF backbones (empirical trade-offs):**
+  - **48 kHz flow-matching / controllable cloning (e.g. `VoxCPM2 Q8_0`):** Fast (`RTF ~0.20`) with `+11–14 dB` more `8–12 kHz` air than Qwen3, **but** watch for three pitfalls: (1) descriptive atmosphere words (`"atmospheric"`, `"ominous"`) in natural-language prompts can induce synthetic room reverb; (2) free-form VoiceDesign prompts for deep male archetypes frequently drift into high/female F0 ranges across seeds; (3) GGUF builds without `libsoxr` fall back to linear resampling.
+  - **Inline-tag expressive models (e.g. `Higgs Audio v3 4B Q8_0`):** High acting intensity, **but** short (`1.5–2.2 s`) high-`/i/`-vowel utterances combined with `<|style:shouting|>`, `<|emotion:anger|>`, or `<|emotion:disgust|>` frequently flip pitch into a female range (`180–310 Hz`).
+  - **Lightweight codec models (e.g. `ZONOS3-Mini`):** Very fast, but lose substantial vocal texture compared to larger backbones when speaker-steering adapters are unavailable.
+- **Always validate via the full pipeline:** Ad-hoc excerpt scripts that bypass `CastBible`, `SER`, micro-pauses, pitch guard, mastering, and EOS decay produce misleading comparisons.
+
+---
+
+## 9. Relative Narrator-Anchored Pitch Guard Design
+
+- **Never hardcode gendered absolute F0 caps** (e.g., `<= 118 Hz`): they break across voices, ages, and registers.
+- **Never rely solely on low-band bass energy ratio**: low-frequency rumble or plosives can produce a positive bass ratio even when voiced pitch drifts far above target (`> 140 Hz`).
+- **Always gate voiced YIN median F0 relative to the active narrator's `neutral_f0_hz`.**
+
+---
+
+## 10. Known Pipeline Defects Surfaced by End-to-End Validation
+
+End-to-end validation of a full multi-stage chapter run highlighted several concrete issues to address in subsequent iterations:
+
+1. **`MIN_CHARACTER_ICL_F0_HZ = 95.0` clamping (`crates/audiobook-dag/src/render.rs`):** On a narrator whose neutral median F0 sits near `98 Hz`, this floor clamps every negative character pitch shift down to `-0.5 st`, erasing downward character differentiation.
+2. **`VocalPlacement::ChestDeep` ignores `AgeBand` and `Gender` (`crates/audiobook-dag/src/render.rs`):** Returns a fixed `-1.5 st` shift regardless of age or gender fields.
+3. **`compile_vocal_sheets` trait override mismatch:** Specific combinations (e.g., `AgeBand::Elderly` + `TemperamentKind::Docile`) can map to `chest_deep` / `warm_gentle` despite higher/whiny vocal descriptors.
+4. **Fused short dialogue incises:** Certain short attribution tags remain fused inside dialogue blocks while shouted lines split cleanly.
+5. **Latency in `liseor dag` Layer-C enrichment:** `liseor dag` currently passes `thinking_budget: None` (far slower than `liseor cast-bible`'s `Some(0)`).
+6. **`refresh_en_rhythm_prosody` logging mismatch:** Stage 5 can log `word_emphases=0` during refresh even when `dag_arbitrated.json` retains projected emphases that later drive TD-PSOLA `[TonicStress]` elongations.
+7. **TD-PSOLA tonic-stress & conditioning audit:** Always A/B processed renders against raw cached block WAVs to distinguish true TTS defects from post-processing splices (tonic vowel elongation, high positive pitch shifts on secondary voices, or theatrical pause ceilings).
+
+---
+
+## 11. Content-Addressed DAG Caching & Time-Window Rendering
+
+- **`--cache-dag` (default `true`) & `--dag-cache-dir` (`liseor dag`, `liseor chapter`):** Computes an FNV-1a 64-bit content hash over the DAG inputs and atomically caches the resulting `ChapterDag` JSON (default `<out_dir>/.liseor_cache` or `LISEOR_CACHE_DIR`), preventing repeated LLM enrichment charges on reruns.
+- **`--start-time` & `--end-time` (`liseor render`, `liseor chapter`):** Accepts flexible timestamp formats (`MM:SS`, `HH:MM:SS`, `MM:SS.mmm`, `Xs`, `Xms`, raw ms), mutually exclusive with `--start-node` / `--end-node`. Only nodes overlapping the window are rendered, while preserving full-chapter `DAG`, `SER`, and `CastBible` context.

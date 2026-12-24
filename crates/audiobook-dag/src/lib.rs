@@ -18,7 +18,10 @@ pub mod normalize_fr;
 pub mod parser;
 pub mod reconcile;
 pub mod render;
+pub mod review_port;
 pub mod schema;
+#[cfg(feature = "studio")]
+pub mod studio;
 pub mod voice_cluster;
 
 use std::collections::BTreeMap;
@@ -60,7 +63,15 @@ pub use crate::render::{
     apply_mastering_preset, build_single_narrator_blocks,
     build_single_narrator_blocks_with_profile, render_single_narrator_clone,
     render_single_narrator_clone_with_options, render_single_narrator_clone_with_profile,
-    AnchorProfileRule, MasteringPreset, ReadingProfile, ReadingStyle,
+    synthesize_single_audition_block, AnchorProfileRule, AuditionSynthesizedAudio, MasteringPreset,
+    ReadingProfile, ReadingStyle,
+};
+pub use crate::review_port::{
+    apply_cast_character_update, apply_node_patch, atomic_write_json, delete_cast_character,
+    merge_characters, AuditionOutput, AuditionPort, AuditionRequest, CastCharacterUpdate,
+    CastReviewPort, ChapterReviewPort, CharacterMergeRequest, DeterministicReviewAdapter,
+    FileReviewPatchAdapter, GeminiReviewAdapter, MergeSummary, NodeReviewPatch, ReviewPatchFile,
+    ReviewProvenance,
 };
 pub use crate::schema::{
     AttributionSource, AudioVoiceCluster, ChapterDag, CharacterEntity, DagCoverageStats, DagEdge,

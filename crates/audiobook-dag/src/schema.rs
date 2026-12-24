@@ -25,6 +25,7 @@ pub enum AttributionSource {
     AudioVoiceCluster,
     ModernBookNlp,
     LlmReconciled,
+    HumanReviewed,
     Unresolved,
 }
 

@@ -1817,6 +1817,157 @@ pub fn render_single_narrator_clone_with_profile(
     )
 }
 
+/// Result of synthesizing and mastering a single audition block in-memory for interactive review.
+#[derive(Debug, Clone)]
+pub struct AuditionSynthesizedAudio {
+    pub samples: Vec<f32>,
+    pub sample_rate: u32,
+    pub duration_secs: f64,
+    pub wall_ms: f64,
+    pub rtf: f64,
+    pub attempts: u64,
+    pub effective_pitch_st: f32,
+    pub effective_pace: f32,
+    pub used_emotion: EmotionBucket,
+    pub used_custom_anchor: bool,
+}
+
+/// Synthesize and studio-master a single [`SingleNarratorBlock`] in-memory through a warm
+/// [`VoiceCloneEngine`], sharing the exact same pitch guard, isolated-shout lift, optional
+/// custom per-character anchor override, TD-PSOLA tonic-vowel elongation, and adaptive EOS decay
+/// as [`render_single_narrator_clone_with_options`].
+#[allow(clippy::too_many_arguments)]
+pub fn synthesize_single_audition_block(
+    blk: &SingleNarratorBlock,
+    narrator: &PersonaVoiceSpec,
+    neutral_f0_hz: Option<f32>,
+    custom_anchor: Option<(&Path, Option<&str>)>,
+    engine: &mut VoiceCloneEngine,
+    profile: &ReadingProfile,
+    mastering: MasteringPreset,
+    tonic_emphasis_enabled: bool,
+    seed_override: Option<u64>,
+) -> Result<AuditionSynthesizedAudio> {
+    let clean_text = sanitize_fr_for_tts(&blk.text);
+    if clean_text.trim().is_empty() {
+        anyhow::bail!("Cannot audition an empty French text line");
+    }
+
+    let mut effective_persona = narrator.clone();
+    if let Some(seed) = seed_override {
+        effective_persona.default_seed = seed;
+    }
+    let mut used_custom_anchor = false;
+    if let Some((wav_path, ref_text)) = custom_anchor {
+        if wav_path.exists() {
+            effective_persona.anchors.insert(
+                blk.emotion,
+                audiobook_tts::VoiceAnchorClip {
+                    wav_path: wav_path.to_path_buf(),
+                    ref_text: ref_text
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                },
+            );
+            used_custom_anchor = true;
+        }
+    }
+
+    let is_isolated_shout = blk.emotion == EmotionBucket::Anger
+        && !blk.has_attribution
+        && (blk.intensity >= 0.88 || blk.en_f0_p90_st >= 12.0);
+    let shout_pitch_lift = if is_isolated_shout && blk.en_f0_p90_st >= 12.0 {
+        0.6_f32
+    } else {
+        0.0
+    };
+    let shout_pace_lift = if is_isolated_shout && blk.en_f0_p90_st >= 12.0 {
+        1.06_f32
+    } else {
+        1.0
+    };
+    let effective_char_pitch = clamp_character_pitch_for_narrator_f0(
+        blk.character_pitch_shift_st + shout_pitch_lift,
+        neutral_f0_hz,
+    );
+    let pitch_guard = if used_custom_anchor {
+        None
+    } else {
+        neutral_f0_hz.map(|nf0| {
+            let (mut lo, hi, p95_hi) = profile
+                .anchor_rule(blk.emotion, blk.has_dialogue)
+                .pitch_bounds_st;
+            if is_isolated_shout {
+                lo = lo.max(0.4);
+            }
+            (
+                nf0,
+                lo + effective_char_pitch,
+                hi + effective_char_pitch,
+                p95_hi + effective_char_pitch.max(0.0),
+            )
+        })
+    };
+    let effective_pace =
+        (blk.icl_pace_multiplier * blk.character_pace_scale * shout_pace_lift).clamp(0.84, 1.18);
+
+    // Interactive auditioning caps retries at 3 so latency stays responsive (~1.5-4s).
+    let (clip, attempts) = synthesize_clone_guarded(
+        engine,
+        &clean_text,
+        &clean_text,
+        &effective_persona,
+        blk.emotion,
+        None,
+        blk.pacing,
+        effective_pace,
+        effective_char_pitch,
+        pitch_guard,
+        3,
+    )?;
+
+    let sample_rate = clip.audio.sample_rate;
+    let trimmed = trim_silence_asymmetric(&clip.audio.samples, sample_rate, -60.0, 90, 140);
+    let mut mastered = normalize_rms_db(&trimmed, blk.target_rms_db, -1.0);
+    apply_mastering_preset(&mut mastered, sample_rate, mastering);
+    if let Some(ref aside) = blk.parenthetical_aside {
+        if let Some((sr_ratio, er_ratio)) = parenthetical_aside_char_ratios(&clean_text, aside) {
+            mastered = apply_parenthetical_aside_window(&mastered, sample_rate, sr_ratio, er_ratio);
+        }
+    }
+    if tonic_emphasis_enabled && !blk.word_emphases.is_empty() {
+        let targets: Vec<TonicEmphasisTarget> = blk
+            .word_emphases
+            .iter()
+            .map(|we| TonicEmphasisTarget {
+                fr_word: we.fr_word.clone(),
+                fr_word_index: we.fr_word_index,
+                target_add_ms: we.target_vowel_stretch_ms,
+            })
+            .collect();
+        let (stretched, _reps) =
+            apply_tonic_emphases_to_clip(&mastered, sample_rate, &clean_text, &targets, None);
+        mastered = stretched;
+    }
+    apply_asymmetric_cosine_fades(&mut mastered, sample_rate, 22, 0);
+    let _extended_tail = apply_adaptive_eos_tail_decay(&mut mastered, sample_rate);
+    let duration_secs = mastered.len() as f64 / f64::from(sample_rate.max(1));
+
+    Ok(AuditionSynthesizedAudio {
+        samples: mastered,
+        sample_rate,
+        duration_secs,
+        wall_ms: clip.wall_ms,
+        rtf: clip.rtf,
+        attempts,
+        effective_pitch_st: effective_char_pitch,
+        effective_pace,
+        used_emotion: blk.emotion,
+        used_custom_anchor,
+    })
+}
+
 /// Same as [`render_single_narrator_clone_with_profile`], additionally allowing explicit control
 /// over surgical TD-PSOLA French tonic-vowel elongation (`tonic_emphasis_enabled`).
 #[allow(clippy::too_many_arguments)]

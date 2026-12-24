@@ -10,6 +10,10 @@
 **/target/
 **/*.rs.bk
 
+# Frontend Studio dependencies & build output
+/studio/node_modules/
+/studio/dist/
+
 # Logs, temporary scratch files, and local experiment runs
 *.log
 /logs/

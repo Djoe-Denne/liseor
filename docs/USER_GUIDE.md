@@ -138,6 +138,8 @@ $env:ORT_DYLIB_PATH = (Resolve-Path '.\target\release\onnxruntime.dll').Path
 - `--quantize <none|q8|q4>`: On-the-fly weight quantization for local `Qwen3-TTS` (`none` = default BF16; `q8` = `+3.68 GiB` real VRAM via `Q8_0` transformer layers + CPU `text_embedding` offload while keeping the 12 Hz audio codec in full F32; `q4` = smallest footprint). Available on `liseor render`, `liseor chapter`, `liseor book`, and `ab-test-narrator`.
 - `--style <neutral|literary|theatrical|faithful>`: Narrator delivery profile orthogonal to voice identity (same 8 audio anchors, different per-anchor activation thresholds, pause ceilings, pause-triggered block splits, pitch bounds, and loudness/tempo dynamic range). Default: `literary`. Available on `liseor render`, `liseor chapter`, and `liseor book`.
 - `--mastering <defizz-clean|studio-raw>`: Voice mastering preset. Use `defizz-clean` (default) for synthetic/noisy reference voices to suppress high-frequency vocoder fizz, or `studio-raw` for clean human studio voices to preserve natural `8–12 kHz` vocal grain and organic breath tails. Available on `liseor render`, `liseor chapter`, and `liseor book`.
+- `--start-time <TIME>` / `--end-time <TIME>`: Render only nodes overlapping a source audio time window (`MM:SS`, `HH:MM:SS`, `MM:SS.mmm`, `120s`, or ms) while preserving full-chapter `DAG`, `SER`, and `CastBible` context. Mutually exclusive with `--start-node` / `--end-node`. Available on `liseor render` and `liseor chapter`.
+- `--cache-dag <true|false>` / `--dag-cache-dir <DIR>`: Content-addressed FNV-1a cache for Stage 2 `ChapterDag` outputs (enabled by default; defaults to `<out_dir>/.liseor_cache` or `LISEOR_CACHE_DIR`) so reruns skip repeated LLM enrichment calls. Available on `liseor dag` and `liseor chapter`.
 - `--glossary <pronunciation.json>`: Optional per-book phonetic pronunciation override map (`{"term": "phonetic"}`) applied right before TTS rendering (`blocks.json`), keeping canonical literary text intact in `dag.json` and `CastBible`. Also available on `liseor render`, `liseor book`, and `liseor normalize`.
 - `--ml-micropauses=false`: Disable the embedded Classic ML French micro-pause predictor for A/B comparison.
 - `--force`: Recompute every stage even if checkpoint JSON files already exist in `--out-dir`.
@@ -171,18 +173,18 @@ Executing stages individually lets you inspect, audit, or hand-edit every JSON a
   --speaker-model-dir models\Qwen3-TTS-12Hz-1.7B-Base `
   --out work\ch02\dag.json
 ```
-*(Optional: add `--en work\ch02_en.txt --modern-qa-dir models\ModernBookNLP` for Layer-B QA and/or `--gemini-model gemini-2.5-flash --env-file .env.local` for Layer-C surgical dialogue attribution.)*
+*(Optional: add `--en work\ch02_en.txt --modern-qa-dir models\ModernBookNLP` for Layer-B QA and/or `--gemini-model gemini-3.8-flash --env-file .env.local` for Layer-C surgical dialogue attribution. Content-addressed caching is enabled by default via `--cache-dag=true`; override the cache folder with `--dag-cache-dir` or `LISEOR_CACHE_DIR`, or pass `--cache-dag=false` to force a fresh rebuild.)*
 
 #### Stage 3: Whole-Book 4-Layer Cast Vocal Sheets (Once per Novel)
 ```powershell
-# 100% offline deterministic (or add `--gemini-model gemini-2.5-flash --env-file .env.local` for 1-shot grounded profiling)
+# 100% offline deterministic (or add `--gemini-model gemini-3.8-flash --env-file .env.local` for 1-shot grounded profiling)
 .\target\release\liseor.exe cast-bible `
   --chapters-dir work\book_chapters `
   --suffix _fr.txt `
   --book-title "The War of the Worlds" `
   --out-dir work\cast_bible
 ```
-You can open and hand-edit `work\cast_bible\cast_vocal_sheets.json` before running Stages 4 and 5.
+You can open and hand-edit `work\cast_bible\cast_vocal_sheets.json` before running Stages 4 and 5, launch the local React/MUI Studio UI (`liseor studio`), or replay a portable review patch JSON (`liseor apply-review`).
 
 #### Stage 4: 3-Source Valence × Arousal (+ Dominance) Arbitration
 ```powershell

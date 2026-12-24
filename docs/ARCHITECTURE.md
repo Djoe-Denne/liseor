@@ -86,11 +86,26 @@ External Stage 0: wav2vec2-rs (EN Ebook + EN Audio -> chXX_aligned.json)
 - **Audio Voice Clustering (`voice_cluster.rs`):** Optionally mmaps only the ~45 MB `speaker_encoder.*` tensors from a local `Qwen3-TTS-*-Base` checkpoint to compute `ECAPA-TDNN` speaker embeddings on English dialogue spans and cluster recurring character voices.
 - **Surgical Escalation (`enrich.rs`, `modern_qa.rs`, `gemini.rs`):** Unresolved dialogue nodes can optionally pass through Layer-B (`ModernBookNLP` `ModernBERT-large` T2000 span QA in Candle) and/or Layer-C (structured-JSON Gemini dialogue attribution with a persistent `CharacterLedger`).
 - **4-Layer Whole-Book Character & Vocal Sheets (`character_sheet.rs`):**
-  1. **Layer 1 — `PhysicalVocalAnatomy`:** Gender, age band, accent, and persistent physical speech traits (*Glokta Rule*: anatomical vocal constraints such as missing teeth, rasp, deafness, or stammer remain audible across the entire book).
-  2. **Layer 2 — `CoreTemperament`:** Long-horizon personality baseline (e.g., stoic, choleric, affable, phlegmatic) used both for vocal design and Dominance disambiguation.
-  3. **Layer 3 — `ArcModifier`:** Chapter-bounded transitional shifts (e.g., exhaustion, trauma, illness starting at chapter `k`) altering delivery without replacing core voice identity.
-  4. **Layer 4 — `LocalMentalState`:** Per-scene/per-node transient emotional state driven by the DAG & 3-source arbitrator.
-  - Compiled deterministically via the **Minimal Audible Contrast Rule** into an editable `cast_vocal_sheets.json` (`placement`, `grain`, `cadence`, LoRA archetype tag, and concise prompt cues).
+  1. **Layer 1 — `PhysicalVocalAnatomy`:** Gender, age band, accent/sociolect, and persistent physical speech traits (*Glokta Rule*: anatomical vocal constraints apply to spoken `Dialogue` only unless `apply_to_internal_monologue` is enabled).
+  2. **Layer 2 — `CoreTemperament` & `SocialPosture`:** Long-horizon personality baseline (`stoic`, `choleric`, `affable`, etc.) plus relational dominance/submission posture (`commanding`, `menacing_calm`, `submissive_whiny`, `deferential`, `mocking`, `weary`).
+  3. **Layer 3 — `ArcModifier`:** Chapter-bounded transitional shifts (e.g., captivity, exhaustion, injury across chapters `[start_chapter..=end_chapter]`) altering delivery without replacing core voice identity.
+  4. **Layer 4 — `LocalMentalState`:** Per-scene/per-node transient emotional state and rhetorical stance driven by the DAG & 3-source arbitrator.
+  - Generic nominal incise discovery and syntactic apposition alias mining (`Name, the <role>` / `the <role> Name`) build the cast automatically without hardcoded book roles, compiled deterministically via the **Minimal Audible Contrast Rule** into `cast_vocal_sheets.json` with optional explicit overrides (`pitch_shift_override_st`, `pace_scale_override`, `rms_offset_override_db`, `anchor_bias`, custom ICL anchor WAV/text).
+
+### 3.3.1 Hexagonal Review Ports & Liseor Studio (`review_port.rs`, `studio.rs`, `studio/`)
+
+Editorial intelligence — whether deterministic (`0 LLM`), cloud/local LLM, headless JSON patches, or Human-in-the-Loop curation — targets one unified hexagonal boundary:
+
+```text
+  DeterministicReviewAdapter  ─┐
+  GeminiReviewAdapter         ─┼──▶  CastReviewPort (Layers 1–3)     ──▶  BookCastBible
+  FileReviewPatchAdapter      ─┤     ChapterReviewPort (Layer 4)     ──▶  ChapterDag
+  Liseor Studio (HTTP + MUI)  ─┘     (shared validated mutations)    ──▶  SingleNarratorBlock preview
+```
+
+- **Domain Ports & Validated Mutations (`review_port.rs`):** `CastReviewPort` and `ChapterReviewPort` share invariant-preserving operations (`apply_cast_character_update`, `delete_cast_character`, `merge_characters`, `apply_node_patch`, `atomic_write_json`). Merging duplicate character entries consolidates aliases, quotes, and chapter arcs while rewriting all matching `speaker_id`, `addressee_id`, paragraph, scene, and edge references across the chapter DAG atomically. Every edit stamps `ReviewProvenance` (`deterministic` | `llm` | `human`).
+- **Portable Patch Replay (`liseor apply-review`):** `FileReviewPatchAdapter` replays versionable `ReviewPatchFile` JSON bundles headlessly in CI or batch scripts without running the web UI or calling any LLM.
+- **Local Studio HTTP Adapter & React/MUI UI (`studio.rs`, `studio/`):** Behind the default `studio` Cargo feature (`tiny_http`, synchronous, zero async runtime, zero VRAM by default), `liseor studio` serves both the REST API (`/api/session`, `/api/cast/*`, `/api/dag/node/*`, `/api/blocks/preview`, `/api/audio/slice`, `/api/audition`, `/api/audition/unload`, `/api/export-patch`) and the built `studio/dist/` React + TypeScript + Material UI bundle. Reviewers can inspect and tune all 4 layers, play aligned reference audio clips inline, toggle tonic-vowel word emphases, merge duplicates in one click, verify live compiled `SingleNarratorBlock`s, export portable patches, and optionally audition any character line or dialogue block live through **`AuditionPort` / `Qwen3AuditionAdapter`** (lazy-loaded on first click when `--base-model-dir` and `--anchors-dir` are provided, with one-click GPU VRAM release).
 
 ### 3.4 3-Source Valence × Arousal (+ Dominance) Emotion Arbitration (`arbitrate.rs`)
 
@@ -134,6 +149,7 @@ Forced-alignment forensics (`MMS_FA`) revealed that a major part of studio-grade
   3. **Target RMS Matching & Soft Limiter:** Aligns each block's loudness gently toward the source narrator's dynamic contour (`target_rms_db`) while preserving dynamic range.
 - **Orthogonal Reading Profiles (`ReadingProfile` / `ReadingStyle`):** Decouples delivery style (`neutral`, `literary`, `theatrical`, `faithful`) from voice identity (same 8 anchors, distinct per-anchor activation thresholds, pause ceilings, pause-triggered block splits, RMS range, tempo bounds, and pitch guards).
 - **Local `CastBible` ICL Character Conditioning:** Applies quantized pitch/cadence shifts (`[-3.0, +3.0]` st via WSOLA + 4-point Catmull-Rom resampling) strictly to cached ICL reference prompts for spoken `Dialogue`, preserving the Glokta Rule on `InternalMonologue`.
+- **Cross-Lingual Word Emphasis & Surgical TD-PSOLA Tonic Vowel Elongation (`word_align.rs`, `tonic_stress.rs`):** Tightens acoustic word boundaries against silence bleed (`tighten_aligned_words`), detects acoustically elongated English words (`z_duration`), projects them onto aligned French content words via `LaBSE` + positional matching, and applies pitch-synchronous TD-PSOLA vowel-nucleus-only elongation (`45–90 ms`) strictly to the French stressed vowel without smearing surrounding fricatives or consonants.
 
 ---
 
