@@ -240,7 +240,18 @@ pub fn classify_text_valence(
 
     if matches!(
         verb.as_str(),
-        "murmura" | "murmurait" | "chuchota" | "souffla" | "whispered" | "murmured" | "muttered"
+        "murmura"
+            | "murmurait"
+            | "murmure"
+            | "chuchota"
+            | "chuchote"
+            | "souffla"
+            | "souffle"
+            | "marmonne"
+            | "marmotte"
+            | "whispered"
+            | "murmured"
+            | "muttered"
     ) {
         return TextValenceSignal {
             valence: TextValence::Whisper,
@@ -253,7 +264,32 @@ pub fn classify_text_valence(
 
     if matches!(
         verb.as_str(),
-        "hurla" | "grogna" | "protesta" | "snapped" | "growled" | "yelled" | "screamed" | "snarled"
+        "hurla"
+            | "hurle"
+            | "grogna"
+            | "grogne"
+            | "grommela"
+            | "grommelle"
+            | "aboya"
+            | "aboie"
+            | "gronda"
+            | "gronde"
+            | "tonna"
+            | "tonne"
+            | "maugréa"
+            | "maugrée"
+            | "fulmina"
+            | "fulmine"
+            | "cracha"
+            | "crache"
+            | "rugit"
+            | "protesta"
+            | "proteste"
+            | "snapped"
+            | "growled"
+            | "yelled"
+            | "screamed"
+            | "snarled"
     ) {
         return TextValenceSignal {
             valence: TextValence::NegativeHostile,
@@ -266,7 +302,21 @@ pub fn classify_text_valence(
 
     if matches!(
         verb.as_str(),
-        "ricana" | "railla" | "ironisa" | "plaisanta" | "sneered" | "mocked" | "scoffed"
+        "ricana"
+            | "ricane"
+            | "railla"
+            | "raille"
+            | "ironisa"
+            | "ironise"
+            | "plaisanta"
+            | "plaisante"
+            | "persifla"
+            | "persifle"
+            | "moqua"
+            | "moque"
+            | "sneered"
+            | "mocked"
+            | "scoffed"
     ) {
         return TextValenceSignal {
             valence: TextValence::Ironic,
@@ -374,7 +424,24 @@ pub fn classify_text_valence(
 
     let alarming_verb = matches!(
         verb.as_str(),
-        "s'écria" | "s’écria" | "cria" | "cria-t-il" | "cried" | "shouted" | "exclaimed"
+        "s'écria"
+            | "s’écria"
+            | "s'écrie"
+            | "s’écrie"
+            | "cria"
+            | "cria-t-il"
+            | "crie"
+            | "crie-t-il"
+            | "crie-t-elle"
+            | "s'exclama"
+            | "s’exclama"
+            | "s'exclame"
+            | "s’exclame"
+            | "clama"
+            | "clame"
+            | "cried"
+            | "shouted"
+            | "exclaimed"
     );
 
     if strong_fear_hits >= 1
@@ -1924,5 +1991,27 @@ mod tests {
             .free_note
             .as_deref()
             .is_some_and(|n| n.contains("dubitative")));
+    }
+
+    #[test]
+    fn french_present_tense_speech_verbs_classify_valence() {
+        let bark =
+            classify_text_valence("Avancez !", "Move!", SegmentKind::Dialogue, Some("aboie"));
+        assert_eq!(bark.valence, TextValence::NegativeHostile);
+        assert_eq!(bark.suggested_bucket, EmotionBucket::Anger);
+
+        let hush =
+            classify_text_valence("Silence.", "Quiet.", SegmentKind::Dialogue, Some("murmure"));
+        assert_eq!(hush.valence, TextValence::Whisper);
+        assert_eq!(hush.suggested_bucket, EmotionBucket::Whisper);
+
+        let sneer =
+            classify_text_valence("Bravo.", "Bravo.", SegmentKind::Dialogue, Some("ricane"));
+        assert_eq!(sneer.valence, TextValence::Ironic);
+        assert_eq!(sneer.suggested_bucket, EmotionBucket::Ironic);
+
+        let shout = classify_text_valence("Vite !", "Quick!", SegmentKind::Dialogue, Some("crie"));
+        assert_eq!(shout.valence, TextValence::NegativeFear);
+        assert_eq!(shout.suggested_bucket, EmotionBucket::Fear);
     }
 }

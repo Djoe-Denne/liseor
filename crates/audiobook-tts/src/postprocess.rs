@@ -690,14 +690,16 @@ pub fn apply_adaptive_eos_tail_decay(samples: &mut Vec<f32>, sample_rate: u32) -
     let zcr = crossings as f32 / (tail.len().saturating_sub(1).max(1)) as f32;
 
     if zcr > 0.24 {
-        // Unvoiced fricative tail: overlap-add the final 32 ms grain with exponential decay (150 ms).
-        let grain_len = (((sample_rate as u64) * 32) / 1000)
-            .max(64)
+        // Unvoiced fricative tail: keep release short & natural (55 ms, tau=16 ms) with gentle
+        // 4.8 kHz air roll-off so final `/s, f, ʃ/` fades cleanly into room tone without sounding
+        // artificially stretched or hissy.
+        let grain_len = (((sample_rate as u64) * 18) / 1000)
+            .max(48)
             .min(samples.len() as u64) as usize;
         let hop = (grain_len / 2).max(16);
-        let ext_len = (((sample_rate as u64) * 150) / 1000).max(grain_len as u64) as usize;
-        let xfade_len = (((sample_rate as u64) * 12) / 1000).min((grain_len / 2) as u64) as usize;
-        let tau = (sample_rate as f32) * 0.048;
+        let ext_len = (((sample_rate as u64) * 55) / 1000).max(grain_len as u64) as usize;
+        let xfade_len = (((sample_rate as u64) * 10) / 1000).min((grain_len / 2) as u64) as usize;
+        let tau = (sample_rate as f32) * 0.016;
 
         let grain: Vec<f32> = samples[samples.len() - grain_len..].to_vec();
         let hann: Vec<f32> = (0..grain_len)
@@ -727,18 +729,24 @@ pub fn apply_adaptive_eos_tail_decay(samples: &mut Vec<f32>, sample_rate: u32) -
             step_idx += 1;
         }
         ext.truncate(ext_len);
+        // 1-pole 4.8 kHz low-pass air roll-off so the fading sibilant softens naturally like room air
+        let dt = 1.0 / sample_rate as f32;
+        let rc = 1.0 / (2.0 * std::f32::consts::PI * 4_800.0);
+        let lp_alpha = dt / (rc + dt);
+        let mut lp_state = 0.0f32;
         for (i, s) in ext.iter_mut().enumerate() {
             let w = norm[i].max(0.25);
             let env = (-(i as f32) / tau).exp();
-            // Extra smooth cosine taper over the final 25% of the tail to guarantee exact 0.0
             let t = i as f32 / (ext_len - 1).max(1) as f32;
-            let end_taper = if t > 0.75 {
-                let u = (t - 0.75) / 0.25;
+            let end_taper = if t > 0.65 {
+                let u = (t - 0.65) / 0.35;
                 0.5 * (1.0 + (std::f32::consts::PI * u).cos())
             } else {
                 1.0
             };
-            *s = (*s / w) * env * end_taper;
+            let raw = (*s / w) * env * end_taper;
+            lp_state += lp_alpha * (raw - lp_state);
+            *s = lp_state;
         }
 
         // Crossfade smoothly across the last `xfade_len` samples of the clip.
@@ -821,28 +829,47 @@ pub fn apply_adaptive_eos_tail_decay(samples: &mut Vec<f32>, sample_rate: u32) -
     true
 }
 
-/// Pure-Rust anchor-side pitch shift (`±4.0` semitones max) via WSOLA time-scaling followed by
-/// 4-point Catmull-Rom cubic resampling back to the original duration.
+/// Single-pass pure-Rust anchor conditioning combining WSOLA pace scaling (`pace_factor`) and
+/// optional pitch shifting (`semitones`, `±4.0` max) via ONE WSOLA pass + 4-point Catmull-Rom
+/// cubic resampling.
 ///
-/// Intended strictly for conditioning cached ICL reference anchors per character (never applied to
-/// final synthesized output speech) so Qwen3-TTS generates distinct character voices 100% neurally.
-pub fn pitch_shift_anchor_semitones(samples: &[f32], sample_rate: u32, semitones: f32) -> Vec<f32> {
-    if samples.len() < 256 || sample_rate == 0 || semitones.abs() < 0.15 {
+/// Combining both transformations avoids double-WSOLA phase smearing and high-frequency grain loss
+/// when a character voice shifts both cadence (`0.94x`/`1.06x`) and pitch on an ICL anchor.
+pub fn condition_anchor_pace_and_pitch(
+    samples: &[f32],
+    sample_rate: u32,
+    pace_factor: f32,
+    semitones: f32,
+) -> Vec<f32> {
+    if samples.len() < 256 || sample_rate == 0 {
         return samples.to_vec();
     }
+    let pace = pace_factor.clamp(0.75, 1.35);
+    let need_pace = (pace - 1.0).abs() >= 0.015;
+    let need_pitch = semitones.abs() >= 0.15;
+
+    if !need_pace && !need_pitch {
+        return samples.to_vec();
+    }
+    if !need_pitch {
+        return time_scale_wsola(samples, sample_rate, pace);
+    }
+
     let clamped_st = semitones.clamp(-4.0, 4.0);
-    let ratio = 2.0_f32.powf(clamped_st / 12.0);
-    // Step 1: WSOLA time-scale by `1 / ratio` so resampling at `ratio` restores original duration.
-    let stretched = time_scale_wsola(samples, sample_rate, 1.0 / ratio);
+    let pitch_ratio = 2.0_f32.powf(clamped_st / 12.0);
+    // Single WSOLA pass at combined rate `pace / pitch_ratio`, followed by resampling at
+    // `pitch_ratio`, yields exact target duration `len / pace` and pitch shifted by `clamped_st`.
+    let wsola_rate = (pace / pitch_ratio).clamp(0.65, 1.50);
+    let stretched = time_scale_wsola(samples, sample_rate, wsola_rate);
     if stretched.len() < 8 {
         return samples.to_vec();
     }
-    // Step 2: 4-point Catmull-Rom cubic interpolation at stride `ratio`.
-    let out_len = samples.len();
+
+    let out_len = ((samples.len() as f64) / (pace as f64)).round().max(1.0) as usize;
     let max_idx = (stretched.len() - 1) as isize;
     let mut out = Vec::with_capacity(out_len);
     for i in 0..out_len {
-        let pos = (i as f64) * (ratio as f64);
+        let pos = (i as f64) * (pitch_ratio as f64);
         let i0 = pos.floor() as isize;
         let t = (pos - i0 as f64) as f32;
         let sample_at = |idx: isize| -> f32 { stretched[idx.clamp(0, max_idx) as usize] };
@@ -860,6 +887,15 @@ pub fn pitch_shift_anchor_semitones(samples: &[f32], sample_rate: u32, semitones
         out.push(v.clamp(-1.0, 1.0));
     }
     out
+}
+
+/// Pure-Rust anchor-side pitch shift (`±4.0` semitones max) via WSOLA time-scaling followed by
+/// 4-point Catmull-Rom cubic resampling back to the original duration.
+///
+/// Intended strictly for conditioning cached ICL reference anchors per character (never applied to
+/// final synthesized output speech) so Qwen3-TTS generates distinct character voices 100% neurally.
+pub fn pitch_shift_anchor_semitones(samples: &[f32], sample_rate: u32, semitones: f32) -> Vec<f32> {
+    condition_anchor_pace_and_pitch(samples, sample_rate, 1.0, semitones)
 }
 
 fn crossfade_join(left: &[f32], right: &[f32], xfade_samples: usize) -> Vec<f32> {
@@ -1143,8 +1179,9 @@ mod tests {
         let orig_len = fric.len();
         assert!(apply_adaptive_eos_tail_decay(&mut fric, sr));
         assert!(
-            fric.len() > orig_len + 2_000,
-            "fricative tail must extend smoothly"
+            fric.len() > orig_len + 800 && fric.len() < orig_len + 1_800,
+            "fricative tail must add short natural room release without over-stretching /s/ (got +{} samples)",
+            fric.len() - orig_len
         );
         assert!(
             fric.last().unwrap().abs() < 1e-4,
@@ -1208,5 +1245,11 @@ mod tests {
             (ratio - 2.0_f32.powf(2.0 / 12.0)).abs() < 0.04,
             "expected +2 st freq ratio ~1.122, got {ratio:.3}"
         );
+
+        // Single-pass combined pace + pitch conditioning scales duration and pitch together
+        let combo = condition_anchor_pace_and_pitch(&sig, sr, 0.94, -1.5);
+        let expected_len = (sig.len() as f32 / 0.94).round() as isize;
+        assert!((combo.len() as isize - expected_len).abs() <= 4);
+        assert!(combo.iter().all(|s| s.is_finite()));
     }
 }

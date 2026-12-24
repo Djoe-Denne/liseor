@@ -38,7 +38,7 @@ use audiobook_dag::gemini_tts::GeminiTtsClient;
 use audiobook_dag::modern_qa::ModernBookNlpQa;
 use audiobook_dag::reconcile::{smooth_dag_emotions, SmoothingConfig};
 use audiobook_dag::render::{
-    apply_glossary_to_blocks, apply_ml_micropauses_to_blocks, attach_cast_vocal_cues,
+    apply_glossary_to_blocks, apply_ml_micropauses_to_blocks, attach_cast_vocal_cues_with_dag,
     build_single_narrator_blocks_with_profile, render_single_narrator_clone_with_profile,
     MasteringPreset, ReadingProfile, ReadingStyle,
 };
@@ -1413,7 +1413,7 @@ fn run_render(cmd: &RenderCmd) -> Result<()> {
         );
     }
     if let Some(ref bible) = cast_bible {
-        let attached = attach_cast_vocal_cues(&mut blocks, bible, cmd.chapter_index);
+        let attached = attach_cast_vocal_cues_with_dag(&mut blocks, &dag, bible, cmd.chapter_index);
         println!(
             "  Cast Vocal Sheets: attached Layer 1–3 cues to {attached}/{} blocks (chapter {})",
             blocks.len(),
@@ -1810,7 +1810,7 @@ fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
         audio_arousal_weight: cmd.audio_arousal_weight,
         device: cmd.device.clone(),
         quantize: cmd.quantize.clone(),
-        resume: cmd.resume,
+        resume: reuse,
     })?;
 
     println!(

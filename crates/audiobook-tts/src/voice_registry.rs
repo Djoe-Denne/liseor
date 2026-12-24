@@ -102,8 +102,9 @@ fn default_temperature() -> f64 {
 }
 
 impl PersonaVoiceSpec {
-    /// Resolve the best reference anchor for a requested emotion, falling back to `Neutral`
-    /// and then any available anchor if the exact emotion bucket has not been recorded yet.
+    /// Resolve the best reference anchor for a requested emotion, walking a semantic fallback
+    /// chain (`Anger -> Tense -> Fear`, `Fear -> Tense`, `Ominous -> Tense -> Sad`, `Sad -> Ominous`,
+    /// `Cold -> Ominous`) before falling back to `Neutral` and finally any available anchor.
     pub fn resolve_anchor(
         &self,
         emotion: EmotionBucket,
@@ -111,9 +112,17 @@ impl PersonaVoiceSpec {
         if let Some(clip) = self.anchors.get(&emotion) {
             return Some((emotion, clip));
         }
-        if emotion == EmotionBucket::Ominous {
-            if let Some(clip) = self.anchors.get(&EmotionBucket::Tense) {
-                return Some((EmotionBucket::Tense, clip));
+        let fallbacks: &[EmotionBucket] = match emotion {
+            EmotionBucket::Anger => &[EmotionBucket::Tense, EmotionBucket::Fear],
+            EmotionBucket::Fear => &[EmotionBucket::Tense],
+            EmotionBucket::Ominous => &[EmotionBucket::Tense, EmotionBucket::Sad],
+            EmotionBucket::Sad => &[EmotionBucket::Ominous],
+            EmotionBucket::Cold => &[EmotionBucket::Ominous],
+            _ => &[],
+        };
+        for &fb in fallbacks {
+            if let Some(clip) = self.anchors.get(&fb) {
+                return Some((fb, clip));
             }
         }
         if let Some(clip) = self.anchors.get(&EmotionBucket::Neutral) {
@@ -251,7 +260,7 @@ mod tests {
             },
         );
 
-        // Missing Fear bucket cleanly falls back to Neutral anchor.
+        // Missing Fear bucket cleanly falls back to Neutral anchor when no Tense exists.
         let (resolved_bucket, clip) = lib
             .get("narrator")
             .unwrap()
@@ -259,6 +268,22 @@ mod tests {
             .expect("neutral fallback");
         assert_eq!(resolved_bucket, EmotionBucket::Neutral);
         assert_eq!(clip.wav_path, PathBuf::from("narrator/neutral.wav"));
+
+        // When Tense exists, missing Anger resolves semantically to Tense instead of flat Neutral.
+        lib.get_mut("narrator").unwrap().anchors.insert(
+            EmotionBucket::Tense,
+            VoiceAnchorClip {
+                wav_path: PathBuf::from("narrator/tense.wav"),
+                ref_text: Some("Attention !".into()),
+            },
+        );
+        let (anger_bucket, anger_clip) = lib
+            .get("narrator")
+            .unwrap()
+            .resolve_anchor(EmotionBucket::Anger)
+            .expect("tense semantic fallback");
+        assert_eq!(anger_bucket, EmotionBucket::Tense);
+        assert_eq!(anger_clip.wav_path, PathBuf::from("narrator/tense.wav"));
 
         let json = serde_json::to_string(&lib).unwrap();
         let decoded: VoiceLibrary = serde_json::from_str(&json).unwrap();

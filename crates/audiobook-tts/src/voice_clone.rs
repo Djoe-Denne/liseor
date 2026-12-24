@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use qwen3_tts::{AudioBuffer, Language, QuantizeMode, Qwen3TTS, VoiceClonePrompt};
 
 use crate::emotion::EmotionBucket;
-use crate::postprocess::{pitch_shift_anchor_semitones, time_scale_wsola};
+use crate::postprocess::condition_anchor_pace_and_pitch;
 use crate::voice_registry::{PersonaVoiceSpec, VoiceLibrary};
 use crate::{load_qwen3_model_quantized, ModelSource, SynthesisConfig, SynthesizedClip};
 
@@ -191,32 +191,23 @@ impl VoiceCloneEngine {
                     wav_path.display()
                 )
             })?;
-            if pace_milli != 1000 {
-                let scaled =
-                    time_scale_wsola(&ref_audio.samples, ref_audio.sample_rate, pace_factor);
-                tracing::info!(
-                    "WSOLA ICL anchor conditioning: {}:{}:pace={:.2}x ({:.2}s -> {:.2}s)",
-                    persona.id,
-                    resolved_emotion.as_str(),
-                    pace_factor,
-                    ref_audio.duration(),
-                    scaled.len() as f32 / ref_audio.sample_rate.max(1) as f32
-                );
-                ref_audio = AudioBuffer::new(scaled, ref_audio.sample_rate);
-            }
-            if pitch_centi != 0 {
-                let shifted = pitch_shift_anchor_semitones(
+            if pace_milli != 1000 || pitch_centi != 0 {
+                let conditioned = condition_anchor_pace_and_pitch(
                     &ref_audio.samples,
                     ref_audio.sample_rate,
+                    pace_factor,
                     pitch_factor_st,
                 );
                 tracing::info!(
-                    "Character ICL anchor pitch conditioning: {}:{}:pitch={:+.1}st",
+                    "Single-pass ICL anchor conditioning: {}:{}:pace={:.2}x:pitch={:+.1}st ({:.2}s -> {:.2}s)",
                     persona.id,
                     resolved_emotion.as_str(),
-                    pitch_factor_st
+                    pace_factor,
+                    pitch_factor_st,
+                    ref_audio.duration(),
+                    conditioned.len() as f32 / ref_audio.sample_rate.max(1) as f32
                 );
-                ref_audio = AudioBuffer::new(shifted, ref_audio.sample_rate);
+                ref_audio = AudioBuffer::new(conditioned, ref_audio.sample_rate);
             }
             let ref_text = if icl_active {
                 anchor.ref_text.as_deref()
