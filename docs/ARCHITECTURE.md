@@ -129,18 +129,20 @@ Forced-alignment forensics (`MMS_FA`) revealed that a major part of studio-grade
 - **Whole-Book Ingestion & `.m4b` Packaging (`book.rs`):** Pure-Rust `zip` EPUB reader (`META-INF/container.xml` -> `.opf` manifest/spine -> XHTML paragraph extraction with automatic French/English & Roman-numeral chapter splitting), multi-chapter orchestrator (`liseor book`), and `FFMETADATA1` + `ffmpeg` chaptered AAC `.m4b` packager (`liseor package-m4b`).
 - **Dual Sustained-F0 Pitch-Spike Guard (`render.rs`):** Every synthesized block is inspected immediately after generation. If either its 7-frame rolling-median F0 peak exceeds the anchor reference ceiling (`p95_hi_st`) OR jumps `> p95_hi_st + 2.2 st` above the block's own median F0, Liseor deterministically re-rolls the block with a fresh seed (up to configured attempts) and retains the cleanest candidate.
 - **Pure-Rust Studio Mastering DSP (`crates/audiobook-tts/src/postprocess.rs`):**
-  1. **Vocoder Defizz LPF (`apply_vocoder_defizz_lpf`):** 2nd-order Butterworth low-pass filter at `8,400 Hz` removing 12 Hz RVQ vocoder high-frequency metallic fizz without dulling vocal clarity.
-  2. **Amplitude-Envelope Soft Noise Expander (`apply_soft_noise_expander`):** Downward expander (`-44 dBFS` threshold, `2.6:1` ratio, `-18 dB` floor, `4 ms` attack / `22 ms` release / `25 ms` hold) driving quiet inter-word floors down to `~ -76 dBFS` without hard-gating plosives.
-  3. **Warm Studio Room Tone (`mix_studio_room_tone`):** Steep `~280 Hz` low-pass warm air at `-74 dBFS` bridging inter-block silences seamlessly without broadband hiss.
-  4. **Target RMS Matching & Soft Limiter:** Aligns each block's loudness gently toward the English narrator's dynamic contour (`target_rms_db`) while preserving dynamic range.
+  1. **Dual Mastering Presets (`MasteringPreset`):** `defizz-clean` (4th-order `8.4 kHz` Butterworth defizz LPF, `-33 dBFS` LR2 split-band de-esser at `3.9 kHz`, `-44 dBFS` amplitude-envelope soft noise expander, `-74 dBFS` room tone) for noisy/synthetic anchors; `studio-raw` (preserves full `8–12 kHz` natural studio vocal grain, gentle `-24 dBFS` safety de-esser above `4.8 kHz`, `-60 dBFS` room tone) for clean human studio voices.
+  2. **Adaptive EOS Tail Decay (`apply_adaptive_eos_tail_decay`):** Detects abrupt neural EOS cutoffs (including zero-padded codec frames via `-38 -> -56 dBFS` slope), strips dead trailing zeros, extends unvoiced fricatives (`150 ms`), and warms voiced/syllabic endings (`195 ms` damped `2.2 kHz` vocal/room release).
+  3. **Target RMS Matching & Soft Limiter:** Aligns each block's loudness gently toward the source narrator's dynamic contour (`target_rms_db`) while preserving dynamic range.
+- **Orthogonal Reading Profiles (`ReadingProfile` / `ReadingStyle`):** Decouples delivery style (`neutral`, `literary`, `theatrical`, `faithful`) from voice identity (same 8 anchors, distinct per-anchor activation thresholds, pause ceilings, pause-triggered block splits, RMS range, tempo bounds, and pitch guards).
+- **Local `CastBible` ICL Character Conditioning:** Applies quantized pitch/cadence shifts (`[-3.0, +3.0]` st via WSOLA + 4-point Catmull-Rom resampling) strictly to cached ICL reference prompts for spoken `Dialogue`, preserving the Glokta Rule on `InternalMonologue`.
 
 ---
 
 ## 4. Vendored `qwen3-tts-rs` Patches
 
-`vendor/qwen3-tts-rs` is a stripped vendored copy of `TrevorS/qwen3-tts-rs` (MIT, commit `711ceee07cad92673f86de8997bdf54c30caa49f`) with two focused patches (see `vendor/qwen3-tts-rs/VENDORED.md`):
+`vendor/qwen3-tts-rs` is a stripped vendored copy of `TrevorS/qwen3-tts-rs` (MIT, commit `711ceee07cad92673f86de8997bdf54c30caa49f`) with three focused patches (see `vendor/qwen3-tts-rs/VENDORED.md`):
 - Explicit weight map dropping + CUDA default stream-ordered memory pool trimming (`trim_cuda_mempool`) to avoid Windows WDDM shared-VRAM creep across long multi-block chapters.
 - Variant detection (`config.json`) skipping the unused ICL `speech_encoder` on `VoiceDesign`/`CustomVoice` models (~350–450 MB VRAM saved) and adding `CustomVoice` instruct prefill support.
+- Stochastic GPU `subtalker` sampling (`SubtalkerSamplingConfig`, `sample_subtalker_step` with `dosample=true`, `temperature=0.9`, `top_k=50`, `top_p=1.0`) in `code_predictor.rs`, replacing greedy `argmax()` to preserve fine residual RVQ vocal texture.
 
 ---
 

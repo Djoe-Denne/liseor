@@ -71,3 +71,8 @@ venv/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local Obsidian vault & QMD session notes (NEVER commit copyrighted names/excerpts)
+/obsidian-wiki/
+.obsidian/
+.rust-code-mcp/
