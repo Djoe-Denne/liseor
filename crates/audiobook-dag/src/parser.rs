@@ -262,7 +262,37 @@ const FR_SPEECH_VERBS: &[&str] = &[
     "sifflai",
     "sifflait",
     "siffle",
+    "couina",
+    "couinai",
+    "couinait",
+    "couine",
+    "gronda",
+    "grondai",
+    "grondait",
+    "gronde",
+    "intervenait",
+    "intervint",
+    "intervient",
+    "rugit",
+    "rugis",
+    "rugissait",
+    "haleta",
+    "haletai",
+    "haletait",
+    "halète",
+    "croassa",
+    "croassai",
+    "croassait",
+    "croasse",
+    "hoqueta",
+    "hoquetai",
+    "hoquetait",
+    "hoquette",
 ];
+
+/// French speech past participles conjugated with `être` even without a reflexive clitic
+/// (`est intervenu`, `est intervenue`, `sont intervenus`).
+const FR_ETRE_SPEECH_PARTICIPLES: &[&str] = &["intervenu"];
 
 /// French speech past participles used in compound-tense incises (`a braillé Marcus`,
 /// `ai-je répondu`, `avait murmuré la femme`).
@@ -345,6 +375,12 @@ const FR_SPEECH_PAST_PARTICIPLES: &[&str] = &[
     "rétorqué",
     "gémi",
     "sangloté",
+    "couiné",
+    "grondé",
+    "rugi",
+    "haleté",
+    "croassé",
+    "hoqueté",
 ];
 
 const FR_THOUGHT_VERBS: &[&str] = &[
@@ -554,6 +590,30 @@ pub fn parse_unit_atoms(
         }];
     }
 
+    // 2b. Check orphaned leading comma followed directly by an incise (`, a-t-il murmuré...`),
+    //     left when an upstream sentence split detached the closing quote.
+    if let Some(after_comma) = fr_trim.strip_prefix(',').map(str::trim) {
+        if let Some((inc_len, inc_info)) = match_fr_incise_prefix(after_comma) {
+            let inc_str = after_comma[..inc_len].trim();
+            let rest = after_comma[inc_len..].trim();
+            let mut out = vec![ParsedAtom {
+                fr_text: inc_str.to_string(),
+                segment_kind: SegmentKind::Attribution,
+                incise: Some(inc_info),
+                vocative_addressee: None,
+            }];
+            if !rest.is_empty() {
+                out.push(ParsedAtom {
+                    fr_text: rest.to_string(),
+                    segment_kind: SegmentKind::Narration,
+                    incise: None,
+                    vocative_addressee: None,
+                });
+            }
+            return out;
+        }
+    }
+
     // 3. Determine whether this unit belongs to direct dialogue.
     let starts_fr_dash = starts_with_dialogue_dash(fr_trim);
     let starts_fr_guillemet = fr_trim.starts_with('«');
@@ -625,15 +685,28 @@ pub fn parse_unit_atoms(
     atoms
 }
 
-/// Split mid-sentence French guillemets introduced by `: «`, `. «`, or `, «`.
+/// Split mid-sentence French guillemets introduced by `: «`, `. «`, or `, «`,
+/// tolerating Unicode NBSP (`\u{00a0}`) and narrow NBSP (`\u{202f}`).
 fn split_mid_sentence_guillemet(fr_trim: &str, en_text: &str) -> Option<Vec<ParsedAtom>> {
-    let open_pos = fr_trim
-        .find(": «")
-        .or_else(|| fr_trim.find(":«"))
-        .or_else(|| fr_trim.find(". «"))
-        .or_else(|| fr_trim.find(", «"))?;
-    let guil_pos = open_pos + fr_trim[open_pos..].find('«')?;
-    let lead_end = open_pos + 1;
+    let mut found: Option<(usize, usize)> = None;
+    let mut iter = fr_trim.char_indices().peekable();
+    while let Some((idx, ch)) = iter.next() {
+        if matches!(ch, ':' | '.' | ',') {
+            let mut look = iter.clone();
+            while let Some((_, ws)) = look.peek().copied() {
+                if ws.is_whitespace() {
+                    look.next();
+                } else {
+                    break;
+                }
+            }
+            if let Some((g_idx, '«')) = look.peek().copied() {
+                found = Some((idx + ch.len_utf8(), g_idx));
+                break;
+            }
+        }
+    }
+    let (lead_end, guil_pos) = found?;
     let lead = fr_trim[..lead_end].trim();
     let after_open = fr_trim[guil_pos + '«'.len_utf8()..].trim();
     if lead.is_empty() || after_open.is_empty() {
@@ -1266,9 +1339,6 @@ fn match_fr_compound_incise(
         "a" | "ai" | "as" | "avons" | "avez" | "ont" | "avait" | "avaient" | "avais" | "eut"
     );
     let is_etre = matches!(aux_base, "est" | "suis" | "sont" | "était" | "étaient");
-    if !(is_avoir || is_etre && is_refl_elided) {
-        return None;
-    }
 
     let pp_raw = words[pp_idx]
         .trim_matches(|c: char| !c.is_alphabetic() && c != '-')
@@ -1280,9 +1350,20 @@ fn match_fr_compound_incise(
         pp_raw.strip_suffix('e').unwrap_or(""),
         pp_raw.strip_suffix('s').unwrap_or(""),
     ];
+    let is_nonrefl_etre_speech = is_etre
+        && pp_candidates
+            .iter()
+            .any(|c| !c.is_empty() && FR_ETRE_SPEECH_PARTICIPLES.contains(c));
+    if !(is_avoir || is_etre && is_refl_elided || is_nonrefl_etre_speech) {
+        return None;
+    }
     let matched_speech = pp_candidates
         .iter()
-        .find(|c| !c.is_empty() && FR_SPEECH_PAST_PARTICIPLES.contains(c))
+        .find(|c| {
+            !c.is_empty()
+                && (FR_SPEECH_PAST_PARTICIPLES.contains(c)
+                    || (is_etre && FR_ETRE_SPEECH_PARTICIPLES.contains(c)))
+        })
         .copied();
     let matched_thought = pp_candidates
         .iter()
@@ -2043,5 +2124,49 @@ mod tests {
         assert_eq!(a3.len(), 2, "got: {a3:?}");
         assert_eq!(a3[0].segment_kind, SegmentKind::Dialogue);
         assert_eq!(a3[1].segment_kind, SegmentKind::Attribution);
+    }
+
+    #[test]
+    fn splits_new_speech_verbs_nonrefl_etre_nbsp_and_leading_comma_incise() {
+        for (fr, expected_name) in [
+            ("« Non ! est intervenue Clara.", "Clara"),
+            ("« Suffit ! a grondé le sergent.", "Le sergent"),
+            ("« Dehors ! a rugi Marcus.", "Marcus"),
+            ("« Toi ! a couiné le valet.", "Le valet"),
+            ("« Ha ! a-t-il croassé.", ""),
+            ("« Ça va, a-t-il haleté.", ""),
+            ("« Vite, a hoqueté Nora.", "Nora"),
+        ] {
+            let atoms = parse_unit_atoms(fr, "", false);
+            assert_eq!(atoms.len(), 2, "failed for {fr}: {atoms:?}");
+            assert_eq!(atoms[0].segment_kind, SegmentKind::Dialogue);
+            assert_eq!(atoms[1].segment_kind, SegmentKind::Attribution);
+            if !expected_name.is_empty() {
+                assert_eq!(
+                    atoms[1].incise.as_ref().unwrap().explicit_name.as_deref(),
+                    Some(expected_name),
+                    "wrong speaker for {fr}"
+                );
+            }
+        }
+
+        // NBSP / narrow NBSP around French colon and guillemet
+        let nbsp = parse_unit_atoms(
+            "Il a crié\u{00a0}:\u{202f}«\u{00a0}Qui est là ?\u{00a0}»",
+            "He shouted, “Who is there?”",
+            false,
+        );
+        assert_eq!(nbsp.len(), 2, "got: {nbsp:?}");
+        assert_eq!(nbsp[0].segment_kind, SegmentKind::Narration);
+        assert_eq!(nbsp[1].segment_kind, SegmentKind::Dialogue);
+
+        // Orphaned leading comma before an incise
+        let lead = parse_unit_atoms(
+            ", a-t-il murmuré avec colère.",
+            "he murmured angrily.",
+            false,
+        );
+        assert_eq!(lead.len(), 1, "got: {lead:?}");
+        assert_eq!(lead[0].segment_kind, SegmentKind::Attribution);
     }
 }

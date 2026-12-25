@@ -22,6 +22,7 @@ pub mod review_port;
 pub mod schema;
 #[cfg(feature = "studio")]
 pub mod studio;
+pub mod vad_ml;
 pub mod voice_cluster;
 
 use std::collections::BTreeMap;
@@ -80,6 +81,7 @@ pub use crate::schema::{
     DeliveryNode, EscalationReason, GenderHint, NarrativePerspective, ParagraphNode, SceneNode,
     TransitionKind,
 };
+pub use crate::vad_ml::{extract_vad_cues, VadLinearModel, VadPrediction, VAD_CUE_COUNT};
 pub use crate::voice_cluster::{cluster_dialogue_voices, VoiceFingerprintEngine};
 
 /// Configuration for building a chapter DAG without LLM calls.

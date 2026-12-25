@@ -321,23 +321,27 @@ fn split_en_by_word_index(
         let mut cut = split_span
             .start_byte
             .clamp(full_span.start_byte, full_span.end_byte);
-        // Walk left over an opening quote attached directly to the split word (e.g. `“There’s`).
-        while cut > full_span.start_byte {
-            if let Some((prev_idx, ch)) = en_source_text[full_span.start_byte..cut]
-                .char_indices()
-                .next_back()
-            {
-                if matches!(ch, '“' | '"' | '‘' | '(') {
-                    cut = full_span.start_byte + prev_idx;
-                    continue;
-                }
-            }
-            break;
-        }
         if en_source_text.is_char_boundary(full_span.start_byte)
-            && en_source_text.is_char_boundary(cut)
             && en_source_text.is_char_boundary(full_span.end_byte)
         {
+            // Snap `cut` left to a valid UTF-8 char boundary if an upstream span offset drifted
+            // (e.g. CRLF vs LF line-ending normalization).
+            while cut > full_span.start_byte && !en_source_text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            // Walk left over an opening quote attached directly to the split word (e.g. `“There’s`).
+            while cut > full_span.start_byte {
+                if let Some((prev_idx, ch)) = en_source_text[full_span.start_byte..cut]
+                    .char_indices()
+                    .next_back()
+                {
+                    if matches!(ch, '“' | '"' | '‘' | '(') {
+                        cut = full_span.start_byte + prev_idx;
+                        continue;
+                    }
+                }
+                break;
+            }
             let left = en_source_text[full_span.start_byte..cut].trim().to_string();
             let right = en_source_text[cut..full_span.end_byte].trim().to_string();
             if !left.is_empty() && !right.is_empty() {
