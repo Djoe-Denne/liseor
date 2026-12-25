@@ -44,10 +44,11 @@ pub use crate::book::{
 };
 pub use crate::character_sheet::{
     compile_vocal_sheets, mine_apposition_aliases, mine_book_character_evidence,
-    resolve_vocal_direction, AgeBand, ArcModifier, BaseCadence, BookCastBible, CharacterGender,
-    CharacterSheet, CoreTemperament, DictionAttitude, MinedCharacterEvidence, PhysicalVocalAnatomy,
-    ResolvedVocalDirection, RhetoricalStance, SocialPosture, TemperamentKind, VocalGrain,
-    VocalPlacement, VocalSheet,
+    resolve_vocal_direction, AccentTransferMode, AgeBand, ArcModifier, BaseCadence, BookCastBible,
+    CharacterGender, CharacterSheet, CoreTemperament, DictionAttitude, MinedCharacterEvidence,
+    PhysicalVocalAnatomy, ResolvedVocalDirection, RhetoricalStance, SocialPosture, TemperamentKind,
+    VocalAttitude, VocalGrain, VocalMelody, VocalPlacement, VocalProjection, VocalRegister,
+    VocalResonance, VocalSheet, VocalTexture, VoiceDesignAxes,
 };
 use crate::characters::{extract_narrative_character_mentions, CharacterRegistry, NARRATOR_ID};
 pub use crate::micropause_ml::{
@@ -60,11 +61,12 @@ pub use crate::normalize_fr::{
 use crate::parser::parse_unit_atoms;
 use crate::reconcile::{check_audio_cluster_consistency, reconcile_node};
 pub use crate::render::{
-    apply_mastering_preset, build_single_narrator_blocks,
-    build_single_narrator_blocks_with_profile, render_single_narrator_clone,
-    render_single_narrator_clone_with_options, render_single_narrator_clone_with_profile,
-    synthesize_single_audition_block, AnchorProfileRule, AuditionSynthesizedAudio, MasteringPreset,
-    ReadingProfile, ReadingStyle,
+    apply_mastering_preset, build_blocks_with_options, build_single_narrator_blocks,
+    build_single_narrator_blocks_with_profile, parse_qwen_language, render_single_narrator_clone,
+    render_single_narrator_clone_with_cast, render_single_narrator_clone_with_options,
+    render_single_narrator_clone_with_profile, resolve_cast_block_voice,
+    resolve_cross_lingual_cast_map, synthesize_single_audition_block, AnchorProfileRule,
+    AuditionSynthesizedAudio, MasteringPreset, ReadingProfile, ReadingStyle,
 };
 pub use crate::review_port::{
     apply_cast_character_update, apply_node_patch, atomic_write_json, delete_cast_character,

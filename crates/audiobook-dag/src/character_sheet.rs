@@ -178,6 +178,695 @@ pub struct CharacterSheet {
     pub temperament: CoreTemperament,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub arc_modifiers: Vec<ArcModifier>,
+    /// Optional mutually-exclusive VoiceDesign axes selected deterministically or by an LLM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_design: Option<VoiceDesignAxes>,
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Mutually-Exclusive VoiceDesign Axes (ZH <-> EN <-> FR)
+// ---------------------------------------------------------------------------
+
+/// Axis 2: Mutually exclusive pitch / register class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VocalRegister {
+    SubBass,
+    Bass,
+    Baritone,
+    #[default]
+    Midrange,
+    Contralto,
+    HighLight,
+    Shrill,
+}
+
+/// Axis 3: Glottal phonation / surface texture (1 primary + max 1 compatible secondary).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VocalTexture {
+    #[default]
+    CleanSmooth,
+    Smoky,
+    Gravelly,
+    Hoarse,
+    Cracked,
+    VocalFry,
+    Breathy,
+    Dry,
+    Guttural,
+    Impaired,
+}
+
+/// Axis 4: Dominant vocal-tract resonance cavity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VocalResonance {
+    Chest,
+    Cavernous,
+    WarmWoody,
+    Nasal,
+    ThroatBack,
+    Metallic,
+    Muffled,
+    Crystalline,
+    #[default]
+    Balanced,
+}
+
+/// Axis 5: Baseline vocal projection / volume class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VocalProjection {
+    Booming,
+    #[default]
+    NormalStudio,
+    Subdued,
+    Hushed,
+}
+
+/// Axis 6: Intonation melody & glottal stability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VocalMelody {
+    Monotone,
+    #[default]
+    Steady,
+    Melodic,
+    Quavering,
+    SharpAngular,
+}
+
+/// Axis 8: Durable vocal attitude / intent baseline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VocalAttitude {
+    #[default]
+    Stoic,
+    Sardonic,
+    Cynical,
+    Icy,
+    Warm,
+    Submissive,
+    Commanding,
+    Eerie,
+}
+
+/// Axis 9: Explicit cross-lingual / accent transfer mode for `Qwen3-TTS`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum AccentTransferMode {
+    /// Pure native French: ZH `VoiceDesign` anchor -> `Base x_vector_only=True` + `Language::French`.
+    #[default]
+    NativeFrench,
+    /// Strong foreign accent (1-hop, preserves gravel): `x_vector_only=True` + target `Language`.
+    StrongOverride { language: String },
+    /// Regional accent encoded in Chinese `VoiceDesign` `instruct` (e.g. Scottish brogue + rolled R),
+    /// rendered via `Base ICL` in French.
+    RegionalZh { zh_tag: String },
+    /// Exotic fantasy hybrid accent: anchor generated in `anchor_language`, rendered with
+    /// `Base ICL` using `target_language` phonology (e.g. `Scottish x Russian`, `ZH x Russian`).
+    Hybrid {
+        anchor_language: String,
+        target_language: String,
+    },
+}
+
+/// Mutually-exclusive VoiceDesign descriptor bundle eliminating conflicting prompt terms
+/// (e.g. `sub_bass` + `shrill`, `clean_smooth` + `gravelly`, `booming` + `hushed`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceDesignAxes {
+    pub register: VocalRegister,
+    pub primary_texture: VocalTexture,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_texture: Option<VocalTexture>,
+    pub resonance: VocalResonance,
+    pub projection: VocalProjection,
+    pub melody: VocalMelody,
+    pub cadence: BaseCadence,
+    pub attitude: VocalAttitude,
+    #[serde(default)]
+    pub accent: AccentTransferMode,
+}
+
+impl Default for VoiceDesignAxes {
+    fn default() -> Self {
+        Self {
+            register: VocalRegister::Baritone,
+            primary_texture: VocalTexture::CleanSmooth,
+            secondary_texture: None,
+            resonance: VocalResonance::Balanced,
+            projection: VocalProjection::NormalStudio,
+            melody: VocalMelody::Steady,
+            cadence: BaseCadence::Measured,
+            attitude: VocalAttitude::Stoic,
+            accent: AccentTransferMode::NativeFrench,
+        }
+    }
+}
+
+impl VoiceDesignAxes {
+    /// Canonical deep gravelly literary narrator template validated via controlled A/B tests.
+    pub fn narrator_deep_gravelly() -> Self {
+        Self {
+            register: VocalRegister::SubBass,
+            primary_texture: VocalTexture::Smoky,
+            secondary_texture: Some(VocalTexture::Gravelly),
+            resonance: VocalResonance::Chest,
+            projection: VocalProjection::NormalStudio,
+            melody: VocalMelody::Steady,
+            cadence: BaseCadence::Unhurried,
+            attitude: VocalAttitude::Stoic,
+            accent: AccentTransferMode::NativeFrench,
+        }
+    }
+
+    /// Deterministically validate and resolve contradictory combinations before compiling prompts.
+    /// Returns human-readable descriptions of any conflicts automatically resolved.
+    pub fn validate_and_resolve(&mut self, gender: CharacterGender) -> Vec<String> {
+        let mut fixes = Vec::new();
+
+        // Enforce female register sanity unless explicitly posthuman/unknown.
+        if gender == CharacterGender::Female
+            && matches!(self.register, VocalRegister::SubBass | VocalRegister::Bass)
+        {
+            self.register = VocalRegister::Contralto;
+            fixes.push("female sub_bass/bass mapped to contralto".to_string());
+        }
+
+        // Prevent `CleanSmooth` contradicting any rough/gravelly secondary texture.
+        if let Some(sec) = self.secondary_texture {
+            let rough = |t: VocalTexture| {
+                matches!(
+                    t,
+                    VocalTexture::Smoky
+                        | VocalTexture::Gravelly
+                        | VocalTexture::Hoarse
+                        | VocalTexture::Cracked
+                        | VocalTexture::VocalFry
+                        | VocalTexture::Guttural
+                )
+            };
+            if sec == self.primary_texture
+                || (self.primary_texture == VocalTexture::CleanSmooth && rough(sec))
+                || (rough(self.primary_texture) && sec == VocalTexture::CleanSmooth)
+            {
+                self.secondary_texture = None;
+                fixes.push("removed redundant/conflicting secondary_texture".to_string());
+            }
+        }
+
+        // Prevent bright/crystalline resonance contradicting muffled/cavernous register combinations.
+        if matches!(self.register, VocalRegister::SubBass | VocalRegister::Bass)
+            && self.resonance == VocalResonance::Crystalline
+        {
+            self.resonance = VocalResonance::Chest;
+            fixes.push("bass + crystalline conflict resolved to chest resonance".to_string());
+        }
+        if matches!(
+            self.register,
+            VocalRegister::HighLight | VocalRegister::Shrill
+        ) && self.resonance == VocalResonance::Cavernous
+        {
+            self.resonance = VocalResonance::Nasal;
+            fixes.push("high/shrill + cavernous conflict resolved to nasal".to_string());
+        }
+
+        // Projection vs attitude sanity.
+        if self.projection == VocalProjection::Booming && self.attitude == VocalAttitude::Submissive
+        {
+            self.projection = VocalProjection::Subdued;
+            fixes.push("booming + submissive conflict resolved to subdued".to_string());
+        }
+
+        // Normalize secondary texture if primary is clean and secondary is breathy? Allowed!
+        // Keep `cracked` paired only with compatible aged/rough traits (already handled by `rough`).
+        fixes
+    }
+
+    /// Derive conflict-free [`VoiceDesignAxes`] deterministically from a 4-layer [`CharacterSheet`].
+    pub fn default_from_sheet(sheet: &CharacterSheet) -> Self {
+        let traits = &sheet.anatomy.physical_speech_traits;
+        let traits_low = traits.join(" ").to_lowercase();
+        let is_criarde = has_any_keyword(
+            traits,
+            &[
+                "criard", "perçant", "strident", "aigu", "shrill", "piercing", "fluett", "piping",
+            ],
+        );
+        let is_nasal = has_any_keyword(traits, &["nasillard", "nasal"]);
+        let is_gravel = has_any_keyword(
+            traits,
+            &[
+                "rocailleu",
+                "rauque",
+                "éraill",
+                "cassée",
+                "gravelly",
+                "raspy",
+                "hoarse",
+                "smoky",
+                "fumeur",
+            ],
+        );
+        let is_cracked =
+            has_any_keyword(traits, &["cassée", "chevrot", "cracked", "creak", "quaver"]);
+        let is_metallic = has_any_keyword(traits, &["métallique", "metallic", "robot"]);
+        let is_husky_soft = has_any_keyword(
+            traits,
+            &["douce", "fluette", "souffl", "breathy", "whisper", "soft"],
+        );
+        let is_deep = has_any_keyword(
+            traits,
+            &[
+                "grave",
+                "basse",
+                "caverneu",
+                "stentor",
+                "deep",
+                "bass",
+                "cavernous",
+                "booming",
+            ],
+        );
+
+        let register = match sheet.anatomy.gender {
+            CharacterGender::Female => {
+                if is_criarde || sheet.anatomy.age_band == AgeBand::Child {
+                    VocalRegister::Shrill
+                } else if is_deep || is_gravel {
+                    VocalRegister::Contralto
+                } else if sheet.anatomy.age_band == AgeBand::YoungAdult {
+                    VocalRegister::HighLight
+                } else {
+                    VocalRegister::Midrange
+                }
+            }
+            CharacterGender::NeutralPosthuman => VocalRegister::Midrange,
+            CharacterGender::Male | CharacterGender::Unknown => {
+                if sheet.anatomy.age_band == AgeBand::Child
+                    || is_criarde
+                    || (sheet.social_posture == SocialPosture::SubmissiveWhiny && !is_deep)
+                {
+                    VocalRegister::HighLight
+                } else if is_deep || sheet.social_posture == SocialPosture::Commanding {
+                    VocalRegister::SubBass
+                } else if sheet.social_posture == SocialPosture::MenacingCalm
+                    || matches!(
+                        sheet.temperament.primary,
+                        TemperamentKind::BitingGruff | TemperamentKind::Austere
+                    )
+                {
+                    VocalRegister::Bass
+                } else if matches!(
+                    sheet.anatomy.age_band,
+                    AgeBand::MiddleAged | AgeBand::Elderly
+                ) {
+                    VocalRegister::Baritone
+                } else {
+                    VocalRegister::Midrange
+                }
+            }
+        };
+
+        let (primary_texture, secondary_texture) = if has_any_keyword(
+            traits,
+            &["toothless", "lisp", "sans dents", "stammer", "bégay"],
+        ) {
+            (VocalTexture::Impaired, Some(VocalTexture::Dry))
+        } else if is_cracked && sheet.anatomy.age_band == AgeBand::Elderly {
+            (VocalTexture::Cracked, Some(VocalTexture::Hoarse))
+        } else if is_gravel {
+            (VocalTexture::Smoky, Some(VocalTexture::Gravelly))
+        } else if is_criarde || is_nasal {
+            (VocalTexture::Dry, None)
+        } else if is_husky_soft || sheet.social_posture == SocialPosture::SubmissiveWhiny {
+            (VocalTexture::Breathy, None)
+        } else if matches!(
+            sheet.temperament.primary,
+            TemperamentKind::BitingGruff | TemperamentKind::Choleric
+        ) {
+            (VocalTexture::Hoarse, Some(VocalTexture::Gravelly))
+        } else if matches!(
+            sheet.temperament.primary,
+            TemperamentKind::Malicious | TemperamentKind::Sly
+        ) {
+            (VocalTexture::Dry, Some(VocalTexture::VocalFry))
+        } else {
+            (VocalTexture::CleanSmooth, None)
+        };
+
+        let resonance = if is_metallic {
+            VocalResonance::Metallic
+        } else if is_nasal || sheet.social_posture == SocialPosture::SubmissiveWhiny {
+            VocalResonance::Nasal
+        } else if traits_low.contains("caverneu") || traits_low.contains("cavernous") {
+            VocalResonance::Cavernous
+        } else if matches!(register, VocalRegister::SubBass | VocalRegister::Bass) {
+            VocalResonance::Chest
+        } else if matches!(register, VocalRegister::HighLight | VocalRegister::Shrill) {
+            VocalResonance::ThroatBack
+        } else {
+            VocalResonance::WarmWoody
+        };
+
+        let projection = if has_any_keyword(traits, &["stentor", "tonitruant", "booming", "fort"])
+            || sheet.social_posture == SocialPosture::Commanding
+        {
+            VocalProjection::Booming
+        } else if matches!(
+            sheet.social_posture,
+            SocialPosture::SubmissiveWhiny | SocialPosture::Deferential
+        ) {
+            VocalProjection::Subdued
+        } else if is_husky_soft {
+            VocalProjection::Hushed
+        } else {
+            VocalProjection::NormalStudio
+        };
+
+        let melody = if is_cracked || sheet.anatomy.age_band == AgeBand::Elderly {
+            VocalMelody::Quavering
+        } else if matches!(
+            sheet.social_posture,
+            SocialPosture::Mocking | SocialPosture::Commanding
+        ) || matches!(
+            sheet.temperament.primary,
+            TemperamentKind::Choleric | TemperamentKind::BitingGruff
+        ) {
+            VocalMelody::SharpAngular
+        } else if sheet.temperament.primary == TemperamentKind::Stoic {
+            VocalMelody::Monotone
+        } else {
+            VocalMelody::Steady
+        };
+
+        let cadence = match sheet.social_posture {
+            SocialPosture::MenacingCalm | SocialPosture::Weary => BaseCadence::Unhurried,
+            SocialPosture::SubmissiveWhiny => BaseCadence::Brisk,
+            _ => match sheet.temperament.primary {
+                TemperamentKind::Phlegmatic | TemperamentKind::Stoic | TemperamentKind::Austere => {
+                    BaseCadence::Unhurried
+                }
+                TemperamentKind::Choleric
+                | TemperamentKind::BitingGruff
+                | TemperamentKind::Sly
+                | TemperamentKind::Earnest => BaseCadence::Brisk,
+                _ => BaseCadence::Measured,
+            },
+        };
+
+        let attitude = match sheet.social_posture {
+            SocialPosture::Commanding => VocalAttitude::Commanding,
+            SocialPosture::MenacingCalm => VocalAttitude::Icy,
+            SocialPosture::SubmissiveWhiny | SocialPosture::Deferential => {
+                VocalAttitude::Submissive
+            }
+            SocialPosture::Mocking => VocalAttitude::Sardonic,
+            SocialPosture::Weary => VocalAttitude::Cynical,
+            SocialPosture::Neutral => match sheet.temperament.primary {
+                TemperamentKind::Affable | TemperamentKind::Jovial | TemperamentKind::Docile => {
+                    VocalAttitude::Warm
+                }
+                TemperamentKind::Malicious | TemperamentKind::Sly => VocalAttitude::Icy,
+                TemperamentKind::BitingGruff | TemperamentKind::Phlegmatic => {
+                    VocalAttitude::Cynical
+                }
+                _ => VocalAttitude::Stoic,
+            },
+        };
+
+        let accent = if let Some(ref acc) = sheet.anatomy.accent_or_sociolect {
+            let low = acc.to_lowercase();
+            if low.contains("écoss") || low.contains("ecoss") || low.contains("scott") {
+                AccentTransferMode::RegionalZh {
+                    zh_tag: "苏格兰高地口音和强烈大舌颤音R".to_string(),
+                }
+            } else if low.contains("irland") || low.contains("irish") {
+                AccentTransferMode::RegionalZh {
+                    zh_tag: "爱尔兰英语口音".to_string(),
+                }
+            } else if low.contains("russ") || low.contains("slav") {
+                AccentTransferMode::StrongOverride {
+                    language: "Russian".to_string(),
+                }
+            } else if low.contains("ital") {
+                AccentTransferMode::StrongOverride {
+                    language: "Italian".to_string(),
+                }
+            } else if low.contains("allem") || low.contains("german") {
+                AccentTransferMode::StrongOverride {
+                    language: "German".to_string(),
+                }
+            } else if low.contains("espagn") || low.contains("span") {
+                AccentTransferMode::StrongOverride {
+                    language: "Spanish".to_string(),
+                }
+            } else if low.contains("portug") {
+                AccentTransferMode::StrongOverride {
+                    language: "Portuguese".to_string(),
+                }
+            } else if low.contains("japon") || low.contains("japan") {
+                AccentTransferMode::StrongOverride {
+                    language: "Japanese".to_string(),
+                }
+            } else if low.contains("coré") || low.contains("core") || low.contains("korean") {
+                AccentTransferMode::StrongOverride {
+                    language: "Korean".to_string(),
+                }
+            } else if low.contains("chinois") || low.contains("chinese") {
+                AccentTransferMode::RegionalZh {
+                    zh_tag: String::new(),
+                }
+            } else {
+                AccentTransferMode::NativeFrench
+            }
+        } else {
+            AccentTransferMode::NativeFrench
+        };
+
+        let mut axes = Self {
+            register,
+            primary_texture,
+            secondary_texture,
+            resonance,
+            projection,
+            melody,
+            cadence,
+            attitude,
+            accent,
+        };
+        axes.validate_and_resolve(sheet.anatomy.gender);
+        axes
+    }
+
+    /// Anchor synthesis language for `VoiceDesign` (`"English"` for regional English brogues
+    /// like Scottish/Irish so `ICL` carries the brogue, `"Chinese"` otherwise for richest priors).
+    pub fn anchor_language(&self) -> &'static str {
+        match &self.accent {
+            AccentTransferMode::RegionalZh { zh_tag } if !zh_tag.is_empty() => "English",
+            AccentTransferMode::Hybrid {
+                anchor_language, ..
+            } if anchor_language.eq_ignore_ascii_case("english") => "English",
+            _ => "Chinese",
+        }
+    }
+
+    /// Whether `Base` voice cloning should run in `x_vector_only_mode=True` (strips source
+    /// phonetics completely for pure French or clean 1-hop `language=` overrides).
+    pub fn use_xvec_only(&self) -> bool {
+        matches!(
+            self.accent,
+            AccentTransferMode::NativeFrench | AccentTransferMode::StrongOverride { .. }
+        )
+    }
+
+    /// Target `Language` token passed to `VoiceCloneEngine` when rendering French text.
+    pub fn target_language_override(&self) -> Option<&str> {
+        match &self.accent {
+            AccentTransferMode::StrongOverride { language } => Some(language.as_str()),
+            AccentTransferMode::Hybrid {
+                target_language, ..
+            } => Some(target_language.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Compile a pure, concise, conflict-free Chinese `instruct` string matching
+    /// `docs/ZH_VOICE_DESIGN_LEXICON.md` (`[Age+Gender] + [Accent] + [Register] + [Resonance] +
+    /// [Texture] + [Projection] + [Melody] + [Cadence] + [Attitude] + close dry studio cue`).
+    pub fn compile_zh_instruct(&self, gender: CharacterGender, age: AgeBand) -> String {
+        let age_zh = match age {
+            AgeBand::Child => "儿童",
+            AgeBand::YoungAdult => "二十五岁青年",
+            AgeBand::Adult | AgeBand::Unknown => "四十岁成年",
+            AgeBand::MiddleAged => "五十岁中年",
+            AgeBand::Elderly => "六十八岁老年",
+            AgeBand::Ageless => "沉稳成熟",
+        };
+        let gender_zh = match gender {
+            CharacterGender::Female => "女性",
+            CharacterGender::Male | CharacterGender::Unknown => "男性",
+            CharacterGender::NeutralPosthuman => "中性声音",
+        };
+        let reg_zh = match self.register {
+            VocalRegister::SubBass => "极低沉厚实的低音炮嗓音",
+            VocalRegister::Bass => "低沉稳重的男低音",
+            VocalRegister::Baritone => "中低音浑厚嗓音",
+            VocalRegister::Midrange => "自然中音音域",
+            VocalRegister::Contralto => "极低沉的成熟女低音御姐嗓音",
+            VocalRegister::HighLight => "偏高清亮单薄的音色",
+            VocalRegister::Shrill => "尖细高亢略刺耳的高音",
+        };
+        let tex_zh = |t: VocalTexture| match t {
+            VocalTexture::CleanSmooth => "干净圆润无杂音",
+            VocalTexture::Smoky => "明显沙哑烟嗓",
+            VocalTexture::Gravelly => "粗粝沧桑颗粒感",
+            VocalTexture::Hoarse => "沙哑摩擦音丰富",
+            VocalTexture::Cracked => "苍老破锣嗓破裂感",
+            VocalTexture::VocalFry => "自然低频气泡音",
+            VocalTexture::Breathy => "轻柔气声呼吸感明显",
+            VocalTexture::Dry => "干涩紧绷缺乏润泽",
+            VocalTexture::Guttural => "粗糙喉音厚重",
+            VocalTexture::Impaired => "咬字含混口齿不全",
+        };
+        let res_zh = match self.resonance {
+            VocalResonance::Chest => "胸腔共鸣极强",
+            VocalResonance::Cavernous => "深沉空洞的低频共振",
+            VocalResonance::WarmWoody => "温润醇厚的共鸣",
+            VocalResonance::Nasal => "明显鼻音偏尖窄",
+            VocalResonance::ThroatBack => "口腔靠后紧绷发声",
+            VocalResonance::Metallic => "冷硬金属感共鸣",
+            VocalResonance::Muffled => "闷沉内收",
+            VocalResonance::Crystalline => "清脆通透",
+            VocalResonance::Balanced => "自然均衡共鸣",
+        };
+        let proj_zh = match self.projection {
+            VocalProjection::Booming => "音量洪亮威严不喊不吼",
+            VocalProjection::NormalStudio => "音量适中稳定",
+            VocalProjection::Subdued => "音量偏低克制拘谨",
+            VocalProjection::Hushed => "轻声低语贴近耳边",
+        };
+        let mel_zh = match self.melody {
+            VocalMelody::Monotone => "语调平直克制",
+            VocalMelody::Steady => "语调沉稳自然",
+            VocalMelody::Melodic => "语调抑扬顿挫富有音乐感",
+            VocalMelody::Quavering => "声音微微颤抖显出苍老或紧张",
+            VocalMelody::SharpAngular => "咬字干脆犀利节奏棱角分明",
+        };
+        let cad_zh = match self.cadence {
+            BaseCadence::Unhurried => "语速沉稳偏慢",
+            BaseCadence::Measured => "语速平稳适中",
+            BaseCadence::Brisk => "语速偏快干脆利落",
+        };
+        let att_zh = match self.attitude {
+            VocalAttitude::Stoic => "冷静克制充满故事感",
+            VocalAttitude::Sardonic => "带一丝戏谑讽刺",
+            VocalAttitude::Cynical => "疲惫冷漠又透着沧桑",
+            VocalAttitude::Icy => "阴冷沉静有压迫感",
+            VocalAttitude::Warm => "温和亲切",
+            VocalAttitude::Submissive => "卑微讨好畏缩谨慎",
+            VocalAttitude::Commanding => "威严果断充满压迫感",
+            VocalAttitude::Eerie => "诡秘阴沉富有宿命感",
+        };
+
+        let mut parts = vec![format!("{age_zh}{gender_zh}")];
+        if let AccentTransferMode::RegionalZh { zh_tag } = &self.accent {
+            if !zh_tag.trim().is_empty() {
+                parts.push(format!("说话带有浓重{}", zh_tag.trim()));
+            }
+        }
+        parts.push(reg_zh.to_string());
+        parts.push(res_zh.to_string());
+        if let Some(sec) = self.secondary_texture {
+            parts.push(format!(
+                "带有{}与{}",
+                tex_zh(self.primary_texture),
+                tex_zh(sec)
+            ));
+        } else {
+            parts.push(format!("带有{}", tex_zh(self.primary_texture)));
+        }
+        parts.push(proj_zh.to_string());
+        parts.push(mel_zh.to_string());
+        parts.push(cad_zh.to_string());
+        parts.push(att_zh.to_string());
+        parts.push("录音棚近距干声。".to_string());
+        parts.join("，")
+    }
+
+    pub fn display_en(&self) -> String {
+        let tex = match self.secondary_texture {
+            Some(s) => format!("{:?}+{:?}", self.primary_texture, s),
+            None => format!("{:?}", self.primary_texture),
+        };
+        format!(
+            "{:?} | {} | {:?} | {:?} | {:?} | {:?} | {:?} | {:?}",
+            self.register,
+            tex,
+            self.resonance,
+            self.projection,
+            self.melody,
+            self.cadence,
+            self.attitude,
+            self.accent
+        )
+    }
+
+    pub fn display_fr(&self) -> String {
+        let reg = match self.register {
+            VocalRegister::SubBass => "basse profonde",
+            VocalRegister::Bass => "basse",
+            VocalRegister::Baritone => "baryton",
+            VocalRegister::Midrange => "médium",
+            VocalRegister::Contralto => "contralto",
+            VocalRegister::HighLight => "aigu léger",
+            VocalRegister::Shrill => "criarde/perçante",
+        };
+        let tex_fr = |t: VocalTexture| match t {
+            VocalTexture::CleanSmooth => "lisse/propre",
+            VocalTexture::Smoky => "fumée",
+            VocalTexture::Gravelly => "rocailleuse",
+            VocalTexture::Hoarse => "rauque",
+            VocalTexture::Cracked => "cassée",
+            VocalTexture::VocalFry => "vocal fry",
+            VocalTexture::Breathy => "soufflée",
+            VocalTexture::Dry => "sèche",
+            VocalTexture::Guttural => "gutturale",
+            VocalTexture::Impaired => "élocution altérée",
+        };
+        let tex = match self.secondary_texture {
+            Some(s) => format!("{}+{}", tex_fr(self.primary_texture), tex_fr(s)),
+            None => tex_fr(self.primary_texture).to_string(),
+        };
+        let res = match self.resonance {
+            VocalResonance::Chest => "poitrine",
+            VocalResonance::Cavernous => "caverneuse",
+            VocalResonance::WarmWoody => "boisée",
+            VocalResonance::Nasal => "nasillarde",
+            VocalResonance::ThroatBack => "gorge serrée",
+            VocalResonance::Metallic => "métallique",
+            VocalResonance::Muffled => "étouffée",
+            VocalResonance::Crystalline => "cristalline",
+            VocalResonance::Balanced => "équilibrée",
+        };
+        let acc = match &self.accent {
+            AccentTransferMode::NativeFrench => "FR pur".to_string(),
+            AccentTransferMode::StrongOverride { language } => format!("accent {language} fort"),
+            AccentTransferMode::RegionalZh { zh_tag } => {
+                if zh_tag.is_empty() {
+                    "accent ZH".to_string()
+                } else {
+                    format!("régional ({zh_tag})")
+                }
+            }
+            AccentTransferMode::Hybrid {
+                anchor_language,
+                target_language,
+            } => format!("hybride {anchor_language}×{target_language}"),
+        };
+        format!("{reg} | {tex} | {res} | {acc}")
+    }
 }
 
 /// Lever 1: Relative pitch placement inside the single locked narrator's natural vocal range.
@@ -253,6 +942,32 @@ pub struct VocalSheet {
     /// Optional transcript for `custom_anchor_wav`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_anchor_text: Option<String>,
+    /// When `Some(true)`, clone `custom_anchor_wav` in `x_vector_only` mode (strips source phonetics).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_anchor_xvec_only: Option<bool>,
+    /// Optional Qwen3-TTS `Language` override when synthesizing French text with `custom_anchor_wav`
+    /// (e.g. `"Russian"`, `"Italian"`, `"German"` for authentic accents / fantasy hybrids).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_anchor_language: Option<String>,
+    /// Optional French shouted/high-arousal reference WAV used in `Base ICL` mode strictly for
+    /// isolated shouted dialogue (`EmotionBucket::Anger`, high intensity / F0 peak).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_anchor_anger_wav: Option<String>,
+    /// Exact French transcript matching `custom_anchor_anger_wav`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_anchor_anger_text: Option<String>,
+    /// Mutually-exclusive VoiceDesign axes driving deterministic Chinese `instruct` compilation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_design: Option<VoiceDesignAxes>,
+    /// Compiled pure Chinese `VoiceDesign` prompt (`docs/ZH_VOICE_DESIGN_LEXICON.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zh_instruct: Option<String>,
+    /// Human-readable French summary of `voice_design`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_fr: Option<String>,
+    /// Human-readable English summary of `voice_design`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_en: Option<String>,
     /// Provenance tag (`"deterministic"`, `"human"`, `"llm"`) for HITL/adapter auditing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewed_by: Option<String>,
@@ -403,20 +1118,39 @@ pub fn compile_vocal_sheets(sheets: &[CharacterSheet]) -> Vec<VocalSheet> {
     for sheet in sheets {
         let traits = &sheet.anatomy.physical_speech_traits;
 
-        // 1. Placement from gender + age + durable temperament
+        // 1. Placement from gender + age + explicit cues + social posture + durable temperament
+        let is_high_or_whiny = has_any_keyword(
+            traits,
+            &[
+                "criard",
+                "perçant",
+                "strident",
+                "aigu",
+                "shrill",
+                "piercing",
+                "fluett",
+                "piping",
+                "nasillard",
+            ],
+        ) || sheet.social_posture == SocialPosture::SubmissiveWhiny;
         let mut placement = match sheet.anatomy.gender {
             CharacterGender::Female => VocalPlacement::LightSoft,
-            CharacterGender::Male => match sheet.anatomy.age_band {
-                AgeBand::Child => VocalPlacement::LightSoft,
-                AgeBand::MiddleAged | AgeBand::Elderly => VocalPlacement::ChestDeep,
-                _ => match sheet.temperament.primary {
-                    TemperamentKind::Phlegmatic
-                    | TemperamentKind::Stoic
-                    | TemperamentKind::Austere
-                    | TemperamentKind::BitingGruff => VocalPlacement::ChestDeep,
-                    _ => VocalPlacement::Neutral,
-                },
-            },
+            CharacterGender::Male => {
+                if is_high_or_whiny || sheet.anatomy.age_band == AgeBand::Child {
+                    VocalPlacement::LightSoft
+                } else {
+                    match sheet.anatomy.age_band {
+                        AgeBand::MiddleAged | AgeBand::Elderly => VocalPlacement::ChestDeep,
+                        _ => match sheet.temperament.primary {
+                            TemperamentKind::Phlegmatic
+                            | TemperamentKind::Stoic
+                            | TemperamentKind::Austere
+                            | TemperamentKind::BitingGruff => VocalPlacement::ChestDeep,
+                            _ => VocalPlacement::Neutral,
+                        },
+                    }
+                }
+            }
             CharacterGender::NeutralPosthuman | CharacterGender::Unknown => VocalPlacement::Neutral,
         };
 
@@ -557,6 +1291,17 @@ pub fn compile_vocal_sheets(sheets: &[CharacterSheet]) -> Vec<VocalSheet> {
             _ => None,
         };
 
+        let mut axes = sheet
+            .voice_design
+            .clone()
+            .unwrap_or_else(|| VoiceDesignAxes::default_from_sheet(sheet));
+        axes.validate_and_resolve(sheet.anatomy.gender);
+        let zh_instruct = axes.compile_zh_instruct(sheet.anatomy.gender, sheet.anatomy.age_band);
+        let display_fr = axes.display_fr();
+        let display_en = axes.display_en();
+        let custom_anchor_xvec_only = Some(axes.use_xvec_only());
+        let custom_anchor_language = axes.target_language_override().map(str::to_string);
+
         out.push(VocalSheet {
             character_id: sheet.character_id.clone(),
             placement,
@@ -571,6 +1316,14 @@ pub fn compile_vocal_sheets(sheets: &[CharacterSheet]) -> Vec<VocalSheet> {
             anchor_bias,
             custom_anchor_wav: None,
             custom_anchor_text: None,
+            custom_anchor_xvec_only,
+            custom_anchor_language,
+            custom_anchor_anger_wav: None,
+            custom_anchor_anger_text: None,
+            voice_design: Some(axes),
+            zh_instruct: Some(zh_instruct),
+            display_fr: Some(display_fr),
+            display_en: Some(display_en),
             reviewed_by: Some("deterministic".to_string()),
         });
     }
@@ -1436,6 +2189,7 @@ pub fn build_deterministic_character_sheets(
                 secondary_traits: Vec::new(),
             },
             arc_modifiers,
+            voice_design: None,
         });
     }
     sheets
@@ -1498,6 +2252,7 @@ mod tests {
                 condition: "exhausted_pain_flare".into(),
                 delivery_shift: "tighter clipped breath, slower cadence".into(),
             }],
+            voice_design: None,
         };
 
         let vocals = compile_vocal_sheets(std::slice::from_ref(&glokta));
@@ -1550,6 +2305,7 @@ mod tests {
                 secondary_traits: vec![],
             },
             arc_modifiers: vec![],
+            voice_design: None,
         };
         let char_b = CharacterSheet {
             character_id: "char_b".into(),
@@ -1628,5 +2384,85 @@ Aldric reprit sa marche.";
             roster.iter().any(|(id, _, _)| id == "le_petit_apprenti"),
             "unlinked nominal speaker 'le petit apprenti' must be discovered generically: {roster:?}"
         );
+    }
+
+    #[test]
+    fn voice_design_axes_resolves_conflicts_and_compiles_pure_zh() {
+        let mut axes = VoiceDesignAxes {
+            register: VocalRegister::SubBass,
+            primary_texture: VocalTexture::CleanSmooth,
+            secondary_texture: Some(VocalTexture::Gravelly),
+            resonance: VocalResonance::Crystalline,
+            projection: VocalProjection::Booming,
+            melody: VocalMelody::Steady,
+            cadence: BaseCadence::Unhurried,
+            attitude: VocalAttitude::Submissive,
+            accent: AccentTransferMode::NativeFrench,
+        };
+        let fixes = axes.validate_and_resolve(CharacterGender::Female);
+        assert!(fixes.len() >= 3, "expected multiple fixes, got {fixes:?}");
+        assert_eq!(axes.register, VocalRegister::Contralto);
+        assert_eq!(axes.secondary_texture, None);
+        assert_eq!(axes.projection, VocalProjection::Subdued);
+
+        let mut male_axes = VoiceDesignAxes {
+            register: VocalRegister::SubBass,
+            primary_texture: VocalTexture::CleanSmooth,
+            secondary_texture: Some(VocalTexture::Gravelly),
+            resonance: VocalResonance::Crystalline,
+            ..Default::default()
+        };
+        let male_fixes = male_axes.validate_and_resolve(CharacterGender::Male);
+        assert!(male_fixes.iter().any(|f| f.contains("crystalline")));
+        assert_eq!(male_axes.resonance, VocalResonance::Chest);
+
+        let zh = VoiceDesignAxes::narrator_deep_gravelly()
+            .compile_zh_instruct(CharacterGender::Male, AgeBand::MiddleAged);
+        assert!(
+            !zh.chars().any(|c| c.is_ascii_alphabetic()),
+            "native ZH narrator prompt must contain zero ASCII letters: {zh}"
+        );
+        assert!(zh.contains("低音炮") && zh.contains("烟嗓") && zh.contains("胸腔共鸣"));
+
+        let scot = VoiceDesignAxes {
+            accent: AccentTransferMode::RegionalZh {
+                zh_tag: "苏格兰高地口音和强烈大舌颤音R".to_string(),
+            },
+            ..VoiceDesignAxes::narrator_deep_gravelly()
+        };
+        assert_eq!(scot.anchor_language(), "English");
+        assert!(!scot.use_xvec_only());
+        assert!(scot
+            .compile_zh_instruct(CharacterGender::Male, AgeBand::MiddleAged)
+            .contains("苏格兰高地"));
+    }
+
+    #[test]
+    fn elderly_submissive_whiny_maps_to_light_soft_not_chest_deep() {
+        let sheet = CharacterSheet {
+            character_id: "clerk".into(),
+            canonical_name: "Commis".into(),
+            aliases: Vec::new(),
+            social_role: Some("scribe".into()),
+            social_posture: SocialPosture::SubmissiveWhiny,
+            anatomy: PhysicalVocalAnatomy {
+                gender: CharacterGender::Male,
+                age_band: AgeBand::Elderly,
+                physical_speech_traits: vec!["voix criarde".into()],
+                ..Default::default()
+            },
+            temperament: CoreTemperament {
+                primary: TemperamentKind::Docile,
+                secondary_traits: Vec::new(),
+            },
+            arc_modifiers: Vec::new(),
+            voice_design: None,
+        };
+        let vocals = compile_vocal_sheets(&[sheet]);
+        assert_eq!(vocals[0].placement, VocalPlacement::LightSoft);
+        let axes = vocals[0].voice_design.as_ref().expect("axes compiled");
+        assert_eq!(axes.register, VocalRegister::HighLight);
+        assert_eq!(axes.projection, VocalProjection::Subdued);
+        assert_eq!(axes.attitude, VocalAttitude::Submissive);
     }
 }

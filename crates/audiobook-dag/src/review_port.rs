@@ -884,6 +884,7 @@ mod tests {
                     secondary_traits: Vec::new(),
                 },
                 arc_modifiers: Vec::new(),
+                voice_design: None,
             },
             CharacterSheet {
                 character_id: "le_commandant".into(),
@@ -894,6 +895,7 @@ mod tests {
                 anatomy: PhysicalVocalAnatomy::default(),
                 temperament: CoreTemperament::default(),
                 arc_modifiers: Vec::new(),
+                voice_design: None,
             },
         ];
         let vocal_sheets = compile_vocal_sheets(&chars);

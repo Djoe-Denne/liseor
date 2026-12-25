@@ -1312,6 +1312,7 @@ mod tests {
                 secondary_traits: Vec::new(),
             },
             arc_modifiers: Vec::new(),
+            voice_design: None,
         };
         let vocal = VocalSheet {
             character_id: "aldric".into(),
@@ -1327,6 +1328,14 @@ mod tests {
             anchor_bias: Some(EmotionBucket::Ominous),
             custom_anchor_wav: None,
             custom_anchor_text: None,
+            custom_anchor_xvec_only: None,
+            custom_anchor_language: None,
+            custom_anchor_anger_wav: None,
+            custom_anchor_anger_text: None,
+            voice_design: None,
+            zh_instruct: None,
+            display_fr: None,
+            display_en: None,
             reviewed_by: Some("human".into()),
         };
 

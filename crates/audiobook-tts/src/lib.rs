@@ -76,6 +76,10 @@ pub struct SynthesisConfig {
     pub repetition_penalty: f64,
     pub max_frames: usize,
     pub seed: Option<u64>,
+    /// Optional override for residual RVQ `CodePredictor` (`subtalker`) sampling temperature
+    /// (`None` preserves the vendored official default `0.9`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtalker_temperature: Option<f64>,
 }
 
 impl Default for SynthesisConfig {
@@ -87,13 +91,14 @@ impl Default for SynthesisConfig {
             repetition_penalty: 1.05,
             max_frames: 1024,
             seed: None,
+            subtalker_temperature: None,
         }
     }
 }
 
 impl SynthesisConfig {
     pub fn into_qwen_options(self) -> SynthesisOptions {
-        SynthesisOptions {
+        let mut opts = SynthesisOptions {
             max_length: self.max_frames,
             temperature: self.temperature.unwrap_or(0.75),
             top_k: self.top_k,
@@ -101,7 +106,12 @@ impl SynthesisConfig {
             repetition_penalty: self.repetition_penalty,
             seed: self.seed,
             ..SynthesisOptions::default()
+        };
+        if let Some(st) = self.subtalker_temperature {
+            opts.subtalker.dosample = true;
+            opts.subtalker.temperature = st.clamp(0.1, 1.5);
         }
+        opts
     }
 }
 

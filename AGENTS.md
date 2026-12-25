@@ -10,6 +10,7 @@
 - Do not add mid-paragraph `Neutral <-> Ironic` anchor swaps on `Qwen3-TTS-1.7B-Base` ICL; swapping between anchors with different baseline pitches introduces audible timbre cliffs.
 - Document every patch to `vendor/qwen3-tts-rs` cleanly (see `vendor/qwen3-tts-rs/VENDORED.md`). The vendored `CodePredictor` must keep stochastic `subtalker` sampling (`dosample=true`, `temperature=0.9`, `top_k=50`, `top_p=1.0`) rather than greedy `argmax`, which strips fine residual RVQ vocal texture.
 - Keep `--breath` disabled (`false`) by default; synthetic pink-noise breaths can sound abrupt in natural pauses.
+- For synthetic `Qwen3-TTS-12Hz-1.7B-VoiceDesign` anchors, write `instruct` strictly in pure Chinese or pure English (never mixed French, fake Hz targets, or conflicting low+bright descriptors). Native Chinese descriptors (`低音炮`/`烟嗓`/`沙哑`/`颗粒感`/`气泡音`) unlock deep gravelly voices; transfer them to pure native French via `Base` **`x_vector_only_mode=True`**, or toggle **`ICL` (`x_vector_only_mode=False`)** with the source transcript only when an intentional foreign accent is desired (verified ZH/EN; `Italian`/`Russian` rolled-R via `x_vector_only=True` + `language=` override).
 
 ## Explore and verify
 

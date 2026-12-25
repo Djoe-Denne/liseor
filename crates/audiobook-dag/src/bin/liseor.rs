@@ -30,7 +30,8 @@ use audiobook_dag::book::{
 };
 use audiobook_dag::character_sheet::{
     build_deterministic_character_sheets, compile_vocal_sheets, discover_book_roster_deterministic,
-    mine_book_character_evidence,
+    mine_book_character_evidence, AgeBand, CharacterGender, CharacterSheet, CoreTemperament,
+    PhysicalVocalAnatomy, SocialPosture, TemperamentKind, VoiceDesignAxes,
 };
 use audiobook_dag::enrich::enrich_chapter_dag_abc;
 use audiobook_dag::gemini::{load_gemini_api_key, CharacterLedger, GeminiDialogueClient};
@@ -39,8 +40,8 @@ use audiobook_dag::modern_qa::ModernBookNlpQa;
 use audiobook_dag::reconcile::{smooth_dag_emotions, SmoothingConfig};
 use audiobook_dag::render::{
     apply_glossary_to_blocks, apply_ml_micropauses_to_blocks, attach_cast_vocal_cues_with_dag,
-    build_single_narrator_blocks_with_profile, render_single_narrator_clone_with_options,
-    MasteringPreset, ReadingProfile, ReadingStyle,
+    build_blocks_with_options, parse_qwen_language, render_single_narrator_clone_with_cast,
+    resolve_cross_lingual_cast_map, MasteringPreset, ReadingProfile, ReadingStyle,
 };
 use audiobook_dag::{
     arbitrate_dag_emotions, build_chapter_dag, build_fr_only_chapter_dag, normalize_fr_for_tts,
@@ -54,7 +55,9 @@ use audiobook_prosody::{
     ChapterProsodyReport, ProsodyConfig,
 };
 use audiobook_tts::{
-    EmotionBucket, ModelSource, PersonaVoiceSpec, QuantizeMode, VoiceAnchorClip, VoiceCloneEngine,
+    postprocess::{apply_edge_fades, normalize_rms_db, trim_silence},
+    AudioBuffer, EmotionBucket, ModelSource, PersonaVoiceSpec, QuantizeMode, SynthesisConfig,
+    VoiceAnchorClip, VoiceCloneEngine, VoiceDesignEngine,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
@@ -85,6 +88,9 @@ enum Commands {
 
     /// Stage 3 (Whole-Book): Mine verbatim cues and compile editable 4-layer cast_vocal_sheets.json.
     CastBible(CastBibleCmd),
+
+    /// Stage 3b (Synthetic Voices): Synthesize pure-Chinese VoiceDesign anchors per character + optional narrator.
+    DesignCast(DesignCastCmd),
 
     /// Stage 4: Run optional emotion2vec+ ONNX SER and 3-source Valence x Arousal (+ Dominance) arbitration.
     Arbitrate(ArbitrateCmd),
@@ -318,6 +324,50 @@ struct CastBibleCmd {
 }
 
 #[derive(Args, Debug)]
+struct DesignCastCmd {
+    /// Input whole-book `cast_vocal_sheets.json` produced by `liseor cast-bible`.
+    #[arg(long)]
+    cast_bible: PathBuf,
+
+    /// Local directory containing `Qwen3-TTS-12Hz-1.7B-VoiceDesign`.
+    #[arg(long)]
+    voice_design_dir: PathBuf,
+
+    /// Output directory for `_anchors/<id>.wav`, `CATALOG.md`, and `cast_vocal_sheets_voiced.json`.
+    #[arg(long)]
+    out_dir: PathBuf,
+
+    /// Include a synthetic deep-gravelly `"narrator"` anchor when absent from `cast_vocal_sheets.json`.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    with_narrator: bool,
+
+    /// Also synthesize a French shouted `anger` ICL anchor per non-narrator character so isolated
+    /// shouts (`intensity >= 0.88` or `F0 p90 >= 12 st`) project genuine vocal fury.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    with_anger_anchors: bool,
+
+    /// Optional pure-Chinese `instruct` override for the synthetic `"narrator"` anchor.
+    #[arg(long)]
+    narrator_zh_instruct: Option<String>,
+
+    /// Execution device for `VoiceDesign` (`cuda` or `cpu`).
+    #[arg(long, default_value = "cuda")]
+    device: String,
+
+    /// Base deterministic seed incremented per character so anchors stay acoustically distinct.
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+
+    /// Optional residual RVQ `subtalker` sampling temperature override (`0.9` official default).
+    #[arg(long)]
+    subtalker_temp: Option<f64>,
+
+    /// Reuse existing non-empty anchor WAVs under `<out_dir>/_anchors/`.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    resume: bool,
+}
+
+#[derive(Args, Debug)]
 struct ArbitrateCmd {
     /// Input `ChapterDag` JSON produced by `liseor dag`.
     #[arg(long)]
@@ -450,7 +500,7 @@ struct RenderCmd {
     ml_micropauses: bool,
 
     /// Enable surgical TD-PSOLA elongation strictly on French tonic vowel nuclei for emphasized words.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     tonic_emphasis: bool,
 
     /// Enable synthetic inhalation breaths on large rising shocks (default `false`).
@@ -482,6 +532,14 @@ struct RenderCmd {
     /// On-the-fly weight quantization for local Qwen3-TTS (`none`, `q8`, `q4`).
     #[arg(long, default_value = "none")]
     quantize: String,
+
+    /// Use per-character (and `"narrator"`) synthetic `custom_anchor_wav` files from `--cast-bible`.
+    #[arg(long, default_value_t = false)]
+    use_cast_voices: bool,
+
+    /// Optional residual RVQ `subtalker` sampling temperature override (`0.9` default; `0.95`-`1.0` adds 2-5 kHz grit).
+    #[arg(long)]
+    subtalker_temp: Option<f64>,
 
     /// Reuse cached per-block WAVs when present.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -1569,6 +1627,411 @@ fn run_cast_bible(cmd: &CastBibleCmd) -> Result<()> {
     Ok(())
 }
 
+const ZH_DESIGN_ANCHOR_TEXT: &str = "夜色很深，风从旧港口的铁门外吹进来。他把杯子轻轻放在木桌上，没有说话，只是静静看着火光一点点暗下去。";
+const EN_DESIGN_ANCHOR_TEXT: &str = "The cold wind swept down from the rocky highlands over the dark stone keep. Sit down by the fire, lad, and listen well to the truth of what happened.";
+const FR_SHOUT_ANCHOR_TEXT: &str = "Non ! Arrêtez tout immédiatement ! Reculez, imbéciles !";
+const FR_NARRATOR_TENSE_ANCHOR_TEXT: &str =
+    "Il lui lança un regard noir, la voix tendue et sèche, prête à éclater !";
+
+fn anchor_f0_gender_ok(gender: CharacterGender, age: AgeBand, med_f0: f32, is_anger: bool) -> bool {
+    if med_f0 <= 0.0 {
+        return true;
+    }
+    match gender {
+        CharacterGender::Male if age != AgeBand::Child => {
+            med_f0 <= if is_anger { 245.0 } else { 195.0 }
+        }
+        CharacterGender::Female => med_f0 >= 120.0,
+        _ => true,
+    }
+}
+
+fn compute_rms_f32(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f32 = samples.iter().map(|s| s * s).sum();
+    (sum_sq / samples.len() as f32).sqrt()
+}
+
+fn run_design_cast(cmd: &DesignCastCmd) -> Result<()> {
+    let t0 = Instant::now();
+    let mut bible = load_cast_bible(&cmd.cast_bible)?;
+    let anchors_dir = cmd.out_dir.join("_anchors");
+    fs::create_dir_all(&anchors_dir)?;
+
+    if cmd.with_narrator
+        && !bible
+            .characters
+            .iter()
+            .any(|c| c.character_id.eq_ignore_ascii_case("narrator"))
+    {
+        let axes = VoiceDesignAxes::narrator_deep_gravelly();
+        let sheet = CharacterSheet {
+            character_id: "narrator".to_string(),
+            canonical_name: "Narrateur".to_string(),
+            aliases: Vec::new(),
+            social_role: Some("narrator".to_string()),
+            social_posture: SocialPosture::Neutral,
+            anatomy: PhysicalVocalAnatomy {
+                gender: CharacterGender::Male,
+                age_band: AgeBand::MiddleAged,
+                accent_or_sociolect: None,
+                physical_speech_traits: vec!["gravelly_raspy".to_string(), "deep_bass".to_string()],
+                evidence_quotes: Vec::new(),
+                apply_to_internal_monologue: false,
+            },
+            temperament: CoreTemperament {
+                primary: TemperamentKind::Stoic,
+                secondary_traits: Vec::new(),
+            },
+            arc_modifiers: Vec::new(),
+            voice_design: Some(axes),
+        };
+        let compiled = compile_vocal_sheets(std::slice::from_ref(&sheet));
+        bible.characters.insert(0, sheet);
+        if let Some(v) = compiled.into_iter().next() {
+            bible.vocal_sheets.insert(0, v);
+        }
+    }
+
+    let missing_vocals = bible.characters.iter().any(|c| {
+        !bible
+            .vocal_sheets
+            .iter()
+            .any(|v| v.character_id == c.character_id)
+    });
+    if missing_vocals {
+        let compiled = compile_vocal_sheets(&bible.characters);
+        for v in compiled {
+            if !bible
+                .vocal_sheets
+                .iter()
+                .any(|e| e.character_id == v.character_id)
+            {
+                bible.vocal_sheets.push(v);
+            }
+        }
+    }
+
+    let mut pending_load = true;
+    let mut engine_opt: Option<VoiceDesignEngine> = None;
+    let mut catalog_lines = vec![
+        "# Synthetic Cast Voice Bank".to_string(),
+        String::new(),
+        "| ID | Name | FR Profile | Mode | Target Lang | Dur (s) | F0 med (Hz) | WAV |".to_string(),
+        "|---|---|---|---|---|---:|---:|---|".to_string(),
+    ];
+
+    for (idx, sheet) in bible.characters.iter().enumerate() {
+        let vocal = bible
+            .vocal_sheets
+            .iter_mut()
+            .find(|v| v.character_id.eq_ignore_ascii_case(&sheet.character_id))
+            .expect("vocal sheet ensured for every character");
+
+        let mut axes = vocal
+            .voice_design
+            .clone()
+            .or_else(|| sheet.voice_design.clone())
+            .unwrap_or_else(|| VoiceDesignAxes::default_from_sheet(sheet));
+        let fixes = axes.validate_and_resolve(sheet.anatomy.gender);
+        if !fixes.is_empty() {
+            println!(
+                "  [DesignCast] {} resolved conflicts: {}",
+                sheet.character_id,
+                fixes.join("; ")
+            );
+        }
+
+        let is_narrator = sheet.character_id.eq_ignore_ascii_case("narrator");
+        let zh_instruct = if is_narrator {
+            cmd.narrator_zh_instruct
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    axes.compile_zh_instruct(sheet.anatomy.gender, sheet.anatomy.age_band)
+                })
+        } else {
+            axes.compile_zh_instruct(sheet.anatomy.gender, sheet.anatomy.age_band)
+        };
+        let display_fr = axes.display_fr();
+        let display_en = axes.display_en();
+        let anchor_lang_str = axes.anchor_language();
+        let anchor_lang = parse_qwen_language(Some(anchor_lang_str));
+        let anchor_text = if anchor_lang_str == "English" {
+            EN_DESIGN_ANCHOR_TEXT
+        } else {
+            ZH_DESIGN_ANCHOR_TEXT
+        };
+        let xvec_only = axes.use_xvec_only();
+        let target_lang = axes.target_language_override().map(str::to_string);
+
+        let wav_path = anchors_dir.join(format!("{}.wav", sheet.character_id));
+        let txt_path = anchors_dir.join(format!("{}.txt", sheet.character_id));
+
+        let (dur_secs, med_f0, status_tag) = if cmd.resume
+            && wav_path.exists()
+            && fs::metadata(&wav_path)
+                .map(|m| m.len() > 44)
+                .unwrap_or(false)
+        {
+            let buf = AudioBuffer::load(&wav_path)?;
+            let (f0, _, _, _) = audiobook_prosody::segment_pitch_guard_metrics(
+                &buf.samples,
+                buf.sample_rate,
+                55.0,
+                420.0,
+            );
+            (buf.duration() as f64, f0.unwrap_or(0.0), "CACHED")
+        } else {
+            if pending_load {
+                println!(
+                    "  Loading VoiceDesignEngine from {} (device={})...",
+                    cmd.voice_design_dir.display(),
+                    cmd.device
+                );
+                engine_opt = Some(VoiceDesignEngine::load(
+                    &ModelSource::local(&cmd.voice_design_dir),
+                    &cmd.device,
+                )?);
+                pending_load = false;
+            }
+            let engine = engine_opt.as_ref().expect("engine loaded");
+            let base_seed = cmd.seed.wrapping_add((idx as u64) * 131);
+            let mut best: Option<(audiobook_tts::SynthesizedClip, f64)> = None;
+            const MAX_FRAMES: usize = 220;
+            const MAX_ATTEMPTS: u64 = 4;
+
+            for attempt in 0..MAX_ATTEMPTS {
+                let cfg = SynthesisConfig {
+                    temperature: Some(0.75),
+                    top_k: 50,
+                    top_p: 0.9,
+                    repetition_penalty: 1.05,
+                    max_frames: MAX_FRAMES,
+                    seed: Some(base_seed.wrapping_add(attempt * 97)),
+                    subtalker_temperature: cmd.subtalker_temp,
+                };
+                let clip = engine.synthesize_raw(anchor_text, &zh_instruct, anchor_lang, cfg)?;
+                let hit_ceiling = clip.timing.generation_frames + 2 >= MAX_FRAMES;
+                let rms = compute_rms_f32(&clip.audio.samples);
+                let (cand_f0, _, _, _) = audiobook_prosody::segment_pitch_guard_metrics(
+                    &clip.audio.samples,
+                    clip.audio.sample_rate,
+                    55.0,
+                    420.0,
+                );
+                let f0_val = cand_f0.unwrap_or(0.0);
+                let gender_ok = anchor_f0_gender_ok(
+                    sheet.anatomy.gender,
+                    sheet.anatomy.age_band,
+                    f0_val,
+                    false,
+                );
+                let in_window = clip.duration_secs >= 3.0
+                    && clip.duration_secs <= 17.5
+                    && !hit_ceiling
+                    && rms > 0.004
+                    && gender_ok;
+                if in_window {
+                    best = Some((clip, 0.0));
+                    break;
+                }
+                let err = (clip.duration_secs - 9.0).abs()
+                    + if hit_ceiling { 20.0 } else { 0.0 }
+                    + if rms <= 0.004 { 50.0 } else { 0.0 }
+                    + if !gender_ok { 100.0 } else { 0.0 };
+                tracing::warn!(
+                    "DesignCast retry {}/{} for '{}': dur={:.2}s frames={}/{} rms={:.4} f0={:.1}Hz gender_ok={gender_ok}",
+                    attempt + 1,
+                    MAX_ATTEMPTS,
+                    sheet.character_id,
+                    clip.duration_secs,
+                    clip.timing.generation_frames,
+                    MAX_FRAMES,
+                    rms,
+                    f0_val
+                );
+                if best.as_ref().is_none_or(|(_, e)| err < *e) {
+                    best = Some((clip, err));
+                }
+            }
+            let (clip, _) = best.expect("MAX_ATTEMPTS >= 1");
+            let trimmed = trim_silence(&clip.audio.samples, clip.audio.sample_rate, -42.0, 50);
+            let mut mastered = normalize_rms_db(&trimmed, -20.0, -1.0);
+            apply_edge_fades(&mut mastered, clip.audio.sample_rate, 6);
+            let buf = AudioBuffer::new(mastered, clip.audio.sample_rate);
+            buf.save(&wav_path)?;
+            fs::write(&txt_path, anchor_text)?;
+            let (f0, _, _, _) = audiobook_prosody::segment_pitch_guard_metrics(
+                &buf.samples,
+                buf.sample_rate,
+                55.0,
+                420.0,
+            );
+            (buf.duration() as f64, f0.unwrap_or(0.0), "SYNTH")
+        };
+
+        let abs_wav = fs::canonicalize(&wav_path).unwrap_or_else(|_| wav_path.clone());
+        vocal.custom_anchor_wav = Some(abs_wav.to_string_lossy().into_owned());
+        vocal.custom_anchor_text = Some(anchor_text.to_string());
+        vocal.custom_anchor_xvec_only = Some(xvec_only);
+        vocal.custom_anchor_language = target_lang.clone();
+        vocal.voice_design = Some(axes);
+        vocal.zh_instruct = Some(zh_instruct.clone());
+        vocal.display_fr = Some(display_fr.clone());
+        vocal.display_en = Some(display_en);
+
+        if cmd.with_anger_anchors {
+            let anger_wav_path = anchors_dir.join(format!("{}_anger.wav", sheet.character_id));
+            let anger_txt_path = anchors_dir.join(format!("{}_anger.txt", sheet.character_id));
+            let base_zh = zh_instruct
+                .trim_end_matches('。')
+                .trim_end_matches("录音棚近距干声")
+                .trim_end_matches('，');
+            let (anger_zh, anger_ref_text, anger_temp, anger_rms_db, label) = if is_narrator {
+                (
+                    format!(
+                        "{base_zh}，情绪紧绷急促，语调果断有力，带着压抑的怒意与紧张感，节奏紧凑，录音棚近距干声。"
+                    ),
+                    FR_NARRATOR_TENSE_ANCHOR_TEXT,
+                    0.78,
+                    -19.0_f32,
+                    "TENSE ",
+                )
+            } else {
+                (
+                    format!(
+                        "{base_zh}，突然愤怒地大声怒吼喝止，爆发力极强，声嘶力竭地吼叫，情绪剧烈激动，录音棚近距干声。"
+                    ),
+                    FR_SHOUT_ANCHOR_TEXT,
+                    0.85,
+                    -17.5_f32,
+                    "ANGER ",
+                )
+            };
+            let anger_tag = if cmd.resume
+                && anger_wav_path.exists()
+                && fs::metadata(&anger_wav_path)
+                    .map(|m| m.len() > 44)
+                    .unwrap_or(false)
+            {
+                "CACHED"
+            } else {
+                if pending_load {
+                    println!(
+                        "  Loading VoiceDesignEngine from {} (device={})...",
+                        cmd.voice_design_dir.display(),
+                        cmd.device
+                    );
+                    engine_opt = Some(VoiceDesignEngine::load(
+                        &ModelSource::local(&cmd.voice_design_dir),
+                        &cmd.device,
+                    )?);
+                    pending_load = false;
+                }
+                let engine = engine_opt.as_ref().expect("engine loaded");
+                let anger_seed_base = cmd.seed.wrapping_add((idx as u64) * 131 + 35);
+                let mut best_a: Option<(audiobook_tts::SynthesizedClip, f64)> = None;
+                const ANGER_MAX_FRAMES: usize = 160;
+                for attempt in 0..3u64 {
+                    let cfg = SynthesisConfig {
+                        temperature: Some(anger_temp),
+                        top_k: 50,
+                        top_p: 0.9,
+                        repetition_penalty: 1.05,
+                        max_frames: ANGER_MAX_FRAMES,
+                        seed: Some(anger_seed_base.wrapping_add(attempt * 97)),
+                        subtalker_temperature: cmd.subtalker_temp.or(Some(1.0)),
+                    };
+                    let clip = engine.synthesize_raw(
+                        anger_ref_text,
+                        &anger_zh,
+                        audiobook_tts::Language::French,
+                        cfg,
+                    )?;
+                    let hit_ceiling = clip.timing.generation_frames + 2 >= ANGER_MAX_FRAMES;
+                    let rms = compute_rms_f32(&clip.audio.samples);
+                    let (cand_f0, _, _, _) = audiobook_prosody::segment_pitch_guard_metrics(
+                        &clip.audio.samples,
+                        clip.audio.sample_rate,
+                        55.0,
+                        420.0,
+                    );
+                    let gender_ok = anchor_f0_gender_ok(
+                        sheet.anatomy.gender,
+                        sheet.anatomy.age_band,
+                        cand_f0.unwrap_or(0.0),
+                        true,
+                    );
+                    let ok = clip.duration_secs >= 1.8
+                        && clip.duration_secs <= 9.5
+                        && !hit_ceiling
+                        && rms > 0.004
+                        && gender_ok;
+                    if ok {
+                        best_a = Some((clip, 0.0));
+                        break;
+                    }
+                    let err = (clip.duration_secs - 4.0).abs()
+                        + if hit_ceiling { 20.0 } else { 0.0 }
+                        + if !gender_ok { 100.0 } else { 0.0 };
+                    if best_a.as_ref().is_none_or(|(_, e)| err < *e) {
+                        best_a = Some((clip, err));
+                    }
+                }
+                let (clip, _) = best_a.expect("anger attempts >= 1");
+                let trimmed = trim_silence(&clip.audio.samples, clip.audio.sample_rate, -42.0, 50);
+                let mut mastered = normalize_rms_db(&trimmed, anger_rms_db, -1.0);
+                apply_edge_fades(&mut mastered, clip.audio.sample_rate, 6);
+                let buf = AudioBuffer::new(mastered, clip.audio.sample_rate);
+                buf.save(&anger_wav_path)?;
+                fs::write(&anger_txt_path, anger_ref_text)?;
+                "SYNTH"
+            };
+            let abs_anger =
+                fs::canonicalize(&anger_wav_path).unwrap_or_else(|_| anger_wav_path.clone());
+            vocal.custom_anchor_anger_wav = Some(abs_anger.to_string_lossy().into_owned());
+            vocal.custom_anchor_anger_text = Some(anger_ref_text.to_string());
+            println!(
+                "  [{anger_tag}] {:<20} | {label} ->icl :French   -> {}",
+                sheet.character_id,
+                anger_wav_path.display()
+            );
+        }
+
+        let mode_lbl = if xvec_only { "xvec" } else { "icl" };
+        let tgt_lbl = target_lang.as_deref().unwrap_or("French");
+        println!(
+            "  [{status_tag}] {:<20} | {anchor_lang_str:<7}->{mode_lbl:<4}:{tgt_lbl:<8} | {dur_secs:>4.1}s | F0={med_f0:>5.1}Hz | {display_fr}",
+            sheet.character_id
+        );
+        catalog_lines.push(format!(
+            "| `{}` | {} | {} | `{mode_lbl}` | `{tgt_lbl}` | {dur_secs:.1} | {med_f0:.1} | `{}` |",
+            sheet.character_id,
+            sheet.canonical_name,
+            display_fr,
+            wav_path.display()
+        ));
+    }
+
+    drop(engine_opt);
+
+    let voiced_path = cmd.out_dir.join("cast_vocal_sheets_voiced.json");
+    fs::write(&voiced_path, serde_json::to_string_pretty(&bible)?)?;
+    catalog_lines.push(String::new());
+    let catalog_path = cmd.out_dir.join("CATALOG.md");
+    fs::write(&catalog_path, catalog_lines.join("\n"))?;
+    println!(
+        "[Stage 3b/DesignCast] DONE in {:.2}s | voices={} -> {}",
+        t0.elapsed().as_secs_f64(),
+        bible.characters.len(),
+        voiced_path.display()
+    );
+    Ok(())
+}
+
 #[cfg(feature = "ser-onnx")]
 fn run_ser_onnx_pass(
     dag: &mut ChapterDag,
@@ -1763,8 +2226,13 @@ fn run_render(cmd: &RenderCmd) -> Result<()> {
         (cmd.start_node, cmd.end_node)
     };
 
-    let mut blocks =
-        build_single_narrator_blocks_with_profile(&dag, eff_start_node, eff_end_node, &profile);
+    let mut blocks = build_blocks_with_options(
+        &dag,
+        eff_start_node,
+        eff_end_node,
+        &profile,
+        cmd.use_cast_voices,
+    );
     if cmd.ml_micropauses {
         let injected = apply_ml_micropauses_to_blocks(&mut blocks, &MicroPauseConfig::default());
         println!(
@@ -1804,11 +2272,33 @@ fn run_render(cmd: &RenderCmd) -> Result<()> {
     }
 
     if let Some(ref model_dir) = cmd.base_model_dir {
-        let anchors = load_anchor_bank(
-            cmd.anchors_dir.as_deref(),
-            cmd.ref_neutral_wav.as_deref(),
-            cmd.ref_neutral_text.as_deref(),
-        )?;
+        if cmd.use_cast_voices {
+            anyhow::ensure!(
+                cast_bible.is_some(),
+                "--use-cast-voices requires --cast-bible <cast_vocal_sheets_voiced.json>"
+            );
+        }
+        let has_narrator_custom_anchor = cmd.use_cast_voices
+            && cast_bible.as_ref().is_some_and(|cb| {
+                cb.vocal_sheets.iter().any(|v| {
+                    v.character_id.eq_ignore_ascii_case("narrator")
+                        && v.custom_anchor_wav
+                            .as_deref()
+                            .is_some_and(|p| !p.trim().is_empty() && Path::new(p).exists())
+                })
+            });
+        let anchors = if has_narrator_custom_anchor
+            && cmd.anchors_dir.is_none()
+            && cmd.ref_neutral_wav.is_none()
+        {
+            HashMap::new()
+        } else {
+            load_anchor_bank(
+                cmd.anchors_dir.as_deref(),
+                cmd.ref_neutral_wav.as_deref(),
+                cmd.ref_neutral_text.as_deref(),
+            )?
+        };
         let narrator = PersonaVoiceSpec {
             id: "liseor_single_narrator".to_string(),
             display_name: "Liseor Single Locked French Narrator".to_string(),
@@ -1819,9 +2309,15 @@ fn run_render(cmd: &RenderCmd) -> Result<()> {
             anchors,
         };
         let quantize: QuantizeMode = cmd.quantize.parse()?;
+        let cross_map = cast_bible
+            .as_ref()
+            .map(|cb| resolve_cross_lingual_cast_map(&dag, cb));
         println!(
-            "  Local Engine A (Qwen3-TTS Base ICL, {} anchors, device={}, quantize={})...",
+            "  Local Engine A (Qwen3-TTS Base {}, {} narrator anchors, cast_voices={}, subtalker_temp={:?}, device={}, quantize={})...",
+            if cmd.use_cast_voices { "cast-voices" } else { "ICL" },
             narrator.anchors.len(),
+            cmd.use_cast_voices,
+            cmd.subtalker_temp,
             cmd.device,
             quantize.as_str()
         );
@@ -1830,7 +2326,7 @@ fn run_render(cmd: &RenderCmd) -> Result<()> {
             &cmd.device,
             quantize,
         )?;
-        let manifest = render_single_narrator_clone_with_options(
+        let manifest = render_single_narrator_clone_with_cast(
             &blocks,
             &narrator,
             None,
@@ -1844,6 +2340,10 @@ fn run_render(cmd: &RenderCmd) -> Result<()> {
             &profile,
             mastering_preset,
             cmd.tonic_emphasis,
+            cast_bible.as_ref(),
+            cmd.use_cast_voices,
+            cmd.subtalker_temp,
+            cross_map.as_ref(),
         )?;
         drop(engine);
         println!(
@@ -2013,6 +2513,8 @@ fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
             audio_arousal_weight: cmd.audio_arousal_weight,
             device: cmd.device.clone(),
             quantize: cmd.quantize.clone(),
+            use_cast_voices: false,
+            subtalker_temp: None,
             resume: reuse,
         })?;
         println!(
@@ -2188,6 +2690,8 @@ fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
         audio_arousal_weight: cmd.audio_arousal_weight,
         device: cmd.device.clone(),
         quantize: cmd.quantize.clone(),
+        use_cast_voices: false,
+        subtalker_temp: None,
         resume: reuse,
     })?;
 
@@ -2668,6 +3172,7 @@ fn main() -> Result<()> {
         Commands::Dag(cmd) => run_dag(&cmd),
         Commands::DagFr(cmd) => run_dag_fr(&cmd),
         Commands::CastBible(cmd) => run_cast_bible(&cmd),
+        Commands::DesignCast(cmd) => run_design_cast(&cmd),
         Commands::Arbitrate(cmd) => run_arbitrate(&cmd),
         Commands::Render(cmd) => run_render(&cmd),
         Commands::Chapter(cmd) => run_chapter(&cmd),

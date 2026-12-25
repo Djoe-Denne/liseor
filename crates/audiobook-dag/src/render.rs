@@ -745,6 +745,19 @@ pub fn build_single_narrator_blocks_with_profile(
     end_node: Option<usize>,
     profile: &ReadingProfile,
 ) -> Vec<SingleNarratorBlock> {
+    build_blocks_with_options(dag, start_node, end_node, profile, false)
+}
+
+/// Same as [`build_single_narrator_blocks_with_profile`], additionally allowing multi-voice
+/// speaker-boundary splitting (`split_speaker_changes = true`) so attribution incises
+/// (`"dit-il"`, `"remarque X"`) and speaker switches never inherit the previous character's voice.
+pub fn build_blocks_with_options(
+    dag: &ChapterDag,
+    start_node: Option<usize>,
+    end_node: Option<usize>,
+    profile: &ReadingProfile,
+    split_speaker_changes: bool,
+) -> Vec<SingleNarratorBlock> {
     let mut incoming_transition: HashMap<usize, TransitionKind> = HashMap::new();
     for edge in &dag.edges {
         if let DagEdge::NextDelivery {
@@ -794,6 +807,16 @@ pub fn build_single_narrator_blocks_with_profile(
                 let same_narration_comma = prev.segment_kind == SegmentKind::Narration
                     && node.segment_kind == SegmentKind::Narration
                     && prev_ends_comma;
+                let dialogue_speaker_switch = split_speaker_changes
+                    && ((prev.segment_kind == SegmentKind::Dialogue
+                        && node.segment_kind == SegmentKind::Dialogue
+                        && !prev.speaker_id.eq_ignore_ascii_case(&node.speaker_id))
+                        || ((prev.segment_kind == SegmentKind::InternalMonologue)
+                            != (node.segment_kind == SegmentKind::InternalMonologue))
+                        || (prev.segment_kind == SegmentKind::Dialogue
+                            && node.segment_kind != SegmentKind::Dialogue)
+                        || (prev.segment_kind != SegmentKind::Dialogue
+                            && node.segment_kind == SegmentKind::Dialogue));
                 let prev_l =
                     emotion_arousal_level(prev.directive.emotion, prev.directive.intensity);
                 let cur_l = emotion_arousal_level(node.directive.emotion, node.directive.intensity);
@@ -821,10 +844,11 @@ pub fn build_single_narrator_blocks_with_profile(
                         }));
 
                 if is_attribution_attach {
-                    // Keep shouted/barked dialogue isolated when followed by a genuine beat
-                    // (>= 350 ms) so calm `"aboie le thane."` never drags down the shout energy!
-                    // Ordinary short dialogue+incise (`"Ciel! s'écria Ogilvy,"`) stays welded.
-                    prev_is_high_energy_shout && measured_pause_ms >= 350
+                    // Multi-voice cast mode always splits dialogue from narrator attribution incises.
+                    // Single-narrator mode splits only high-energy shouts followed by a >=350ms beat.
+                    split_speaker_changes || (prev_is_high_energy_shout && measured_pause_ms >= 350)
+                } else if dialogue_speaker_switch {
+                    true
                 } else if same_narration_comma {
                     // Generic Rule #2: Never split a single narration sentence mid-comma!
                     false
@@ -833,8 +857,8 @@ pub fn build_single_narrator_blocks_with_profile(
                 {
                     true
                 } else if prev_was_incise && prev_ends_comma && cur_chars < 220 {
-                    // Keep `"Henderson! cria-t-il, avez-vous vu le météore?"` welded
-                    false
+                    // Keep `"Henderson! cria-t-il, avez-vous vu le météore?"` welded in single-narrator mode
+                    split_speaker_changes
                 } else if (cur_l as i32 - prev_l as i32).abs() >= 2 && !prev_ends_comma {
                     // Never weld two complete sentences with a large arousal gap
                     true
@@ -1048,12 +1072,24 @@ pub fn build_single_narrator_blocks_with_profile(
         // Profile-governed inter-block pause budget (no double-counting with `pause_after_ms`!):
         // respects genuine source-actor beats up to the profile's dialogue/sentence/paragraph caps.
         let prev_had_dialogue = blocks.last().is_some_and(|p| p.has_dialogue);
+        let prev_was_attribution = blocks
+            .last()
+            .is_some_and(|p| p.has_attribution && !p.has_dialogue);
+        let is_attribution_only = has_attribution && !has_dialogue;
+        let is_inline_incise_switch = split_speaker_changes
+            && b_idx > 0
+            && !is_para_break
+            && ((prev_had_dialogue && is_attribution_only)
+                || (prev_was_attribution && has_dialogue && prev_ended_mid_sentence));
         let is_dialogue_turn_switch = b_idx > 0 && (has_dialogue || prev_had_dialogue);
         let scaled_en_pause =
             ((en_pause_before_ms as f32) * profile.pause_scale * anchor_rule.pause_multiplier)
                 .round() as u32;
         let pause_before_ms = if b_idx == 0 {
             200
+        } else if is_inline_incise_switch {
+            // Crisp handoff between character dialogue and narrator attribution incise (~50-150ms net).
+            scaled_en_pause.clamp(160, 260)
         } else if is_sudden_shift {
             75
         } else if is_dialogue_turn_switch {
@@ -1464,7 +1500,12 @@ fn attach_cast_vocal_cues_with_aliases(
         // Dialogue only, keeping InternalMonologue crisp on the narrator's baseline voice.
         if blk.has_dialogue {
             let base_pitch = match vocal.placement {
-                VocalPlacement::ChestDeep => -1.5_f32,
+                VocalPlacement::ChestDeep => match sheet.anatomy.gender {
+                    CharacterGender::Female => 1.5_f32,
+                    _ if sheet.anatomy.age_band == AgeBand::Child => 1.5_f32,
+                    _ if sheet.social_posture == SocialPosture::SubmissiveWhiny => 0.0_f32,
+                    _ => -1.5_f32,
+                },
                 VocalPlacement::LightSoft => match sheet.anatomy.gender {
                     CharacterGender::Female => 2.5,
                     _ => 1.5,
@@ -1925,6 +1966,9 @@ pub fn synthesize_single_audition_block(
         effective_char_pitch,
         pitch_guard,
         3,
+        true,
+        Language::French,
+        None,
     )?;
 
     let sample_rate = clip.audio.sample_rate;
@@ -1968,6 +2012,394 @@ pub fn synthesize_single_audition_block(
     })
 }
 
+/// Parse an optional Qwen3-TTS target language label (e.g. `"Russian"`, `"it"`, `"French"`),
+/// falling back to `Language::French` when unset or unrecognized.
+pub fn parse_qwen_language(spec: Option<&str>) -> Language {
+    let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Language::French;
+    };
+    raw.parse::<Language>().unwrap_or_else(|_| {
+        tracing::warn!("Unrecognized Qwen3-TTS language override '{raw}'; falling back to French");
+        Language::French
+    })
+}
+
+fn text_has_bark_verb(text: &str) -> bool {
+    let low = text.to_lowercase();
+    [
+        "aboie", "aboya", "hurle", "hurla", "crie", "cria", "rugit", "tonne", "tonna", "beugle",
+        "tempête",
+    ]
+    .iter()
+    .any(|v| low.contains(v))
+}
+
+/// Long-term relative band-energy signature used to seat heterogeneous cast voices inside the
+/// narrator's exact studio microphone booth (`0 VRAM`, pure Rust RBJ biquad matching).
+#[derive(Debug, Clone, Copy)]
+struct BoothEqProfile {
+    low_db: f32,  // 50..220 Hz chest body
+    pres_db: f32, // 1000..4000 Hz nasal/megaphone presence
+    air_db: f32,  // 4000..10000 Hz top-end sheen
+}
+
+fn fft_radix2(re: &mut [f32], im: &mut [f32]) {
+    let n = re.len();
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while (j & bit) != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2usize;
+    while len <= n {
+        let ang = -2.0 * std::f32::consts::PI / (len as f32);
+        let wlen_r = ang.cos();
+        let wlen_i = ang.sin();
+        let half = len >> 1;
+        for i in (0..n).step_by(len) {
+            let mut wr = 1.0f32;
+            let mut wi = 0.0f32;
+            for k in 0..half {
+                let u_r = re[i + k];
+                let u_i = im[i + k];
+                let v_r = re[i + k + half] * wr - im[i + k + half] * wi;
+                let v_i = re[i + k + half] * wi + im[i + k + half] * wr;
+                re[i + k] = u_r + v_r;
+                im[i + k] = u_i + v_i;
+                re[i + k + half] = u_r - v_r;
+                im[i + k + half] = u_i - v_i;
+                let next_wr = wr * wlen_r - wi * wlen_i;
+                wi = wr * wlen_i + wi * wlen_r;
+                wr = next_wr;
+            }
+        }
+        len <<= 1;
+    }
+}
+
+fn compute_booth_eq_profile(samples: &[f32], sample_rate: u32) -> Option<BoothEqProfile> {
+    const N: usize = 1024;
+    if samples.len() < N || sample_rate == 0 {
+        return None;
+    }
+    let hann: Vec<f32> = (0..N)
+        .map(|i| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / (N - 1) as f32).cos()))
+        .collect();
+    let mut re = vec![0.0f32; N];
+    let mut im = vec![0.0f32; N];
+    let mut e_low = 0.0f64;
+    let mut e_pres = 0.0f64;
+    let mut e_air = 0.0f64;
+    let mut e_tot = 0.0f64;
+    let mut frames = 0usize;
+    let bin_hz = sample_rate as f32 / N as f32;
+    let hop = N / 2;
+    let active_thr = 10.0_f32.powf(-45.0 / 20.0);
+
+    let mut pos = 0usize;
+    while pos + N <= samples.len() {
+        let seg = &samples[pos..pos + N];
+        if compute_rms(seg) >= active_thr {
+            for i in 0..N {
+                re[i] = seg[i] * hann[i];
+                im[i] = 0.0;
+            }
+            fft_radix2(&mut re, &mut im);
+            for k in 1..=(N / 2) {
+                let f = k as f32 * bin_hz;
+                let p = (re[k] * re[k] + im[k] * im[k]) as f64;
+                e_tot += p;
+                if (50.0..220.0).contains(&f) {
+                    e_low += p;
+                } else if (1_000.0..4_000.0).contains(&f) {
+                    e_pres += p;
+                } else if (4_000.0..10_000.0).contains(&f) {
+                    e_air += p;
+                }
+            }
+            frames += 1;
+        }
+        pos += hop;
+    }
+    if frames == 0 || e_tot <= 1e-12 {
+        return None;
+    }
+    Some(BoothEqProfile {
+        low_db: (10.0 * (e_low / e_tot + 1e-12).log10()) as f32,
+        pres_db: (10.0 * (e_pres / e_tot + 1e-12).log10()) as f32,
+        air_db: (10.0 * (e_air / e_tot + 1e-12).log10()) as f32,
+    })
+}
+
+fn apply_biquad_in_place(samples: &mut [f32], b0: f32, b1: f32, b2: f32, a1: f32, a2: f32) {
+    let mut x1 = 0.0f32;
+    let mut x2 = 0.0f32;
+    let mut y1 = 0.0f32;
+    let mut y2 = 0.0f32;
+    for s in samples.iter_mut() {
+        let x0 = *s;
+        let y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+        x2 = x1;
+        x1 = x0;
+        y2 = y1;
+        y1 = y0;
+        *s = y0;
+    }
+}
+
+fn apply_low_shelf(samples: &mut [f32], sr: f32, freq: f32, gain_db: f32) {
+    if gain_db.abs() < 0.2 {
+        return;
+    }
+    let a = 10.0_f32.powf(gain_db / 40.0);
+    let w0 = 2.0 * std::f32::consts::PI * freq / sr;
+    let cw = w0.cos();
+    let sw = w0.sin();
+    let alpha = sw / 2.0 * ((a + 1.0 / a) * (1.0 / 0.75 - 1.0) + 2.0).max(0.0).sqrt();
+    let sa = 2.0 * a.sqrt() * alpha;
+    let a0 = (a + 1.0) + (a - 1.0) * cw + sa;
+    let b0 = (a * ((a + 1.0) - (a - 1.0) * cw + sa)) / a0;
+    let b1 = (2.0 * a * ((a - 1.0) - (a + 1.0) * cw)) / a0;
+    let b2 = (a * ((a + 1.0) - (a - 1.0) * cw - sa)) / a0;
+    let a1 = (-2.0 * ((a - 1.0) + (a + 1.0) * cw)) / a0;
+    let a2 = ((a + 1.0) + (a - 1.0) * cw - sa) / a0;
+    apply_biquad_in_place(samples, b0, b1, b2, a1, a2);
+}
+
+fn apply_high_shelf(samples: &mut [f32], sr: f32, freq: f32, gain_db: f32) {
+    if gain_db.abs() < 0.2 {
+        return;
+    }
+    let a = 10.0_f32.powf(gain_db / 40.0);
+    let w0 = 2.0 * std::f32::consts::PI * freq / sr;
+    let cw = w0.cos();
+    let sw = w0.sin();
+    let alpha = sw / 2.0 * ((a + 1.0 / a) * (1.0 / 0.75 - 1.0) + 2.0).max(0.0).sqrt();
+    let sa = 2.0 * a.sqrt() * alpha;
+    let a0 = (a + 1.0) - (a - 1.0) * cw + sa;
+    let b0 = (a * ((a + 1.0) + (a - 1.0) * cw + sa)) / a0;
+    let b1 = (-2.0 * a * ((a - 1.0) + (a + 1.0) * cw)) / a0;
+    let b2 = (a * ((a + 1.0) + (a - 1.0) * cw - sa)) / a0;
+    let a1 = (2.0 * ((a - 1.0) - (a + 1.0) * cw)) / a0;
+    let a2 = ((a + 1.0) - (a - 1.0) * cw - sa) / a0;
+    apply_biquad_in_place(samples, b0, b1, b2, a1, a2);
+}
+
+fn apply_peaking_eq(samples: &mut [f32], sr: f32, freq: f32, q: f32, gain_db: f32) {
+    if gain_db.abs() < 0.2 {
+        return;
+    }
+    let a = 10.0_f32.powf(gain_db / 40.0);
+    let w0 = 2.0 * std::f32::consts::PI * freq / sr;
+    let cw = w0.cos();
+    let alpha = w0.sin() / (2.0 * q);
+    let a0 = 1.0 + alpha / a;
+    let b0 = (1.0 + alpha * a) / a0;
+    let b1 = (-2.0 * cw) / a0;
+    let b2 = (1.0 - alpha * a) / a0;
+    let a1 = (-2.0 * cw) / a0;
+    let a2 = (1.0 - alpha / a) / a0;
+    apply_biquad_in_place(samples, b0, b1, b2, a1, a2);
+}
+
+fn apply_booth_eq_match(
+    samples: &mut [f32],
+    sample_rate: u32,
+    target: &BoothEqProfile,
+) -> (f32, f32, f32) {
+    let Some(cur) = compute_booth_eq_profile(samples, sample_rate) else {
+        return (0.0, 0.0, 0.0);
+    };
+    let low_g = ((target.low_db - cur.low_db) * 0.55).clamp(-4.5, 6.0);
+    let pres_g = ((target.pres_db - cur.pres_db) * 0.65).clamp(-7.5, 4.0);
+    let air_g = ((target.air_db - cur.air_db) * 0.45).clamp(-3.5, 4.0);
+    let sr = sample_rate as f32;
+    apply_low_shelf(samples, sr, 220.0, low_g);
+    apply_peaking_eq(samples, sr, 2_100.0, 0.80, pres_g);
+    apply_high_shelf(samples, sr, 5_500.0, air_g);
+    (low_g, pres_g, air_g)
+}
+
+fn normalize_active_rms_db(
+    samples: &[f32],
+    sample_rate: u32,
+    target_db: f32,
+    peak_ceil_db: f32,
+) -> Vec<f32> {
+    if samples.is_empty() || sample_rate == 0 {
+        return samples.to_vec();
+    }
+    let hop = ((sample_rate as usize) * 20 / 1000).max(32);
+    let thr = 10.0_f32.powf(-45.0 / 20.0);
+    let mut sum_sq = 0.0f64;
+    let mut count = 0usize;
+    let mut active_frames = 0usize;
+    for chunk in samples.chunks_exact(hop) {
+        if compute_rms(chunk) >= thr {
+            for &s in chunk {
+                sum_sq += (s as f64) * (s as f64);
+            }
+            count += chunk.len();
+            active_frames += 1;
+        }
+    }
+    if active_frames < 3 || count == 0 {
+        return normalize_rms_db(samples, target_db, peak_ceil_db);
+    }
+    let active_rms = (sum_sq / count as f64).sqrt() as f32;
+    if active_rms <= 1e-6 {
+        return samples.to_vec();
+    }
+    let desired_gain = 10.0_f32.powf(target_db / 20.0) / active_rms;
+    let peak = samples.iter().map(|s| s.abs()).fold(1e-6f32, f32::max);
+    let peak_ceil = 10.0_f32.powf(peak_ceil_db / 20.0);
+    let gain = desired_gain.min(peak_ceil / peak);
+    samples.iter().map(|&s| s * gain).collect()
+}
+
+fn is_isolated_shout_block(blk: &SingleNarratorBlock) -> bool {
+    blk.emotion == EmotionBucket::Anger
+        && !blk.has_attribution
+        && (blk.intensity >= 0.88 || blk.en_f0_p90_st >= 12.0)
+}
+
+/// Resolve the effective synthesis voice, ICL/x-vector mode, target [`Language`], whether a
+/// custom CastBible anchor is active, and output speaker ID for one block.
+///
+/// Preserves the **Glokta Rule**: only spoken `Dialogue` selects a character's custom voice;
+/// `Narration`, `Attribution`, and `InternalMonologue` remain on `"narrator"`.
+/// When a dialogue block is an isolated high-energy shout and `custom_anchor_anger_wav` exists,
+/// routes to that French shouted anchor in `ICL` mode so genuine shout prosody transfers cleanly.
+pub fn resolve_cast_block_voice(
+    blk: &SingleNarratorBlock,
+    narrator: &PersonaVoiceSpec,
+    cast_bible: Option<&BookCastBible>,
+    use_cast_voices: bool,
+    cross_lingual_map: Option<&HashMap<String, String>>,
+) -> (PersonaVoiceSpec, bool, Language, bool, String) {
+    let fallback = || {
+        (
+            narrator.clone(),
+            true,
+            Language::French,
+            false,
+            narrator.id.clone(),
+        )
+    };
+    if !use_cast_voices {
+        return fallback();
+    }
+    let Some(bible) = cast_bible else {
+        return fallback();
+    };
+
+    let make_custom = |char_id: &str, vocal: &crate::character_sheet::VocalSheet, shout: bool| {
+        if shout {
+            if let (Some(aw), Some(at)) = (
+                vocal
+                    .custom_anchor_anger_wav
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && Path::new(s).exists()),
+                vocal
+                    .custom_anchor_anger_text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            ) {
+                let mut anchors = HashMap::new();
+                anchors.insert(
+                    EmotionBucket::Anger,
+                    audiobook_tts::VoiceAnchorClip {
+                        wav_path: PathBuf::from(aw),
+                        ref_text: Some(at.to_string()),
+                    },
+                );
+                let spec = PersonaVoiceSpec {
+                    id: format!("cast_{char_id}"),
+                    display_name: format!("Cast shout voice {char_id}"),
+                    voice_description: vocal.display_en.clone().unwrap_or_default(),
+                    custom_speaker: None,
+                    default_seed: narrator.default_seed,
+                    default_temperature: 0.85,
+                    anchors,
+                };
+                return Some((spec, true, Language::French, true, char_id.to_string()));
+            }
+        }
+        let wav = vocal.custom_anchor_wav.as_deref()?.trim();
+        if wav.is_empty() || !Path::new(wav).exists() {
+            return None;
+        }
+        let ref_text = vocal
+            .custom_anchor_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let requested_icl = !vocal.custom_anchor_xvec_only.unwrap_or(false);
+        let use_icl = requested_icl && ref_text.is_some();
+        let lang = parse_qwen_language(vocal.custom_anchor_language.as_deref());
+        let mut anchors = HashMap::new();
+        anchors.insert(
+            EmotionBucket::Neutral,
+            audiobook_tts::VoiceAnchorClip {
+                wav_path: PathBuf::from(wav),
+                ref_text,
+            },
+        );
+        let spec = PersonaVoiceSpec {
+            id: format!("cast_{char_id}"),
+            display_name: format!("Cast voice {char_id}"),
+            voice_description: vocal.display_en.clone().unwrap_or_default(),
+            custom_speaker: None,
+            default_seed: narrator.default_seed,
+            default_temperature: narrator.default_temperature,
+            anchors,
+        };
+        Some((spec, use_icl, lang, true, char_id.to_string()))
+    };
+
+    let find_vocal = |id: &str| {
+        bible
+            .vocal_sheets
+            .iter()
+            .find(|v| v.character_id.eq_ignore_ascii_case(id))
+    };
+
+    if blk.has_dialogue {
+        let shout = is_isolated_shout_block(blk);
+        if let Some(ref raw_cid) = blk.primary_character_id {
+            let lookup_id = cross_lingual_map
+                .and_then(|m| m.get(raw_cid).map(String::as_str))
+                .unwrap_or(raw_cid.as_str());
+            if let Some(idx) = find_cast_sheet_index(bible, lookup_id) {
+                let sheet_id = bible.characters[idx].character_id.as_str();
+                if let Some(vocal) = find_vocal(sheet_id) {
+                    if let Some(resolved) = make_custom(sheet_id, vocal, shout) {
+                        return resolved;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(vocal) = find_vocal("narrator") {
+        if let Some(resolved) = make_custom("narrator", vocal, false) {
+            return resolved;
+        }
+    }
+    fallback()
+}
+
 /// Same as [`render_single_narrator_clone_with_profile`], additionally allowing explicit control
 /// over surgical TD-PSOLA French tonic-vowel elongation (`tonic_emphasis_enabled`).
 #[allow(clippy::too_many_arguments)]
@@ -1986,6 +2418,50 @@ pub fn render_single_narrator_clone_with_options(
     mastering: MasteringPreset,
     tonic_emphasis_enabled: bool,
 ) -> Result<ChapterRenderManifest> {
+    render_single_narrator_clone_with_cast(
+        blocks,
+        narrator,
+        library_base_dir,
+        engine,
+        out_dir,
+        clips_subdir,
+        out_wav_name,
+        breath_enabled,
+        use_lora_inline_tags,
+        resume,
+        profile,
+        mastering,
+        tonic_emphasis_enabled,
+        None,
+        false,
+        None,
+        None,
+    )
+}
+
+/// Render fused single-narrator blocks with optional per-character synthetic `VoiceDesign`
+/// anchors from [`BookCastBible`] (`use_cast_voices = true`) and optional `subtalker_temperature`
+/// override for residual RVQ texture control.
+#[allow(clippy::too_many_arguments)]
+pub fn render_single_narrator_clone_with_cast(
+    blocks: &[SingleNarratorBlock],
+    narrator: &PersonaVoiceSpec,
+    library_base_dir: Option<&Path>,
+    engine: &mut VoiceCloneEngine,
+    out_dir: &Path,
+    clips_subdir: &str,
+    out_wav_name: &str,
+    breath_enabled: bool,
+    use_lora_inline_tags: bool,
+    resume: bool,
+    profile: &ReadingProfile,
+    mastering: MasteringPreset,
+    tonic_emphasis_enabled: bool,
+    cast_bible: Option<&BookCastBible>,
+    use_cast_voices: bool,
+    subtalker_temperature: Option<f64>,
+    cross_lingual_map: Option<&HashMap<String, String>>,
+) -> Result<ChapterRenderManifest> {
     let t_total = Instant::now();
     let clips_dir = out_dir.join(clips_subdir);
     fs::create_dir_all(&clips_dir)?;
@@ -1993,32 +2469,34 @@ pub fn render_single_narrator_clone_with_options(
     // Generic Rule #3: Report acoustic anchor calibration status before rendering
     // and capture the narrator's baseline `neutral` F0 for per-block anti-drift pitch QC.
     let mut neutral_f0_hz: Option<f32> = None;
-    if let Ok(qc_list) = validate_anchor_bank(&narrator.anchors, library_base_dir) {
-        if !qc_list.is_empty() {
-            println!("  Anchor Acoustic QC (Rule #3):");
-            for v in &qc_list {
-                if v.emotion == EmotionBucket::Neutral {
-                    neutral_f0_hz = v.acoustics.median_f0_hz;
+    if !narrator.anchors.is_empty() {
+        if let Ok(qc_list) = validate_anchor_bank(&narrator.anchors, library_base_dir) {
+            if !qc_list.is_empty() {
+                println!("  Anchor Acoustic QC (Rule #3):");
+                for v in &qc_list {
+                    if v.emotion == EmotionBucket::Neutral {
+                        neutral_f0_hz = v.acoustics.median_f0_hz;
+                    }
+                    let st_str = v
+                        .pitch_delta_st
+                        .map(|s| format!("{s:+.1}st"))
+                        .unwrap_or_else(|| "  n/a".into());
+                    let status = if v.passed {
+                        "PASS".to_string()
+                    } else {
+                        format!("WARN({})", v.issues.join("; "))
+                    };
+                    println!(
+                        "    - {:<7} art={:>5.1} car/s ({:.2}x, pause={:>2.0}%) | F0={:>5.1}Hz ({:>6}) | {}",
+                        v.emotion.as_str(),
+                        v.acoustics.art_chars_per_sec,
+                        v.rate_ratio_vs_neutral,
+                        v.acoustics.pause_ratio * 100.0,
+                        v.acoustics.median_f0_hz.unwrap_or(0.0),
+                        st_str,
+                        status
+                    );
                 }
-                let st_str = v
-                    .pitch_delta_st
-                    .map(|s| format!("{s:+.1}st"))
-                    .unwrap_or_else(|| "  n/a".into());
-                let status = if v.passed {
-                    "PASS".to_string()
-                } else {
-                    format!("WARN({})", v.issues.join("; "))
-                };
-                println!(
-                    "    - {:<7} art={:>5.1} car/s ({:.2}x, pause={:>2.0}%) | F0={:>5.1}Hz ({:>6}) | {}",
-                    v.emotion.as_str(),
-                    v.acoustics.art_chars_per_sec,
-                    v.rate_ratio_vs_neutral,
-                    v.acoustics.pause_ratio * 100.0,
-                    v.acoustics.median_f0_hz.unwrap_or(0.0),
-                    st_str,
-                    status
-                );
             }
         }
     }
@@ -2029,9 +2507,82 @@ pub fn render_single_narrator_clone_with_options(
     let mut cached_reused = 0usize;
     let mut live_wall_secs = 0.0f64;
     let mut live_audio_secs = 0.0f64;
+    let mut narrator_booth_eq: Option<BoothEqProfile> = None;
+    let mut carryover_remaining_ms: u64 = 0;
+    let mut carryover_is_incise_next = false;
 
     for (idx, blk) in blocks.iter().enumerate() {
         let clip_wav = clips_dir.join(format!("block_{:04}.wav", blk.block_id));
+        let is_blk_shout = blk.has_dialogue && is_isolated_shout_block(blk);
+        let (
+            mut effective_persona,
+            mut use_icl,
+            mut target_lang,
+            mut used_custom_anchor,
+            mut effective_speaker_id,
+        ) = resolve_cast_block_voice(
+            blk,
+            narrator,
+            cast_bible,
+            use_cast_voices,
+            cross_lingual_map,
+        );
+
+        // Empirical audiobook emotional carryover: when a character shouts, the immediately
+        // following narrator incise (e.g. "aboie le thane.") rides the adrenaline wave instead of
+        // snapping cold back to flat calm neutral.
+        let mut carryover_rms_boost_db = 0.0f32;
+        let mut used_carryover_icl = false;
+        if use_cast_voices
+            && !blk.has_dialogue
+            && carryover_remaining_ms > 0
+            && (carryover_is_incise_next || text_has_bark_verb(&blk.text))
+        {
+            carryover_rms_boost_db = if carryover_is_incise_next { 1.8 } else { 0.8 };
+            if let Some(bible) = cast_bible {
+                if let Some(narr_vocal) = bible
+                    .vocal_sheets
+                    .iter()
+                    .find(|v| v.character_id.eq_ignore_ascii_case("narrator"))
+                {
+                    if let (Some(aw), Some(at)) = (
+                        narr_vocal
+                            .custom_anchor_anger_wav
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && Path::new(s).exists()),
+                        narr_vocal
+                            .custom_anchor_anger_text
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty()),
+                    ) {
+                        let mut anchors = HashMap::new();
+                        anchors.insert(
+                            EmotionBucket::Anger,
+                            audiobook_tts::VoiceAnchorClip {
+                                wav_path: PathBuf::from(aw),
+                                ref_text: Some(at.to_string()),
+                            },
+                        );
+                        effective_persona = PersonaVoiceSpec {
+                            id: "cast_narrator".to_string(),
+                            display_name: "Narrator carryover tense voice".to_string(),
+                            voice_description: String::new(),
+                            custom_speaker: None,
+                            default_seed: narrator.default_seed,
+                            default_temperature: 0.78,
+                            anchors,
+                        };
+                        use_icl = true;
+                        target_lang = Language::French;
+                        used_custom_anchor = true;
+                        effective_speaker_id = "narrator".to_string();
+                        used_carryover_icl = true;
+                    }
+                }
+            }
+        }
         let (raw_audio, cached, attempts, wall_ms, rtf, used_instruct) =
             if resume && clip_wav.exists() && is_non_empty_file(&clip_wav) {
                 let buf = AudioBuffer::load(&clip_wav)?;
@@ -2041,55 +2592,89 @@ pub fn render_single_narrator_clone_with_options(
                 let is_isolated_shout = blk.emotion == EmotionBucket::Anger
                     && !blk.has_attribution
                     && (blk.intensity >= 0.88 || blk.en_f0_p90_st >= 12.0);
-                let shout_pitch_lift = if is_isolated_shout && blk.en_f0_p90_st >= 12.0 {
-                    0.6_f32
-                } else {
+                let shout_pitch_lift =
+                    if !used_custom_anchor && is_isolated_shout && blk.en_f0_p90_st >= 12.0 {
+                        0.6_f32
+                    } else {
+                        0.0
+                    };
+                let shout_pace_lift =
+                    if !used_custom_anchor && is_isolated_shout && blk.en_f0_p90_st >= 12.0 {
+                        1.06_f32
+                    } else {
+                        1.0
+                    };
+                let effective_char_pitch = if used_custom_anchor {
                     0.0
-                };
-                let shout_pace_lift = if is_isolated_shout && blk.en_f0_p90_st >= 12.0 {
-                    1.06_f32
                 } else {
-                    1.0
-                };
-                let effective_char_pitch = clamp_character_pitch_for_narrator_f0(
-                    blk.character_pitch_shift_st + shout_pitch_lift,
-                    neutral_f0_hz,
-                );
-                let pitch_guard = neutral_f0_hz.map(|nf0| {
-                    let (mut lo, hi, p95_hi) = profile
-                        .anchor_rule(blk.emotion, blk.has_dialogue)
-                        .pitch_bounds_st;
-                    if is_isolated_shout {
-                        // Reject flat mumbled takes of screamed/barked dialogue so Qwen3 rerolls for projection!
-                        lo = lo.max(0.4);
-                    }
-                    (
-                        nf0,
-                        lo + effective_char_pitch,
-                        hi + effective_char_pitch,
-                        p95_hi + effective_char_pitch.max(0.0),
+                    clamp_character_pitch_for_narrator_f0(
+                        blk.character_pitch_shift_st + shout_pitch_lift,
+                        neutral_f0_hz,
                     )
-                });
+                };
+                let pitch_guard = if used_custom_anchor {
+                    None
+                } else {
+                    neutral_f0_hz.map(|nf0| {
+                        let (mut lo, hi, p95_hi) = profile
+                            .anchor_rule(blk.emotion, blk.has_dialogue)
+                            .pitch_bounds_st;
+                        if is_isolated_shout {
+                            // Reject flat mumbled takes of screamed/barked dialogue so Qwen3 rerolls for projection!
+                            lo = lo.max(0.4);
+                        }
+                        (
+                            nf0,
+                            lo + effective_char_pitch,
+                            hi + effective_char_pitch,
+                            p95_hi + effective_char_pitch.max(0.0),
+                        )
+                    })
+                };
                 let synth_text = if use_lora_inline_tags {
                     format!("{} {}", lora_inline_tag_for_block(blk), blk.text)
                 } else {
                     blk.text.clone()
                 };
-                let effective_pace =
+                // Keep bespoke VoiceDesign anchors untouched (zero WSOLA stretch/pitch-shift).
+                let effective_pace = if used_custom_anchor {
+                    1.0
+                } else {
                     (blk.icl_pace_multiplier * blk.character_pace_scale * shout_pace_lift)
-                        .clamp(0.84, 1.18);
+                        .clamp(0.84, 1.18)
+                };
+                let anchor_emotion = if used_custom_anchor {
+                    if effective_persona
+                        .anchors
+                        .contains_key(&EmotionBucket::Anger)
+                    {
+                        EmotionBucket::Anger
+                    } else {
+                        EmotionBucket::Neutral
+                    }
+                } else {
+                    blk.emotion
+                };
+                let effective_base_dir = if used_custom_anchor {
+                    None
+                } else {
+                    library_base_dir
+                };
                 let (clip, tries) = synthesize_clone_guarded(
                     engine,
                     &synth_text,
                     &blk.text,
-                    narrator,
-                    blk.emotion,
-                    library_base_dir,
+                    &effective_persona,
+                    anchor_emotion,
+                    effective_base_dir,
                     blk.pacing,
                     effective_pace,
                     effective_char_pitch,
                     pitch_guard,
                     5,
+                    use_icl,
+                    target_lang,
+                    subtalker_temperature,
                 )?;
                 clip.save_wav(&clip_wav)?;
                 live_wall_secs += clip.wall_ms / 1000.0;
@@ -2128,8 +2713,46 @@ pub fn render_single_narrator_clone_with_options(
         // Preserve generous 90 ms natural air head-pad at -60 dBFS so soft initial fricatives
         // (/s, f, ʃ/) keep their full neural onset, then smooth abrupt EOS endings via adaptive
         // fricative / studio room-decay release instead of fade-chopping into final consonants.
-        let trimmed = trim_silence_asymmetric(&raw_audio.samples, sample_rate, -60.0, 90, 140);
-        let mut mastered = normalize_rms_db(&trimmed, blk.target_rms_db, -1.0);
+        let mut trimmed = trim_silence_asymmetric(&raw_audio.samples, sample_rate, -60.0, 90, 140);
+
+        // Unified Studio Booth EQ Matching: measure long-term band energy on the first calm
+        // narrator clip, then gently tilt every non-narrator cast clip (and narrator carryover
+        // ICL take) into the exact same close-mic booth so shouts/booming prompts never sound
+        // like another room or megaphone.
+        if use_cast_voices {
+            if !blk.has_dialogue && effective_speaker_id == "narrator" && !used_carryover_icl {
+                if narrator_booth_eq.is_none() && trimmed.len() >= (sample_rate as usize) {
+                    narrator_booth_eq = compute_booth_eq_profile(&trimmed, sample_rate);
+                }
+            } else if let Some(ref target_eq) = narrator_booth_eq {
+                let (low_g, pres_g, air_g) =
+                    apply_booth_eq_match(&mut trimmed, sample_rate, target_eq);
+                if low_g.abs() >= 0.8 || pres_g.abs() >= 0.8 {
+                    tracing::info!(
+                        "BoothEQ B{:02} ({effective_speaker_id}): low={low_g:+.1}dB pres={pres_g:+.1}dB air={air_g:+.1}dB",
+                        blk.block_id
+                    );
+                }
+            }
+        }
+
+        // Normalize on active speech frames (> -45 dBFS) so silence pads never drag short
+        // incises/dialogue down by 3-5 dB; keep shout punch realistic (+2.8 dB above narration).
+        let eff_target_rms_db = if use_cast_voices {
+            let base = if is_blk_shout {
+                blk.target_rms_db.min(-17.2)
+            } else {
+                blk.target_rms_db.clamp(-21.2, -18.2)
+            };
+            (base + carryover_rms_boost_db).clamp(-22.0, -16.8)
+        } else {
+            blk.target_rms_db
+        };
+        let mut mastered = if use_cast_voices {
+            normalize_active_rms_db(&trimmed, sample_rate, eff_target_rms_db, -1.0)
+        } else {
+            normalize_rms_db(&trimmed, eff_target_rms_db, -1.0)
+        };
         apply_mastering_preset(&mut mastered, sample_rate, mastering);
         if let Some(ref aside) = blk.parenthetical_aside {
             if let Some((sr_ratio, er_ratio)) = parenthetical_aside_char_ratios(&blk.text, aside) {
@@ -2175,7 +2798,23 @@ pub fn render_single_narrator_clone_with_options(
         let post_zeros = ((sample_rate as u64 * blk.pause_after_ms as u64) / 1000) as usize;
         stitched_samples.resize(stitched_samples.len() + post_zeros, 0.0);
 
-        let char_tag = if blk.character_pitch_shift_st.abs() >= 0.25 {
+        if is_blk_shout {
+            carryover_remaining_ms = 2_400;
+            carryover_is_incise_next = true;
+        } else if carryover_remaining_ms > 0 {
+            carryover_is_incise_next = false;
+            let elapsed_ms = (dur_secs * 1000.0) as u64 + u64::from(blk.pause_before_ms);
+            carryover_remaining_ms = carryover_remaining_ms.saturating_sub(elapsed_ms);
+        }
+
+        let char_tag = if used_carryover_icl {
+            format!(" [{effective_speaker_id}:carryover-icl:{target_lang:?}]")
+        } else if used_custom_anchor {
+            format!(
+                " [{effective_speaker_id}:{}:{target_lang:?}]",
+                if use_icl { "icl" } else { "xvec" }
+            )
+        } else if blk.character_pitch_shift_st.abs() >= 0.25 {
             format!(" st={:+.1}", blk.character_pitch_shift_st)
         } else {
             String::new()
@@ -2186,7 +2825,11 @@ pub fn render_single_narrator_clone_with_options(
             blocks.len(),
             blk.block_id,
             blk.emotion.as_str(),
-            (blk.icl_pace_multiplier * blk.character_pace_scale).clamp(0.84, 1.16),
+            if used_custom_anchor {
+                1.0
+            } else {
+                (blk.icl_pace_multiplier * blk.character_pace_scale).clamp(0.84, 1.16)
+            },
             char_tag,
             blk.intensity,
             dur_secs,
@@ -2201,7 +2844,7 @@ pub fn render_single_narrator_clone_with_options(
         entries.push(RenderedNodeEntry {
             node_id: blk.block_id,
             paragraph_id: blk.paragraph_id,
-            speaker_id: narrator.id.clone(),
+            speaker_id: effective_speaker_id,
             segment_kind: if blk.has_dialogue {
                 SegmentKind::Dialogue
             } else {
@@ -2399,6 +3042,9 @@ fn synthesize_clone_guarded(
     character_pitch_shift_st: f32,
     pitch_guard: Option<(f32, f32, f32, f32)>,
     max_retries: u64,
+    use_icl: bool,
+    language: Language,
+    subtalker_temperature: Option<f64>,
 ) -> Result<(audiobook_tts::SynthesizedClip, u64)> {
     let alnum_chars = spoken_text.chars().filter(|c| c.is_alphanumeric()).count();
     let base_secs = (alnum_chars as f64 / 14.5).max(0.9);
@@ -2424,14 +3070,15 @@ fn synthesize_clone_guarded(
             repetition_penalty: 1.05,
             max_frames,
             seed: Some(persona.default_seed.wrapping_add(attempt * 97)),
+            subtalker_temperature,
         };
         let clip = engine.synthesize_persona_conditioned(
             synth_text,
             persona,
             emotion,
             base_dir,
-            Language::French,
-            true, // ICL mode
+            language,
+            use_icl,
             icl_pace_multiplier,
             character_pitch_shift_st,
             cfg,
@@ -2557,6 +3204,7 @@ fn synthesize_guarded(
             repetition_penalty,
             max_frames,
             seed: Some(persona.default_seed.wrapping_add(attempt * 97)),
+            subtalker_temperature: None,
         };
 
         let clip = engine.synthesize_raw(text, instruct, Language::French, cfg)?;
@@ -3043,6 +3691,7 @@ mod tests {
                         secondary_traits: Vec::new(),
                     },
                     arc_modifiers: Vec::new(),
+                    voice_design: None,
                 },
                 CharacterSheet {
                     character_id: "clara".to_string(),
@@ -3060,6 +3709,7 @@ mod tests {
                         secondary_traits: Vec::new(),
                     },
                     arc_modifiers: Vec::new(),
+                    voice_design: None,
                 },
             ],
             vocal_sheets: vec![
@@ -3077,6 +3727,14 @@ mod tests {
                     anchor_bias: None,
                     custom_anchor_wav: None,
                     custom_anchor_text: None,
+                    custom_anchor_xvec_only: None,
+                    custom_anchor_language: None,
+                    custom_anchor_anger_wav: None,
+                    custom_anchor_anger_text: None,
+                    voice_design: None,
+                    zh_instruct: None,
+                    display_fr: None,
+                    display_en: None,
                     reviewed_by: None,
                 },
                 VocalSheet {
@@ -3093,6 +3751,14 @@ mod tests {
                     anchor_bias: None,
                     custom_anchor_wav: None,
                     custom_anchor_text: None,
+                    custom_anchor_xvec_only: None,
+                    custom_anchor_language: None,
+                    custom_anchor_anger_wav: None,
+                    custom_anchor_anger_text: None,
+                    voice_design: None,
+                    zh_instruct: None,
+                    display_fr: None,
+                    display_en: None,
                     reviewed_by: None,
                 },
             ],
@@ -3184,6 +3850,7 @@ mod tests {
                     secondary_traits: Vec::new(),
                 },
                 arc_modifiers: Vec::new(),
+                voice_design: None,
             }],
             vocal_sheets: vec![VocalSheet {
                 character_id: "rayon".to_string(),
@@ -3199,6 +3866,14 @@ mod tests {
                 anchor_bias: None,
                 custom_anchor_wav: None,
                 custom_anchor_text: None,
+                custom_anchor_xvec_only: None,
+                custom_anchor_language: None,
+                custom_anchor_anger_wav: None,
+                custom_anchor_anger_text: None,
+                voice_design: None,
+                zh_instruct: None,
+                display_fr: None,
+                display_en: None,
                 reviewed_by: None,
             }],
         };
@@ -3407,5 +4082,308 @@ mod tests {
             blocks[1].target_rms_db
         );
         assert_eq!(blocks[2].emotion, EmotionBucket::Neutral);
+    }
+
+    #[test]
+    fn parse_qwen_language_and_cast_voice_glokta_rule() {
+        use crate::character_sheet::{
+            CharacterSheet, CoreTemperament, DictionAttitude, PhysicalVocalAnatomy,
+            TemperamentKind, VocalGrain, VocalSheet,
+        };
+
+        assert_eq!(parse_qwen_language(None), Language::French);
+        assert_eq!(parse_qwen_language(Some("Russian")), Language::Russian);
+        assert_eq!(parse_qwen_language(Some("it")), Language::Italian);
+        assert_eq!(parse_qwen_language(Some("unknown_lang")), Language::French);
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("liseor_cast_voice_{stamp}"));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let narr_wav = tmp_dir.join("narrator.wav");
+        let char_wav = tmp_dir.join("scout.wav");
+        fs::write(&narr_wav, b"RIFF").unwrap();
+        fs::write(&char_wav, b"RIFF").unwrap();
+
+        let mk_sheet = |id: &str, gender: CharacterGender, posture: SocialPosture| CharacterSheet {
+            character_id: id.into(),
+            canonical_name: id.into(),
+            aliases: Vec::new(),
+            social_role: None,
+            social_posture: posture,
+            anatomy: PhysicalVocalAnatomy {
+                gender,
+                age_band: AgeBand::Elderly,
+                ..Default::default()
+            },
+            temperament: CoreTemperament {
+                primary: TemperamentKind::Neutral,
+                secondary_traits: Vec::new(),
+            },
+            arc_modifiers: Vec::new(),
+            voice_design: None,
+        };
+        let mk_vocal =
+            |id: &str, wav: &Path, xvec: bool, lang: Option<&str>, txt: Option<&str>| VocalSheet {
+                character_id: id.into(),
+                placement: VocalPlacement::ChestDeep,
+                grain: VocalGrain::Gravelly,
+                cadence: BaseCadence::Measured,
+                attitude: DictionAttitude::MeasuredNeutral,
+                lora_archetype_tag: "arch".into(),
+                acting_cue: "cue".into(),
+                pitch_shift_override_st: None,
+                pace_scale_override: None,
+                rms_offset_override_db: None,
+                anchor_bias: None,
+                custom_anchor_wav: Some(wav.to_string_lossy().into_owned()),
+                custom_anchor_text: txt.map(str::to_string),
+                custom_anchor_xvec_only: Some(xvec),
+                custom_anchor_language: lang.map(str::to_string),
+                custom_anchor_anger_wav: None,
+                custom_anchor_anger_text: None,
+                voice_design: None,
+                zh_instruct: None,
+                display_fr: None,
+                display_en: None,
+                reviewed_by: None,
+            };
+
+        let bible = BookCastBible {
+            book_title: "Synthetic".into(),
+            characters: vec![
+                mk_sheet("narrator", CharacterGender::Male, SocialPosture::Neutral),
+                mk_sheet(
+                    "scout",
+                    CharacterGender::Female,
+                    SocialPosture::SubmissiveWhiny,
+                ),
+            ],
+            vocal_sheets: vec![
+                mk_vocal("narrator", &narr_wav, true, None, None),
+                mk_vocal(
+                    "scout",
+                    &char_wav,
+                    false,
+                    Some("Russian"),
+                    Some("Reference line."),
+                ),
+            ],
+        };
+        let narrator = PersonaVoiceSpec {
+            id: "base_narrator".into(),
+            display_name: "Base".into(),
+            voice_description: String::new(),
+            custom_speaker: None,
+            default_seed: 42,
+            default_temperature: 0.75,
+            anchors: HashMap::new(),
+        };
+        let mk_blk = |has_dialogue: bool| SingleNarratorBlock {
+            block_id: 0,
+            paragraph_id: 0,
+            node_ids: vec![0],
+            speaker_roles: vec!["scout".into()],
+            primary_character_id: Some("scout".into()),
+            character_vocal_cue: None,
+            has_dialogue,
+            has_attribution: false,
+            parenthetical_aside: None,
+            text: "Test.".into(),
+            emotion: EmotionBucket::Neutral,
+            arousal_level: 1,
+            intensity: 0.5,
+            pacing: Pacing::Normal,
+            acting_note: None,
+            pause_before_ms: 0,
+            pause_after_ms: 0,
+            is_sudden_shift: false,
+            insert_soft_breath: false,
+            target_rms_db: -20.0,
+            en_art_rate_ratio: 1.0,
+            en_max_internal_pause_ms: 0,
+            en_z_rms: 0.0,
+            en_f0_p90_st: 0.0,
+            icl_pace_multiplier: 1.0,
+            character_pitch_shift_st: 0.0,
+            character_pace_scale: 1.0,
+            ml_micropauses: Vec::new(),
+            word_emphases: Vec::new(),
+        };
+
+        let (_, dlg_icl, dlg_lang, dlg_custom, dlg_spk) =
+            resolve_cast_block_voice(&mk_blk(true), &narrator, Some(&bible), true, None);
+        assert!(dlg_custom && dlg_icl);
+        assert_eq!(dlg_lang, Language::Russian);
+        assert_eq!(dlg_spk, "scout");
+
+        // Glokta Rule: internal monologue uses narrator anchor even when primary_character_id is scout
+        let (_, mono_icl, mono_lang, mono_custom, mono_spk) =
+            resolve_cast_block_voice(&mk_blk(false), &narrator, Some(&bible), true, None);
+        assert!(mono_custom && !mono_icl);
+        assert_eq!(mono_lang, Language::French);
+        assert_eq!(mono_spk, "narrator");
+
+        // Disabled flag preserves legacy narrator path
+        let (_, _, _, off_custom, off_spk) =
+            resolve_cast_block_voice(&mk_blk(true), &narrator, Some(&bible), false, None);
+        assert!(!off_custom);
+        assert_eq!(off_spk, "base_narrator");
+
+        // ChestDeep guard: female + elderly submissive_whiny never drop to -1.5 st
+        let mut scout_blocks = vec![mk_blk(true)];
+        let _ = attach_cast_vocal_cues(&mut scout_blocks, &bible, 1);
+        assert!(
+            scout_blocks[0].character_pitch_shift_st > 0.0,
+            "female submissive ChestDeep must never shift down to -1.5 st, got {}",
+            scout_blocks[0].character_pitch_shift_st
+        );
+
+        // Shout anchor routing: isolated high-energy Anger switches to ICL anger anchor
+        let shout_wav = tmp_dir.join("scout_anger.wav");
+        fs::write(&shout_wav, b"RIFF").unwrap();
+        let mut shout_bible = bible.clone();
+        shout_bible.vocal_sheets[1].custom_anchor_anger_wav =
+            Some(shout_wav.to_string_lossy().into_owned());
+        shout_bible.vocal_sheets[1].custom_anchor_anger_text = Some("Non ! Arrêtez tout !".into());
+        let mut shout_blk = mk_blk(true);
+        shout_blk.emotion = EmotionBucket::Anger;
+        shout_blk.intensity = 0.92;
+        let (sh_persona, sh_icl, sh_lang, sh_custom, _) =
+            resolve_cast_block_voice(&shout_blk, &narrator, Some(&shout_bible), true, None);
+        assert!(sh_custom && sh_icl);
+        assert_eq!(sh_lang, Language::French);
+        assert!(sh_persona.anchors.contains_key(&EmotionBucket::Anger));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn multi_voice_mode_splits_dialogue_from_attribution_incise() {
+        use crate::schema::{AttributionSource, DagCoverageStats};
+        use audiobook_tts::DeliveryDirective;
+
+        let mk_node = |id: usize, kind: SegmentKind, spk: &str, text: &str| DeliveryNode {
+            node_id: id,
+            paragraph_id: 0,
+            source_unit_index: id,
+            fr_text: text.into(),
+            en_text: text.into(),
+            segment_kind: kind,
+            speaker_id: spk.into(),
+            addressee_id: None,
+            attribution_source: AttributionSource::ExplicitIncise,
+            attribution_confidence: 1.0,
+            speech_verb: Some("remarque".into()),
+            audio_voice_cluster: None,
+            narrator_voice_similarity: None,
+            prosody: None,
+            word_emphases: Vec::new(),
+            directive: DeliveryDirective::new(EmotionBucket::Neutral).with_segment_kind(kind),
+            rhetorical_stance: None,
+            arbitration: None,
+            pause_before_ms: 200,
+            pause_after_ms: 0,
+            needs_llm_escalation: false,
+            escalation_reasons: Vec::new(),
+        };
+        let dag = ChapterDag {
+            scenes: Vec::new(),
+            paragraphs: Vec::new(),
+            characters: Vec::new(),
+            audio_clusters: Vec::new(),
+            nodes: vec![
+                mk_node(0, SegmentKind::Dialogue, "scout", "Il fait nuit."),
+                mk_node(
+                    1,
+                    SegmentKind::Attribution,
+                    "narrator",
+                    "remarque l'éclaireur.",
+                ),
+                mk_node(2, SegmentKind::Dialogue, "captain", "Avancez."),
+            ],
+            edges: Vec::new(),
+            stats: DagCoverageStats {
+                total_nodes: 3,
+                narration_nodes: 0,
+                dialogue_nodes: 2,
+                attribution_nodes: 1,
+                internal_monologue_nodes: 0,
+                free_indirect_nodes: 0,
+                characters_discovered: 2,
+                dialogue_attributed_without_llm: 2,
+                dialogue_attribution_pct: 100.0,
+                total_resolved_without_llm: 3,
+                total_resolved_without_llm_pct: 100.0,
+                llm_escalation_count: 0,
+                llm_escalation_pct: 0.0,
+                audio_clusters_found: 0,
+                text_audio_conflicts: 0,
+            },
+        };
+        let profile = ReadingProfile::from_style(ReadingStyle::Theatrical);
+        let fused = build_blocks_with_options(&dag, None, None, &profile, false);
+        assert_eq!(
+            fused.len(),
+            1,
+            "single-narrator keeps short same-paragraph dialogue+incise+dialogue fused"
+        );
+        let split = build_blocks_with_options(&dag, None, None, &profile, true);
+        assert_eq!(
+            split.len(),
+            3,
+            "multi-voice splits dialogue, incise, and speaker change"
+        );
+        assert!(split[0].has_dialogue);
+        assert_eq!(split[0].primary_character_id.as_deref(), Some("scout"));
+        assert!(!split[1].has_dialogue && split[1].has_attribution);
+        assert_eq!(split[1].primary_character_id, None);
+        assert!(split[1].pause_before_ms <= 260);
+        assert_eq!(split[2].primary_character_id.as_deref(), Some("captain"));
+    }
+
+    #[test]
+    fn booth_eq_match_and_active_rms_normalize_consistently() {
+        let sr = 24_000u32;
+        let len = sr as usize;
+        let bass_ref: Vec<f32> = (0..len)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                0.22 * (2.0 * std::f32::consts::PI * 110.0 * t).sin()
+                    + 0.03 * (2.0 * std::f32::consts::PI * 2_100.0 * t).sin()
+            })
+            .collect();
+        let mut harsh_char: Vec<f32> = (0..len)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                0.05 * (2.0 * std::f32::consts::PI * 110.0 * t).sin()
+                    + 0.22 * (2.0 * std::f32::consts::PI * 2_100.0 * t).sin()
+            })
+            .collect();
+        let ref_prof = compute_booth_eq_profile(&bass_ref, sr).expect("ref profile");
+        let before = compute_booth_eq_profile(&harsh_char, sr).expect("before profile");
+        let (low_g, pres_g, _) = apply_booth_eq_match(&mut harsh_char, sr, &ref_prof);
+        let after = compute_booth_eq_profile(&harsh_char, sr).expect("after profile");
+        assert!(
+            low_g > 2.0 && pres_g < -4.0,
+            "got low={low_g} pres={pres_g}"
+        );
+        assert!(
+            (after.pres_db - after.low_db) < (before.pres_db - before.low_db) - 10.0,
+            "expected >=10 dB spectral tilt correction, before={before:?} after={after:?}"
+        );
+
+        let mut padded = bass_ref.clone();
+        padded.resize(len * 2, 0.0);
+        let n_short = normalize_active_rms_db(&bass_ref, sr, -20.0, -1.0);
+        let n_padded = normalize_active_rms_db(&padded, sr, -20.0, -1.0);
+        let rms_s = compute_rms(&n_short);
+        let rms_p = compute_rms(&n_padded[..len]);
+        assert!(
+            (rms_s - rms_p).abs() < 0.002,
+            "active RMS must ignore trailing silence pad: {rms_s} vs {rms_p}"
+        );
     }
 }

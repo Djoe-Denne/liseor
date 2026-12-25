@@ -242,6 +242,109 @@ const FR_SPEECH_VERBS: &[&str] = &[
     "gémis",
     "gémit",
     "sanglota",
+    // colloquial / expressive verbs
+    "brailla",
+    "braillai",
+    "braillait",
+    "braille",
+    "gueula",
+    "gueulai",
+    "gueulait",
+    "gueule",
+    "beugla",
+    "beuglait",
+    "beugle",
+    "cracha",
+    "crachai",
+    "crachait",
+    "crache",
+    "siffla",
+    "sifflai",
+    "sifflait",
+    "siffle",
+];
+
+/// French speech past participles used in compound-tense incises (`a braillé Marcus`,
+/// `ai-je répondu`, `avait murmuré la femme`).
+const FR_SPEECH_PAST_PARTICIPLES: &[&str] = &[
+    "dit",
+    "fait",
+    "demandé",
+    "répondu",
+    "crié",
+    "écrié",
+    "murmuré",
+    "chuchoté",
+    "soufflé",
+    "repris",
+    "ajouté",
+    "continué",
+    "poursuivi",
+    "interrompu",
+    "coupé",
+    "lancé",
+    "hurlé",
+    "grogné",
+    "grommelé",
+    "aboyé",
+    "remarqué",
+    "observé",
+    "risqué",
+    "marmonné",
+    "marmotté",
+    "bredouillé",
+    "maugréé",
+    "opiné",
+    "confirmé",
+    "ricané",
+    "soupiré",
+    "braillé",
+    "gueulé",
+    "beuglé",
+    "craché",
+    "sifflé",
+    "exclamé",
+    "expliqué",
+    "déclaré",
+    "annoncé",
+    "affirmé",
+    "insisté",
+    "protesté",
+    "objecté",
+    "noté",
+    "constaté",
+    "avoué",
+    "reconnu",
+    "acquiescé",
+    "promis",
+    "juré",
+    "ordonné",
+    "commandé",
+    "supplié",
+    "imploré",
+    "appelé",
+    "interpellé",
+    "questionné",
+    "interrogé",
+    "plaisanté",
+    "raillé",
+    "ironisé",
+    "bégayé",
+    "balbutié",
+    "articulé",
+    "prononcé",
+    "répété",
+    "conclu",
+    "achevé",
+    "terminé",
+    "glissé",
+    "lâché",
+    "hasardé",
+    "suggéré",
+    "répliqué",
+    "rétorqué",
+    "gémi",
+    "sangloté",
 ];
 
 const FR_THOUGHT_VERBS: &[&str] = &[
@@ -250,9 +353,11 @@ const FR_THOUGHT_VERBS: &[&str] = &[
     "pensais",
     "pensait",
     "pensèrent",
+    "pense",
     "songea",
     "songeai",
     "songeait",
+    "songe",
     "se dit",
     "me dis",
     "se demandait",
@@ -266,6 +371,18 @@ const FR_THOUGHT_VERBS: &[&str] = &[
     "estima",
     "jugea",
     "imagina",
+];
+
+/// French thought past participles used in compound-tense incises (`a-t-il pensé`,
+/// `ai-je songé`; note `demandé` is handled only when reflexive `s'est demandé` / `me suis demandé`).
+const FR_THOUGHT_PAST_PARTICIPLES: &[&str] = &[
+    "pensé",
+    "songé",
+    "réfléchi",
+    "compris",
+    "estimé",
+    "jugé",
+    "imaginé",
 ];
 
 /// Object clitics that can immediately precede a French inverted speech verb (`lui répondis-je`,
@@ -318,10 +435,39 @@ const EN_SPEECH_VERBS: &[&str] = &[
     "groaned",
     "sobbed",
     "gasped",
+    "barked",
+    "hissed",
+    "spat",
+    "bellowed",
+    "roared",
+    "hollered",
+    "yelling",
+    "shouting",
+    "screaming",
+    "whispering",
+    "murmuring",
+    "muttering",
+    "calling",
+    "crying",
+    "barking",
+    "growling",
+    "snapping",
+    "asking",
+    "answering",
+    "replying",
     "went",
 ];
 
-const EN_THOUGHT_VERBS: &[&str] = &["thought", "wondered", "mused", "reflected", "realized"];
+const EN_THOUGHT_VERBS: &[&str] = &[
+    "thought",
+    "wondered",
+    "mused",
+    "reflected",
+    "realized",
+    "thinking",
+    "wondering",
+    "musing",
+];
 
 /// Structured hint extracted from an incise (`s'écria Ogilvy`, `fit-il`, `demandai-je`, `said Henderson`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -411,11 +557,27 @@ pub fn parse_unit_atoms(
     // 3. Determine whether this unit belongs to direct dialogue.
     let starts_fr_dash = starts_with_dialogue_dash(fr_trim);
     let starts_fr_guillemet = fr_trim.starts_with('«');
+    let fr_ends_orphan_close = fr_trim.ends_with('»') && !fr_trim.contains('«');
+    let en_trim = en_text.trim();
+    let en_ends_orphan_close = en_trim.ends_with('”') && !en_trim.contains('“');
     let en_is_dialogue = is_en_dialogue_unit(en_text);
-    let is_dialogue =
-        starts_fr_dash || starts_fr_guillemet || in_dialogue_paragraph || en_is_dialogue;
+    let is_dialogue = starts_fr_dash
+        || starts_fr_guillemet
+        || in_dialogue_paragraph
+        || en_is_dialogue
+        || fr_ends_orphan_close
+        || en_ends_orphan_close;
 
     if !is_dialogue {
+        // 3a. Mid-sentence colon-introduced French guillemets (`le garde a répété : « ... »`).
+        if let Some(split) = split_mid_sentence_guillemet(fr_trim, en_text) {
+            return split;
+        }
+        // 3b. Unquoted inline thought incise (`Curieux, a-t-il pensé.` / `Étrange, pensa-t-il.`).
+        let en_incise = extract_en_incise(en_text);
+        if let Some(thought_atoms) = split_fr_thought_and_incise(fr_trim, en_incise.as_ref()) {
+            return thought_atoms;
+        }
         // Pure narration (handles inline scare quotes like `pour voir “les hommes morts”`
         // and inline parenthetical `--car j'aimais...--` without false positives!).
         return vec![ParsedAtom {
@@ -461,6 +623,146 @@ pub fn parse_unit_atoms(
     }
 
     atoms
+}
+
+/// Split mid-sentence French guillemets introduced by `: «`, `. «`, or `, «`.
+fn split_mid_sentence_guillemet(fr_trim: &str, en_text: &str) -> Option<Vec<ParsedAtom>> {
+    let open_pos = fr_trim
+        .find(": «")
+        .or_else(|| fr_trim.find(":«"))
+        .or_else(|| fr_trim.find(". «"))
+        .or_else(|| fr_trim.find(", «"))?;
+    let guil_pos = open_pos + fr_trim[open_pos..].find('«')?;
+    let lead_end = open_pos + 1;
+    let lead = fr_trim[..lead_end].trim();
+    let after_open = fr_trim[guil_pos + '«'.len_utf8()..].trim();
+    if lead.is_empty() || after_open.is_empty() {
+        return None;
+    }
+
+    let mut atoms = vec![ParsedAtom {
+        fr_text: lead.to_string(),
+        segment_kind: SegmentKind::Narration,
+        incise: None,
+        vocative_addressee: None,
+    }];
+    let en_incise = extract_en_incise(en_text);
+
+    if let Some(close_rel) = after_open.find('»') {
+        let quoted = after_open[..close_rel].trim();
+        let tail = after_open[close_rel + '»'.len_utf8()..].trim();
+        if !quoted.is_empty() {
+            atoms.push(ParsedAtom {
+                fr_text: quoted.to_string(),
+                segment_kind: SegmentKind::Dialogue,
+                incise: en_incise.clone(),
+                vocative_addressee: detect_vocative_addressee(quoted),
+            });
+        }
+        if !tail.is_empty() {
+            if let Some((inc_len, inc_info)) = match_fr_incise_prefix(tail) {
+                let inc_str = tail[..inc_len].trim();
+                let rest = tail[inc_len..].trim();
+                atoms.push(ParsedAtom {
+                    fr_text: inc_str.to_string(),
+                    segment_kind: SegmentKind::Attribution,
+                    incise: Some(inc_info),
+                    vocative_addressee: None,
+                });
+                if !rest.is_empty() {
+                    atoms.push(ParsedAtom {
+                        fr_text: rest.to_string(),
+                        segment_kind: SegmentKind::Narration,
+                        incise: None,
+                        vocative_addressee: None,
+                    });
+                }
+            } else {
+                atoms.push(ParsedAtom {
+                    fr_text: tail.to_string(),
+                    segment_kind: SegmentKind::Narration,
+                    incise: None,
+                    vocative_addressee: None,
+                });
+            }
+        }
+    } else {
+        // Opening quote stays open into the next unit/sentence
+        atoms.push(ParsedAtom {
+            fr_text: after_open.to_string(),
+            segment_kind: SegmentKind::Dialogue,
+            incise: en_incise,
+            vocative_addressee: detect_vocative_addressee(after_open),
+        });
+    }
+    Some(atoms)
+}
+
+/// Split an unquoted French thought sentence followed by an explicit thought incise:
+/// - `Curieux, a-t-il pensé.` -> `[InternalMonologue("Curieux,"), Attribution("a-t-il pensé.")]`
+/// - `Étrange, pensa-t-il.` -> `[InternalMonologue("Étrange,"), Attribution("pensa-t-il.")]`
+fn split_fr_thought_and_incise(
+    fr_trim: &str,
+    en_incise: Option<&InciseInfo>,
+) -> Option<Vec<ParsedAtom>> {
+    for (idx, ch) in fr_trim.char_indices() {
+        if !matches!(ch, ',' | '!' | '?') {
+            continue;
+        }
+        let after_punct = idx + ch.len_utf8();
+        let rest = fr_trim[after_punct..].trim_start();
+        if rest.is_empty() {
+            continue;
+        }
+        let Some((inc_len, mut inc_info)) = match_fr_incise_prefix(rest) else {
+            continue;
+        };
+        if !inc_info.is_thought {
+            continue;
+        }
+        if !inc_info.is_first_person && inc_info.explicit_name.is_none() {
+            if let Some(en) = en_incise {
+                if en.is_first_person {
+                    inc_info.is_first_person = true;
+                } else if en.explicit_name.is_some() {
+                    inc_info.explicit_name = en.explicit_name.clone();
+                }
+                if inc_info.pronoun_gender == GenderHint::Unknown {
+                    inc_info.pronoun_gender = en.pronoun_gender;
+                }
+            }
+        }
+        let before = fr_trim[..after_punct].trim();
+        let inc_str = rest[..inc_len].trim();
+        let after = rest[inc_len..].trim();
+        if before.is_empty() || inc_str.is_empty() {
+            continue;
+        }
+        let mut atoms = vec![
+            ParsedAtom {
+                fr_text: before.to_string(),
+                segment_kind: SegmentKind::InternalMonologue,
+                incise: Some(inc_info.clone()),
+                vocative_addressee: None,
+            },
+            ParsedAtom {
+                fr_text: inc_str.to_string(),
+                segment_kind: SegmentKind::Attribution,
+                incise: Some(inc_info),
+                vocative_addressee: None,
+            },
+        ];
+        if !after.is_empty() {
+            atoms.push(ParsedAtom {
+                fr_text: after.to_string(),
+                segment_kind: SegmentKind::Narration,
+                incise: None,
+                vocative_addressee: None,
+            });
+        }
+        return Some(atoms);
+    }
+    None
 }
 
 /// Detect whether the English text opens or consists primarily of quoted direct speech
@@ -545,13 +847,13 @@ fn split_fr_dialogue_and_incise(
         .trim_end_matches('»')
         .trim();
 
-    // Candidate split points right after `!`, `?`, or `,` where a French speech verb starts.
+    // Candidate split points right after `!`, `?`, `,`, `…`, or `»` where a French speech verb starts.
     for (idx, ch) in body.char_indices() {
-        if !matches!(ch, '!' | '?' | ',') {
+        if !matches!(ch, '!' | '?' | ',' | '…' | '»') {
             continue;
         }
         let after_punct = idx + ch.len_utf8();
-        let rest = body[after_punct..].trim_start();
+        let rest = body[after_punct..].trim_start_matches(|c: char| c.is_whitespace() || c == '»');
         if rest.is_empty() {
             continue;
         }
@@ -573,7 +875,7 @@ fn split_fr_dialogue_and_incise(
             }
         }
 
-        let before = body[..after_punct].trim();
+        let before = body[..after_punct].trim().trim_end_matches('»').trim();
         let mut incise_str = rest[..incise_len].trim();
         let mut after = rest[incise_len..].trim();
 
@@ -839,19 +1141,28 @@ fn match_fr_incise_prefix(s: &str) -> Option<(usize, InciseInfo)> {
         (verb_token_lower.clone(), None)
     };
 
-    let name_start_idx = verb_word_idx + 1;
-    let (matched_verb, is_thought) = if is_reflexive_thought {
-        (format!("{first_lower} {verb_part}"), is_thought_pre)
-    } else if FR_SPEECH_VERBS.contains(&verb_part.as_str()) {
-        (verb_part, false)
-    } else if FR_THOUGHT_VERBS.contains(&verb_part.as_str()) {
-        (verb_part, true)
-    } else {
-        return None;
-    };
+    let mut name_start_idx = verb_word_idx + 1;
+    let (matched_verb, is_thought, mut is_first_person, mut pronoun_gender) =
+        if is_reflexive_thought {
+            (
+                format!("{first_lower} {verb_part}"),
+                is_thought_pre,
+                false,
+                GenderHint::Unknown,
+            )
+        } else if FR_SPEECH_VERBS.contains(&verb_part.as_str()) {
+            (verb_part, false, false, GenderHint::Unknown)
+        } else if FR_THOUGHT_VERBS.contains(&verb_part.as_str()) {
+            (verb_part, true, false, GenderHint::Unknown)
+        } else if let Some((comp_verb, comp_thought, comp_fp, comp_gender, next_idx)) =
+            match_fr_compound_incise(&words, verb_word_idx, &first_lower, is_reflexive_thought)
+        {
+            name_start_idx = next_idx;
+            (comp_verb, comp_thought, comp_fp, comp_gender)
+        } else {
+            return None;
+        };
 
-    let mut is_first_person = false;
-    let mut pronoun_gender = GenderHint::Unknown;
     if let Some(ref clitic) = clitic_part {
         match clitic.as_str() {
             "il" | "ils" => pronoun_gender = GenderHint::Male,
@@ -865,7 +1176,8 @@ fn match_fr_incise_prefix(s: &str) -> Option<(usize, InciseInfo)> {
     }
 
     let mut explicit_name: Option<String> = None;
-    if !is_first_person && clitic_part.is_none() && words.len() > name_start_idx {
+    let had_clitic = clitic_part.is_some() || pronoun_gender != GenderHint::Unknown;
+    if !is_first_person && !had_clitic && words.len() > name_start_idx {
         let tail = words[name_start_idx..].join(" ");
         // Extract first capitalized name token(s) in the subject position
         let name_tokens: Vec<&str> = tail
@@ -906,6 +1218,103 @@ fn match_fr_incise_prefix(s: &str) -> Option<(usize, InciseInfo)> {
             is_first_person,
         },
     ))
+}
+
+/// Match compound-tense French speech/thought incises (`a braillé Marcus.`, `a-t-il pensé.`,
+/// `lui ai-je répondu.`, `avait murmuré la femme.`, `s'est-il demandé.`, `se sont-ils écriés.`).
+/// Returns `(verb_label, is_thought, is_first_person, gender_hint, next_word_idx)`.
+fn match_fr_compound_incise(
+    words: &[&str],
+    aux_idx: usize,
+    first_lower: &str,
+    already_reflexive: bool,
+) -> Option<(String, bool, bool, GenderHint, usize)> {
+    let pp_idx = aux_idx + 1;
+    if pp_idx >= words.len() {
+        return None;
+    }
+    let aux_raw = words[aux_idx]
+        .trim_matches(|c: char| !c.is_alphabetic() && c != '-' && c != '\'' && c != '’')
+        .to_ascii_lowercase();
+    // Handle leading elided reflexive `s'est` / `s’est` / `s'est-il`
+    let (is_refl_elided, aux_core) = if let Some(rest) = aux_raw
+        .strip_prefix("s'")
+        .or_else(|| aux_raw.strip_prefix("s’"))
+    {
+        (true, rest)
+    } else if let Some(rest) = aux_raw
+        .strip_prefix("m'")
+        .or_else(|| aux_raw.strip_prefix("m’"))
+    {
+        (true, rest)
+    } else {
+        (already_reflexive, aux_raw.as_str())
+    };
+    let (aux_base, clitic) = if let Some((a, rest)) = aux_core.split_once("-t-") {
+        (a, Some(rest))
+    } else if let Some((a, rest)) = aux_core.split_once('-') {
+        if matches!(rest, "il" | "elle" | "ils" | "elles" | "je" | "on" | "nous") {
+            (a, Some(rest))
+        } else {
+            return None;
+        }
+    } else {
+        (aux_core, None)
+    };
+    let is_avoir = matches!(
+        aux_base,
+        "a" | "ai" | "as" | "avons" | "avez" | "ont" | "avait" | "avaient" | "avais" | "eut"
+    );
+    let is_etre = matches!(aux_base, "est" | "suis" | "sont" | "était" | "étaient");
+    if !(is_avoir || is_etre && is_refl_elided) {
+        return None;
+    }
+
+    let pp_raw = words[pp_idx]
+        .trim_matches(|c: char| !c.is_alphabetic() && c != '-')
+        .to_lowercase();
+    // Accept feminine/plural agreement endings (`-e`, `-s`, `-es`) on past participles
+    let pp_candidates = [
+        pp_raw.as_str(),
+        pp_raw.strip_suffix("es").unwrap_or(""),
+        pp_raw.strip_suffix('e').unwrap_or(""),
+        pp_raw.strip_suffix('s').unwrap_or(""),
+    ];
+    let matched_speech = pp_candidates
+        .iter()
+        .find(|c| !c.is_empty() && FR_SPEECH_PAST_PARTICIPLES.contains(c))
+        .copied();
+    let matched_thought = pp_candidates
+        .iter()
+        .find(|c| !c.is_empty() && FR_THOUGHT_PAST_PARTICIPLES.contains(c))
+        .copied();
+
+    let (pp, is_thought) = if let Some(t) = matched_thought {
+        (t, true)
+    } else if is_refl_elided && matches!(pp_raw.as_str(), "dit" | "demandé") {
+        (if pp_raw == "dit" { "dit" } else { "demandé" }, true)
+    } else if let Some(s) = matched_speech {
+        (s, false)
+    } else {
+        return None;
+    };
+
+    let mut is_fp = aux_raw.starts_with("m'") || aux_raw.starts_with("m’") || first_lower == "me";
+    let mut gender = GenderHint::Unknown;
+    if let Some(cl) = clitic {
+        match cl {
+            "il" | "ils" => gender = GenderHint::Male,
+            "elle" | "elles" => gender = GenderHint::Female,
+            "je" => is_fp = true,
+            _ => {}
+        }
+    }
+    let label = if is_refl_elided {
+        format!("s’est {pp}")
+    } else {
+        format!("{aux_base} {pp}")
+    };
+    Some((label, is_thought, is_fp, gender, pp_idx + 1))
 }
 
 /// Non-speaker common nouns (manner, body parts, environment) excluded from generic nominal
@@ -1162,15 +1571,26 @@ pub fn extract_en_incise(en_text: &str) -> Option<InciseInfo> {
             continue;
         }
 
-        // Check `Name verb` (`he called`, `Ogilvy said`) or `verb Name` (`said Ogilvy`, `said Henderson`)
+        // Check `Name verb` (`he called`, `Ogilvy said`), `Name was/is V-ing` (`Marcus was yelling`),
+        // or `verb Name` (`said Ogilvy`, `said Henderson`)
         let prev = i.checked_sub(1).and_then(|p| tokens.get(p)).copied();
+        let prev2 = prev.and_then(|p| {
+            let pl = p
+                .trim_matches(|c: char| !c.is_alphabetic())
+                .to_ascii_lowercase();
+            if matches!(pl.as_str(), "was" | "were" | "is" | "are" | "had") {
+                i.checked_sub(2).and_then(|pp| tokens.get(pp)).copied()
+            } else {
+                None
+            }
+        });
         let next = tokens.get(i + 1).copied();
 
         let mut explicit_name = None;
         let mut pronoun_gender = GenderHint::Unknown;
         let mut is_first_person = false;
 
-        for cand in [next, prev].into_iter().flatten() {
+        for cand in [next, prev2, prev].into_iter().flatten() {
             let clean = cand.trim_matches(|c: char| !c.is_alphabetic());
             let cl = clean.to_ascii_lowercase();
             match cl.as_str() {
@@ -1533,5 +1953,95 @@ mod tests {
             a5[0].incise.as_ref().unwrap().explicit_name.as_deref(),
             Some("Valen")
         );
+    }
+
+    #[test]
+    fn splits_passe_compose_incise_and_en_progressive_tag() {
+        let a1 = parse_unit_atoms(
+            "« Hé, toi, espèce d’imbécile ! a braillé Marcus.",
+            "“You damned fool!” Marcus was yelling.",
+            false,
+        );
+        assert_eq!(a1.len(), 2, "got: {a1:?}");
+        assert_eq!(a1[0].segment_kind, SegmentKind::Dialogue);
+        assert_eq!(a1[0].fr_text, "Hé, toi, espèce d’imbécile !");
+        assert_eq!(a1[1].segment_kind, SegmentKind::Attribution);
+        assert_eq!(a1[1].fr_text, "a braillé Marcus.");
+        assert_eq!(
+            a1[1].incise.as_ref().unwrap().explicit_name.as_deref(),
+            Some("Marcus")
+        );
+
+        let en_inc = extract_en_incise("“You damned fool!” Marcus was yelling.").unwrap();
+        assert_eq!(en_inc.explicit_name.as_deref(), Some("Marcus"));
+        assert_eq!(en_inc.verb, "yelling");
+    }
+
+    #[test]
+    fn splits_unquoted_thought_incise_and_mid_sentence_guillemets() {
+        let a1 = parse_unit_atoms("Curieux, a-t-il pensé.", "Curious, he thought.", false);
+        assert_eq!(a1.len(), 2, "got: {a1:?}");
+        assert_eq!(a1[0].segment_kind, SegmentKind::InternalMonologue);
+        assert_eq!(a1[0].fr_text, "Curieux,");
+        assert_eq!(a1[1].segment_kind, SegmentKind::Attribution);
+        assert_eq!(a1[1].fr_text, "a-t-il pensé.");
+        assert!(a1[1].incise.as_ref().unwrap().is_thought);
+        assert_eq!(
+            a1[1].incise.as_ref().unwrap().pronoun_gender,
+            GenderHint::Male
+        );
+
+        let a2 = parse_unit_atoms(
+            "Comme nous passions, le garde a répété : « Halte là ! »",
+            "As we passed, the guard repeated: “Halt there!”",
+            false,
+        );
+        assert_eq!(a2.len(), 2, "got: {a2:?}");
+        assert_eq!(a2[0].segment_kind, SegmentKind::Narration);
+        assert_eq!(a2[1].segment_kind, SegmentKind::Dialogue);
+        assert_eq!(a2[1].fr_text, "Halte là !");
+    }
+
+    #[test]
+    fn detects_trailing_only_closing_quote_as_dialogue() {
+        let a1 = parse_unit_atoms(
+            "Il te réserve une surprise. »",
+            "There’s a surprise.”",
+            false,
+        );
+        assert_eq!(a1.len(), 1, "got: {a1:?}");
+        assert_eq!(a1[0].segment_kind, SegmentKind::Dialogue);
+        assert_eq!(a1[0].fr_text, "Il te réserve une surprise.");
+    }
+
+    #[test]
+    fn non_reflexive_demande_stays_dialogue_and_ellipsis_and_mid_quote_split() {
+        let a1 = parse_unit_atoms(
+            "« Qui es-tu ? a demandé Marcus.",
+            "“Who are you?” Marcus asked.",
+            false,
+        );
+        assert_eq!(a1.len(), 2, "got: {a1:?}");
+        assert_eq!(a1[0].segment_kind, SegmentKind::Dialogue);
+        assert_eq!(a1[1].segment_kind, SegmentKind::Attribution);
+
+        let a2 = parse_unit_atoms(
+            "« Tu as trouvé quelque chose ? » a demandé Mara.",
+            "“Found anything?” Mara asked.",
+            false,
+        );
+        assert_eq!(a2.len(), 2, "got: {a2:?}");
+        assert_eq!(a2[0].segment_kind, SegmentKind::Dialogue);
+        assert_eq!(a2[0].fr_text, "Tu as trouvé quelque chose ?");
+        assert_eq!(a2[1].segment_kind, SegmentKind::Attribution);
+
+        let a3 = parse_unit_atoms(
+            "« Bonjour… a-t-il marmotté.",
+            "“Morning,” he muttered.",
+            false,
+        );
+        assert_eq!(a3.len(), 2, "got: {a3:?}");
+        assert_eq!(a3[0].segment_kind, SegmentKind::Dialogue);
+        assert_eq!(a3[1].segment_kind, SegmentKind::Attribution);
     }
 }

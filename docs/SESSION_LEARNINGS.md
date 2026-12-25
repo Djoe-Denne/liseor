@@ -120,3 +120,51 @@ End-to-end validation of a full multi-stage chapter run highlighted several conc
 
 - **`--cache-dag` (default `true`) & `--dag-cache-dir` (`liseor dag`, `liseor chapter`):** Computes an FNV-1a 64-bit content hash over the DAG inputs and atomically caches the resulting `ChapterDag` JSON (default `<out_dir>/.liseor_cache` or `LISEOR_CACHE_DIR`), preventing repeated LLM enrichment charges on reruns.
 - **`--start-time` & `--end-time` (`liseor render`, `liseor chapter`):** Accepts flexible timestamp formats (`MM:SS`, `HH:MM:SS`, `MM:SS.mmm`, `Xs`, `Xms`, raw ms), mutually exclusive with `--start-node` / `--end-node`. Only nodes overlapping the window are rendered, while preserving full-chapter `DAG`, `SER`, and `CastBible` context.
+
+---
+
+## 12. Synthetic Deep-Gravelly `VoiceDesign` via Chinese Priors & Controlled Accent Matrix
+
+### Acoustic Signature Beyond Median F0
+A deep, weathered, gravelly narrator voice requires **six co-occurring acoustic traits** — median F0 alone fails:
+1. Low baseline F0 (`~78–86 Hz`) with substantial **vocal fry / creak** (`15–36%` of voiced frames `< 75 Hz`).
+2. High **amplitude-modulation roughness** (`20–80 Hz` envelope band: `~34–39%`).
+3. Low or negative **Harmonics-to-Noise Ratio (`HNR`)** (`-0.6` to `-1.6 dB`).
+4. Low or negative **`H1 − H2`** (pressed glottal closure rather than soft/open or breathy phonation).
+5. **Simultaneous chest bass and forward bite:** energy in both `50–150 Hz` (`~-5` to `-8.5 dB`) and `2–5 kHz` (`~-11` to `-15.5 dB`, spectral centroid `~2800–3100 Hz`). Dark bass without `2–5 kHz` presence sounds muffled rather than gravelly.
+6. Calm, poised onset without caricature or shouting.
+
+### Pure Codec Roundtrip Proof (Codec Is Not the Primary Bottleneck)
+Controlled `encode -> decode` roundtrips (zero text, zero Talker) on a deep gravelly studio reference showed:
+- **`Qwen3-TTS-Tokenizer-12Hz`** preserved `F0`, `p10`, vocal fry (`19.2%` vs `19.0%`), `HNR` (`-0.80` vs `-0.81 dB`), `H1 − H2` (`0.7 dB` exact), and `50–150 Hz` chest bass (`-4.9 dB` exact), with only mild attenuation in `8–12 kHz` (`-2.2 dB`).
+- **`Fun-CosyVoice3` `25 Hz` (Flow-Matching DiT + HiFT)** preserved `2–12 kHz` presence/air closer to the source (`-0.5 dB` at `8–12 kHz`), while slightly smoothing vocal fry (`-4.8 pts`) and AM roughness (`-4.9 pts`).
+- Pure DSP post-processing via `WORLD` (`harvest`/`stonemask`/`cheaptrick`/`d4c`) shifts pitch cleanly (`~118 -> 90 Hz` without grit), but synthetic aperiodicity, subharmonic fry, and `26–70 Hz` AM modulation sound artificial on sustained vowels.
+
+### Why English/French `VoiceDesign` Prompts Stalled — And the Working Recipe
+`Qwen3-TTS-12Hz-1.7B-VoiceDesign` hits a sharp Pareto frontier under French or conflicted English prompts: mentioning numeric targets (`80 Hz`, `2–5 kHz`), microphone brands, or combining `"ultra-deep"` with `"bright piercing"` produces either muffled low voices or higher-pitched rasp (`102–158 Hz`).
+
+Following official Qwen3-TTS guidance — **pure Chinese or pure English `instruct` only, no mixing, concise non-conflicting descriptors** — unlocks dense native Chinese voice-acting priors (`低音炮` sub-bass, `烟嗓` smoky voice, `沙哑` hoarse, `颗粒感` grainy texture, `气泡音` vocal fry, `胸腔共鸣` chest resonance):
+
+1. **Direct single-step native French:** `VoiceDesign` with a pure Chinese `instruct` and `language="French"` yields clean native French with far deeper pitch and fry than English/French prompts (distance score `11.11 -> 4.65`).
+2. **Best 100%-synthetic native French (two-step, `score 1.63`, 6.8× closer):**
+   - Generate a short native **Chinese** anchor with `VoiceDesign` scored against the 5-metric target profile (`F0`, `fry`, `rough_am`, `HNR`, `H1 − H2`, `50–150 Hz`, `2–5 kHz`, `centroid`).
+   - Clone into `language="French"` via `Qwen3-TTS-12Hz-1.7B-Base` with **`x_vector_only_mode=True`**: transfers the full deep gravelly timbre while **stripping source-language phonetics completely** (zero foreign accent).
+3. **Intentional foreign-accent character voices (toggle `ICL` vs `x_vector_only`):**
+   - Passing the exact same synthetic non-French `VoiceDesign` anchor to `Base` in **`ICL` mode** (`x_vector_only_mode=False`, exact source-language `ref_text`) with `language="French"` intentionally infuses the source language's accent into French speech (verified live for **Chinese** and **English**).
+   - **Supported language matrix:** Qwen3-TTS natively supports **10 languages** (`Chinese`, `English`, `Japanese`, `Korean`, `German`, `French`, `Russian`, `Portuguese`, `Spanish`, `Italian`) plus regional dialects inside `VoiceDesign` instructions. The remaining 7 non-French languages are structurally supported for synthetic cross-lingual `ICL` accent anchors (pending individual listening tests). Separately, `x_vector_only_mode=True` with French text and a foreign `language=` token (Section 8) produced rolled-R accents for `Italian` and `Russian`.
+
+### Additional Findings
+- **`VoxCPM2` (`audio.cpp` CLI) syntax trap:** Passing `--instruct` as a separate CLI flag with `--task vdes` caused random gender inversions; placing `(description)...` inline at the start of `--text` restored accurate gender selection (`48 kHz`, `RTF ~0.17`).
+- **Explicit numeric voice-quality steering landscape:** `WhissleAI/steer-tts` (`~23M` params, `CC BY-NC 4.0` weights, `MIT` C/C++ runtime) directly exposes 12 z-score controls including `f0_med`, `f0_iqr`, `cpps`, `h1h2`, `tilt`, and `centroid`, but is **English-only** — useful strictly as an architectural blueprint for future French numeric conditioning.
+
+### Complete 9-Language Accent Matrix & Exotic Hybrids (1-Hop Verified)
+See [`ZH_VOICE_DESIGN_LEXICON.md`](ZH_VOICE_DESIGN_LEXICON.md) for the full trilingual `ZH ↔ EN ↔ FR` prompt tag reference.
+
+Tested on the exact same deep gravelly Chinese `VoiceDesign` anchor:
+- **1-hop `x_vector_only_mode=True` + `language=<target>` override (strong accent, gravel intact):** Verified across **`English`**, **`German`**, **`Russian`**, **`Italian`**, **`Spanish`**, **`Portuguese`**, **`Japanese`**, and **`Korean`** (`79.2–86.5 Hz`, `fry 11.5–29.6%`, `HNR -0.75..-1.46 dB`). Note that foreign G2P rules occasionally pronounce silent French trailing consonants, creating a strong fresh-learner accent.
+- **2-hop `xvec -> native bridge -> ICL` (`language="French"`):** Produces subtler accents that retain French silent-letter rules, **but** the extra synthetic generation hop measurably smooths vocal fry (`29.5% -> 6.6–23.2%`), raises `F0` (`+2.3..+8.4 Hz`), and drops `2–5 kHz` presence (`-3..-5 dB`, centroid `~1700–2075 Hz`). Prefer **1-hop** `VoiceDesign -> Base` to keep full grit.
+- **Chinese prompts beat English prompts for regional English accents too:** Describing a Scottish Highlander in pure Chinese (`苏格兰高地...大舌颤音R...低音炮...烟嗓`) outperformed two English prompts (`74.8 Hz`, `fry 50.1%`, `score 5.87` vs `6.52` / `21.78`) and transferred cleanly into deep gravelly Scottish-accented French (`79.7 Hz`, `centroid 3086 Hz`).
+- **Exotic fantasy hybrids (`ICL` non-FR anchor + foreign `language=` token):** Verified **`Scottish × Russian`**, **`Chinese × Russian`** (`83.0 Hz`, `fry 19.7%`, `score 3.45`), and **`Chinese × Italian`** (`79.5 Hz`, `fry 30.5%`).
+- **Negative result (`Indian`):** English `Indian-accent` `VoiceDesign` anchor drifted to `123.7 Hz` and sounded generic English-accented in French.
+- **`subtalker_temperature` trade-off:** Raising `subtalker_temperature` from `0.9` to `1.0` restored `2–5 kHz` bite and centroid (`2605–3086 Hz`) across 1-hop accent runs, with occasional faint audio artifacts reported by listening review; `0.95` is a balanced candidate to evaluate before altering `vendor/qwen3-tts-rs` defaults (`0.9`).
+- **Voice blending & accent mixing possibilities:** Beyond accent hybrids (`ICL` source + different `language=` token), `Base` speaker `x-vector` embeddings support linear/SLERP interpolation (`α·v1 + (1−α)·v2`) to derive continuous intermediate character voices anchored to a narrator.

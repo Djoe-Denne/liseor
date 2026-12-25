@@ -321,6 +321,16 @@ Leave `arc_modifiers` empty if no multi-chapter shift is evidenced.\n\
 set `social_posture` (`commanding`, `menacing_calm`, `submissive_whiny`, `deferential`, `mocking`, `weary`, `neutral`) when clearly grounded in the character's hierarchy/dialogue, \
 ignore French sound-effect idioms like 'bruit sourd'/'grincement sourd' (dull rumble, NOT deafness), \
 and keep canonical `character_id` clean snake_case.\n\n\
+5. `voice_design` (mutually-exclusive synthesis axes compiled deterministically to Chinese Qwen3-TTS VoiceDesign prompts): \
+Pick EXACTLY ONE valid enum value per axis grounded in the evidence, maximizing DISTINCTNESS between co-occurring characters (never assign identical register+resonance+texture+cadence tuples to two different characters!). \
+- `register`: `sub_bass`, `bass`, `baritone`, `midrange`, `contralto` (mature deep female), `high_light`, `shrill`. (Never give `sub_bass`/`bass` to females or whiny/shrill elderly characters!)\n\
+- `primary_texture` & optional `secondary_texture`: `clean_smooth`, `smoky`, `gravelly`, `hoarse`, `cracked`, `vocal_fry`, `breathy`, `dry`, `guttural`, `impaired`. (Never combine `clean_smooth` with rough/gravelly textures!)\n\
+- `resonance`: `chest`, `cavernous`, `warm_woody`, `nasal`, `throat_back`, `metallic`, `muffled`, `crystalline`, `balanced`.\n\
+- `projection`: `booming`, `normal_studio`, `subdued`, `hushed`.\n\
+- `melody`: `monotone`, `steady`, `melodic`, `quavering`, `sharp_angular`.\n\
+- `cadence`: `unhurried`, `measured`, `brisk`.\n\
+- `attitude`: `stoic`, `sardonic`, `cynical`, `icy`, `warm`, `submissive`, `commanding`, `eerie`.\n\
+- `accent`: default `{{\"mode\": \"native_french\"}}`. Use `{{\"mode\": \"strong_override\", \"language\": \"Russian\"}}` (or `German`, `Italian`, `Spanish`, `Portuguese`, `Japanese`, `Korean`, `English`) or `{{\"mode\": \"regional_zh\", \"zh_tag\": \"苏格兰高地口音和强烈大舌颤音R\"}}` ONLY when explicitly evidenced by the text! NEVER invent an accent.\n\n\
 MINED BOOK EVIDENCE:\n{ev_json}"
         );
 
@@ -370,9 +380,34 @@ MINED BOOK EVIDENCE:\n{ev_json}"
                                     },
                                     "required": ["start_chapter", "condition", "delivery_shift"]
                                 }
+                            },
+                            "voice_design": {
+                                "type": "OBJECT",
+                                "properties": {
+                                    "register": { "type": "STRING", "enum": ["sub_bass", "bass", "baritone", "midrange", "contralto", "high_light", "shrill"] },
+                                    "primary_texture": { "type": "STRING", "enum": ["clean_smooth", "smoky", "gravelly", "hoarse", "cracked", "vocal_fry", "breathy", "dry", "guttural", "impaired"] },
+                                    "secondary_texture": { "type": "STRING", "nullable": true, "enum": ["clean_smooth", "smoky", "gravelly", "hoarse", "cracked", "vocal_fry", "breathy", "dry", "guttural", "impaired"] },
+                                    "resonance": { "type": "STRING", "enum": ["chest", "cavernous", "warm_woody", "nasal", "throat_back", "metallic", "muffled", "crystalline", "balanced"] },
+                                    "projection": { "type": "STRING", "enum": ["booming", "normal_studio", "subdued", "hushed"] },
+                                    "melody": { "type": "STRING", "enum": ["monotone", "steady", "melodic", "quavering", "sharp_angular"] },
+                                    "cadence": { "type": "STRING", "enum": ["unhurried", "measured", "brisk"] },
+                                    "attitude": { "type": "STRING", "enum": ["stoic", "sardonic", "cynical", "icy", "warm", "submissive", "commanding", "eerie"] },
+                                    "accent": {
+                                        "type": "OBJECT",
+                                        "properties": {
+                                            "mode": { "type": "STRING", "enum": ["native_french", "strong_override", "regional_zh", "hybrid"] },
+                                            "language": { "type": "STRING", "nullable": true },
+                                            "zh_tag": { "type": "STRING", "nullable": true },
+                                            "anchor_language": { "type": "STRING", "nullable": true },
+                                            "target_language": { "type": "STRING", "nullable": true }
+                                        },
+                                        "required": ["mode"]
+                                    }
+                                },
+                                "required": ["register", "primary_texture", "resonance", "projection", "melody", "cadence", "attitude", "accent"]
                             }
                         },
-                        "required": ["character_id", "canonical_name", "aliases", "anatomy", "temperament", "arc_modifiers"]
+                        "required": ["character_id", "canonical_name", "aliases", "anatomy", "temperament", "arc_modifiers", "voice_design"]
                     }
                 }
             },

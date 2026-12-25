@@ -1852,6 +1852,7 @@ mod tests {
                     secondary_traits: vec![],
                 },
                 arc_modifiers: vec![],
+                voice_design: None,
             }],
             vocal_sheets: vec![],
         };
