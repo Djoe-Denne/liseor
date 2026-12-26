@@ -120,24 +120,49 @@ fn main() -> Result<()> {
     println!("Saved mined evidence to {}\n", mined_path.display());
 
     // Stage 2: Optional 1-shot grounded Gemini profiling or 100% offline deterministic fallback
-    let characters = if let Some(ref model) = cli.gemini_model {
+    let (characters, relations) = if let Some(ref model) = cli.gemini_model {
         let api_key = load_gemini_api_key(cli.env_file.as_deref())?;
         let client = GeminiDialogueClient::new(api_key, model.clone(), Some(0));
         println!("=== Stage 2: 1-Shot Grounded 4-Layer Profiling (model={model}) ===");
         let (sheets, usage) = client.profile_book_character_sheets(&cli.book_title, &mined)?;
         println!(
-            "  Gemini 1-shot DONE: {} characters | tokens: in={} out={} tot={}\n",
+            "  Gemini 1-shot DONE: {} characters | tokens: in={} out={} tot={}",
             sheets.len(),
             usage.prompt_tokens,
             usage.output_tokens,
             usage.total_tokens
         );
-        sheets
+        let prose_joined = chapter_refs.join("\n\n");
+        let rels = match client.infer_character_relations(&cli.book_title, &sheets, &prose_joined) {
+            Ok((r, ru)) => {
+                println!(
+                    "  Gemini Relation Graph DONE: {} edges | tokens: in={} out={} tot={}\n",
+                    r.len(),
+                    ru.prompt_tokens,
+                    ru.output_tokens,
+                    ru.total_tokens
+                );
+                r
+            }
+            Err(e) => {
+                println!("  Gemini Relation Graph fallback to deterministic ({e})\n");
+                audiobook_dag::character_sheet::mine_character_relations_deterministic(
+                    &chapter_refs,
+                    &sheets,
+                )
+            }
+        };
+        (sheets, rels)
     } else {
         println!(
             "=== Stage 2: Offline Deterministic 4-Layer Baseline (--gemini-model omitted) ===\n"
         );
-        build_deterministic_character_sheets(&mined)
+        let sheets = build_deterministic_character_sheets(&mined);
+        let rels = audiobook_dag::character_sheet::mine_character_relations_deterministic(
+            &chapter_refs,
+            &sheets,
+        );
+        (sheets, rels)
     };
 
     // Stage 3: Deterministic VocalSheet compilation with Minimal Audible Contrast Rule
@@ -146,6 +171,7 @@ fn main() -> Result<()> {
         book_title: cli.book_title.clone(),
         characters,
         vocal_sheets,
+        relations,
     };
 
     let bible_path = cli.out_dir.join("cast_vocal_sheets.json");

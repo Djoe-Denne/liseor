@@ -168,3 +168,28 @@ Tested on the exact same deep gravelly Chinese `VoiceDesign` anchor:
 - **Negative result (`Indian`):** English `Indian-accent` `VoiceDesign` anchor drifted to `123.7 Hz` and sounded generic English-accented in French.
 - **`subtalker_temperature` trade-off:** Raising `subtalker_temperature` from `0.9` to `1.0` restored `2–5 kHz` bite and centroid (`2605–3086 Hz`) across 1-hop accent runs, with occasional faint audio artifacts reported by listening review; `0.95` is a balanced candidate to evaluate before altering `vendor/qwen3-tts-rs` defaults (`0.9`).
 - **Voice blending & accent mixing possibilities:** Beyond accent hybrids (`ICL` source + different `language=` token), `Base` speaker `x-vector` embeddings support linear/SLERP interpolation (`α·v1 + (1−α)·v2`) to derive continuous intermediate character voices anchored to a narrator.
+
+---
+
+## 13. Multi-Engine French Acting Showdown, `Qwen3-TTS` 0-DSP Redemption & Continuous-Scene Architecture
+
+Controlled benchmarking on a 100%-synthetic multi-character French dramatic scene (dark atmospheric narration, gravelly furious veteran captain, trembling young scout, and frequent French dialogue incises) across six TTS engines (`Qwen3-TTS 1.7B Base ICL`, `MOSS-TTS v1.5 8B Q8_0`, `VoxCPM2 BF16 48 kHz`, `Higgs Audio v3 4B Q8_0`, `Orpheus-3B-French-FT Q8_0`, and cloud `Gemini 3.8 Flash TTS`) established five concrete engineering rules:
+
+### 1. Zero-DSP ICL Anchoring Redeems `Qwen3-TTS 1.7B Base`
+- Earlier "2000s vocoder" distortion in single-narrator multi-character `ICL` runs was caused by applying `±2.0..±2.5 st` DSP pitch shifts to cached reference anchors (`character_pitch_shift_st` + stacked `CharacterRelation` shifts), **not** by `Qwen3-TTS` itself.
+- When given clean, native, zero-DSP (`0.0 st`) studio anchors per character/register (`7–14 s`, exact transcript) with stochastic `subtalker` sampling (`temperature=0.85`, `top_k=50`) and proper incise splitting, `Qwen3-TTS 1.7B Base ICL` preserved deep vocal grit and organic role separation (`Narrator 84.5 Hz`, `Gravelly Captain 79.1 Hz / 69.5% vocal fry`, `Young Scout 150.0 Hz` = `+11.1 st` separation) without audible stitch seams or vocoder artifacts.
+- **Actionable pipeline rules:**
+  1. Never stack large DSP pitch shifts onto `ICL` reference anchors when distinct native/synthetic character anchors are available.
+  2. Never use hard linear peak scaling (`if peak > ceiling: y *= ceiling / peak`) to master shouted turns — a single plosive spike can attenuate the entire angry turn by `-4..5 dB` below narration level. Always apply a **soft-knee limiter** before peak capping.
+  3. Enforce an **internal dead-silence reroll guard** (`max_internal_silence > 0.40–0.45 s`) on urgent/angry dialogue turns to catch rare mid-sentence pauses (`0.60–0.70 s`).
+
+### 2. Cross-Engine Strengths & Structural Limits on French Acting
+- **`MOSS-TTS v1.5 8B Q8_0` (Apache 2.0, `audio.cpp` CUDA, `RTF ~0.42`):** Clean French pronunciation and solid role separation (`Narrator 89.6 Hz`, `Captain 98.8 Hz / 25.8% fry`, `Scout 133.3 Hz`, `+5.2 st`) when incises are structurally separated and `--language French` is set. Note: sibling `MOSS-TTSD` exhibits multi-turn speaker F0 drift (`203 -> 102 Hz` across turns) and uses only 16/32 RVQ layers.
+- **`VoxCPM2 BF16` (`48 kHz`, Apache 2.0):** Top raw timbre fidelity, **but** isolated per-turn inference suffers audible **prosodic resets** across turn boundaries that gentle silence trimming (`-52 dB`, `125 ms` tails), continuous room-tone beds (`-62 dB`), and `55 ms` overlap-add crossfades cannot fully mask.
+- **`Higgs Audio v3 4B Q8_0` (NC):** Good contextual emotion detection, but `<|emotion:anger|>` / `<|style:shouting|>` systematically pushes male pitch upward (`145.0 Hz`, higher than the younger scout at `111.6 Hz`) even when conditioned on an `81 Hz` gravelly anchor and `<|prosody:pitch_low|>`.
+- **`Orpheus-3B-French-FT Q8_0` (Apache 2.0, Llama-3B + SNAC 24 kHz):** Fast (`RTF ~0.53`), but the fine-tuned checkpoint only exposes fixed built-in voices (no zero-shot cloning) and narrow prosodic span (`7.4–8.7 st`).
+
+### 3. Why Continuous-Scene Adaptation Beats Pure Scratch Speech-LLM Training
+- Training a French theater/audiobook Speech-LLM from zero audio capability (even initialized from an open Apache-2.0 text LLM + open codec) requires an estimated `3,000–10,000+` hours of clean studio French (`$8k–$40k` compute, `4–9` months), whereas foundation models like `VoxCPM2` were pre-trained on `2.36M` hours of speech.
+- **Recommended R&D path for zero-stitch continuous acting:** Repurpose an Apache-2.0 continuous-latent backbone (`VoxCPM2`, `max_length = 8192`, `48 kHz AudioVAE V2`, official LoRA over `LM + RALM + Local DiT + projections`) on **15–25 s continuous dramatic passages** containing `narration -> dialogue -> incise -> continuation` in a single waveform, conditioned on structured inline Liseor theater tags.
+- **Compliance guardrail:** Never use commercial cloud TTS outputs (e.g., Gemini API — prohibited by its Additional Terms of Service for competing model development) or unauthorized copyrighted audiobooks to train distributable weights. Keep any local library PoCs strictly private/non-distributable, and source licensed/authorized/open-license French voice data for any releasable model.

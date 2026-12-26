@@ -690,6 +690,7 @@ impl CastReviewPort for DeterministicReviewAdapter {
             book_title: book_title.to_string(),
             characters,
             vocal_sheets,
+            relations: Vec::new(),
         })
     }
 }
@@ -731,6 +732,7 @@ impl CastReviewPort for GeminiReviewAdapter<'_> {
             book_title: book_title.to_string(),
             characters,
             vocal_sheets,
+            relations: Vec::new(),
         })
     }
 }
@@ -903,6 +905,7 @@ mod tests {
             book_title: "Synthetic Novel".into(),
             characters: chars,
             vocal_sheets,
+            relations: Vec::new(),
         }
     }
 
@@ -943,6 +946,7 @@ mod tests {
                     .with_segment_kind(SegmentKind::Dialogue),
                 rhetorical_stance: None,
                 arbitration: None,
+                vad_ml: None,
                 pause_before_ms: 350,
                 pause_after_ms: 0,
                 needs_llm_escalation: true,

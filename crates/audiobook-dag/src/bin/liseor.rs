@@ -44,9 +44,10 @@ use audiobook_dag::render::{
     resolve_cross_lingual_cast_map, MasteringPreset, ReadingProfile, ReadingStyle,
 };
 use audiobook_dag::{
-    arbitrate_dag_emotions, build_chapter_dag, build_fr_only_chapter_dag, normalize_fr_for_tts,
-    scan_french_tts_hazards, ArbitrationConfig, BookCastBible, ChapterDag, DagBuildConfig,
-    MicroPauseConfig, PronunciationGlossary, VoiceFingerprintEngine,
+    apply_vad_ml_to_dag, arbitrate_dag_emotions, build_chapter_dag, build_fr_only_chapter_dag,
+    normalize_fr_for_tts, scan_french_tts_hazards, ArbitrationConfig, BookCastBible, ChapterDag,
+    DagBuildConfig, MicroPauseConfig, PronunciationGlossary, VadLinearModel,
+    VoiceFingerprintEngine,
 };
 #[cfg(feature = "ser-onnx")]
 use audiobook_prosody::Emotion2VecClassifier;
@@ -329,9 +330,22 @@ struct DesignCastCmd {
     #[arg(long)]
     cast_bible: PathBuf,
 
-    /// Local directory containing `Qwen3-TTS-12Hz-1.7B-VoiceDesign`.
+    /// Anchor synthesis engine (`local` = Qwen3-TTS VoiceDesign offline; `gemini` = Gemini TTS
+    /// clean studio FR ICL anchors for local Qwen3-TTS Base runtime cloning).
+    #[arg(long, default_value = "local")]
+    engine: String,
+
+    /// Local directory containing `Qwen3-TTS-12Hz-1.7B-VoiceDesign` (required when `--engine local`).
     #[arg(long)]
-    voice_design_dir: PathBuf,
+    voice_design_dir: Option<PathBuf>,
+
+    /// Gemini TTS model when `--engine gemini` is used (default `gemini-3.8-flash-tts`).
+    #[arg(long, default_value = "gemini-3.8-flash-tts")]
+    gemini_tts_model: String,
+
+    /// Optional `.env.local` path holding `GEMINI_API_KEY` (used when `--engine gemini`).
+    #[arg(long)]
+    env_file: Option<PathBuf>,
 
     /// Output directory for `_anchors/<id>.wav`, `CATALOG.md`, and `cast_vocal_sheets_voiced.json`.
     #[arg(long)]
@@ -341,12 +355,12 @@ struct DesignCastCmd {
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     with_narrator: bool,
 
-    /// Also synthesize a French shouted `anger` ICL anchor per non-narrator character so isolated
-    /// shouts (`intensity >= 0.88` or `F0 p90 >= 12 st`) project genuine vocal fury.
+    /// Also synthesize a French shouted/tense `anger` ICL anchor per character (and tense carryover
+    /// narrator anchor) so isolated shouts (`intensity >= 0.74`) and dramatic incises project cleanly.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     with_anger_anchors: bool,
 
-    /// Optional pure-Chinese `instruct` override for the synthetic `"narrator"` anchor.
+    /// Optional pure-Chinese `instruct` override for the synthetic `"narrator"` anchor (`--engine local`).
     #[arg(long)]
     narrator_zh_instruct: Option<String>,
 
@@ -407,9 +421,17 @@ struct ArbitrateCmd {
     #[arg(long, default_value_t = 1.0)]
     audio_arousal_weight: f32,
 
-    /// Execution device for ONNX SER (`cuda` or `cpu`).
+    /// Execution device for ONNX SER / optional LaBSE VAD embedder (`cuda`, `cpu`, or `auto`).
     #[arg(long, default_value = "cuda")]
     device: String,
+
+    /// Optional local `vad_head.json` (`VadLinearModel`) for Pure-Rust `LaBSE -> VAD` text priors.
+    #[arg(long)]
+    vad_model: Option<PathBuf>,
+
+    /// Optional local `LaBSE` directory (required when `--vad-model` is provided).
+    #[arg(long)]
+    labse_dir: Option<PathBuf>,
 
     /// Output path for the arbitrated `ChapterDag` JSON.
     #[arg(long)]
@@ -517,9 +539,10 @@ struct RenderCmd {
     style: String,
 
     /// Voice mastering preset (`defizz-clean` for synthetic/noisy anchors, `studio-raw` to
-    /// preserve natural 8-12 kHz grain on clean human studio voices).
-    #[arg(long, default_value = "defizz-clean")]
-    mastering: String,
+    /// preserve natural 8-12 kHz grain on clean studio voices). Defaults to `studio-raw` when
+    /// `--use-cast-voices` is enabled, otherwise `defizz-clean`.
+    #[arg(long)]
+    mastering: Option<String>,
 
     /// Cultural/narrator expressiveness gain (`1.0` default).
     #[arg(long, default_value_t = 1.0)]
@@ -689,7 +712,7 @@ struct ChapterCmd {
     ml_micropauses: bool,
 
     /// Enable surgical TD-PSOLA elongation on French tonic vowel nuclei for emphasized words.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     tonic_emphasis: bool,
 
     #[arg(long, default_value_t = false)]
@@ -698,13 +721,26 @@ struct ChapterCmd {
     #[arg(long, default_value_t = false)]
     lora_inline_tags: bool,
 
+    /// Use per-character anchors (`custom_anchor_wav` / `custom_anchor_anger_wav`) from
+    /// `--cast-bible` (`cast_vocal_sheets_voiced.json`), splitting speaker/incise boundaries cleanly.
+    #[arg(long, default_value_t = false)]
+    use_cast_voices: bool,
+
+    /// Optional residual RVQ `subtalker` sampling temperature override (`0.85` default in cast-voices mode).
+    #[arg(long)]
+    subtalker_temp: Option<f64>,
+
+    /// Optional local `vad_head.json` (`VadLinearModel`) for Pure-Rust `LaBSE -> VAD` text priors.
+    #[arg(long)]
+    vad_model: Option<PathBuf>,
+
     /// Reading delivery profile (`neutral`, `literary`, `theatrical`, `faithful`).
     #[arg(long, default_value = "literary")]
     style: String,
 
-    /// Voice mastering preset (`defizz-clean` or `studio-raw`).
-    #[arg(long, default_value = "defizz-clean")]
-    mastering: String,
+    /// Voice mastering preset (`defizz-clean` or `studio-raw`; defaults to `studio-raw` with `--use-cast-voices`).
+    #[arg(long)]
+    mastering: Option<String>,
 
     #[arg(long, default_value_t = 1.0)]
     audio_arousal_weight: f32,
@@ -888,9 +924,9 @@ struct BookCmd {
     #[arg(long, default_value = "literary")]
     style: String,
 
-    /// Voice mastering preset (`defizz-clean` or `studio-raw`).
-    #[arg(long, default_value = "defizz-clean")]
-    mastering: String,
+    /// Voice mastering preset (`defizz-clean` or `studio-raw`; defaults to `studio-raw` with `--use-cast-voices`).
+    #[arg(long)]
+    mastering: Option<String>,
 
     /// Execution device (`cuda` or `cpu`).
     #[arg(long, default_value = "cuda")]
@@ -1595,7 +1631,7 @@ fn run_cast_bible(cmd: &CastBibleCmd) -> Result<()> {
     let mined_path = cmd.out_dir.join("mined_character_evidence.json");
     fs::write(&mined_path, serde_json::to_string_pretty(&mined)?)?;
 
-    let characters = if let Some(ref model) = cmd.gemini_model {
+    let (characters, relations) = if let Some(ref model) = cmd.gemini_model {
         let api_key = load_gemini_api_key(cmd.env_file.as_deref())?;
         let client = GeminiDialogueClient::new(api_key, model.clone(), Some(0));
         let (sheets, usage) = client.profile_book_character_sheets(&cmd.book_title, &mined)?;
@@ -1604,9 +1640,32 @@ fn run_cast_bible(cmd: &CastBibleCmd) -> Result<()> {
             sheets.len(),
             usage.total_tokens
         );
-        sheets
+        let prose_joined = chapter_refs.join("\n\n");
+        let rels = match client.infer_character_relations(&cmd.book_title, &sheets, &prose_joined) {
+            Ok((r, ru)) => {
+                println!(
+                    "  Gemini relation graph: {} edges (tokens={})",
+                    r.len(),
+                    ru.total_tokens
+                );
+                r
+            }
+            Err(e) => {
+                println!("  Gemini relation graph fallback to deterministic ({e})");
+                audiobook_dag::character_sheet::mine_character_relations_deterministic(
+                    &chapter_refs,
+                    &sheets,
+                )
+            }
+        };
+        (sheets, rels)
     } else {
-        build_deterministic_character_sheets(&mined)
+        let sheets = build_deterministic_character_sheets(&mined);
+        let rels = audiobook_dag::character_sheet::mine_character_relations_deterministic(
+            &chapter_refs,
+            &sheets,
+        );
+        (sheets, rels)
     };
 
     let vocal_sheets = compile_vocal_sheets(&characters);
@@ -1614,14 +1673,16 @@ fn run_cast_bible(cmd: &CastBibleCmd) -> Result<()> {
         book_title: cmd.book_title.clone(),
         characters,
         vocal_sheets,
+        relations,
     };
     let bible_path = cmd.out_dir.join("cast_vocal_sheets.json");
     fs::write(&bible_path, serde_json::to_string_pretty(&bible)?)?;
     println!(
-        "[Stage 3/CastBible] DONE in {:.2}s | chapters={} characters={} -> {}",
+        "[Stage 3/CastBible] DONE in {:.2}s | chapters={} characters={} relations={} -> {}",
         t0.elapsed().as_secs_f64(),
         chapter_refs.len(),
         bible.characters.len(),
+        bible.relations.len(),
         bible_path.display()
     );
     Ok(())
@@ -1639,11 +1700,20 @@ fn anchor_f0_gender_ok(gender: CharacterGender, age: AgeBand, med_f0: f32, is_an
     }
     match gender {
         CharacterGender::Male if age != AgeBand::Child => {
-            med_f0 <= if is_anger { 245.0 } else { 195.0 }
+            med_f0 <= if is_anger { 215.0 } else { 172.0 }
         }
-        CharacterGender::Female => med_f0 >= 120.0,
+        CharacterGender::Female => med_f0 >= 125.0,
         _ => true,
     }
+}
+
+fn anchor_anger_f0_continuous(base_f0: f32, anger_f0: f32) -> bool {
+    if base_f0 <= 0.0 || anger_f0 <= 0.0 {
+        return true;
+    }
+    // Allow genuine shouted vocal projection (up to +8.1 st / 1.60x above base F0) while still
+    // rejecting octave-jump identity cliffs (e.g. 84 Hz -> 159 Hz) or muffled collapse.
+    anger_f0 <= base_f0 * 1.60 && anger_f0 >= base_f0 * 0.80
 }
 
 fn compute_rms_f32(samples: &[f32]) -> f32 {
@@ -1652,6 +1722,516 @@ fn compute_rms_f32(samples: &[f32]) -> f32 {
     }
     let sum_sq: f32 = samples.iter().map(|s| s * s).sum();
     (sum_sq / samples.len() as f32).sqrt()
+}
+
+const GEMINI_NARRATOR_DARK_TEXT: &str = "La nuit tombait lentement sur les remparts de pierre noire. Le vent glacé soufflait dans les coursives désertes, emportant l’odeur âcre de la cendre froide.";
+const GEMINI_NARRATOR_TENSE_TEXT: &str = "Son regard s’assombrit d’un seul coup. La tension éclata dans la cour comme un coup de tonnerre, et pas un seul homme n’osa bouger.";
+const GEMINI_VETERAN_BASE_TEXT: &str = "Trente hivers de fumée et de fer sur ces remparts m’ont appris une seule chose : on ne fait jamais confiance au brouillard qui monte du ravin.";
+const GEMINI_FURY_TEXT: &str = "Silence dans les rangs, bande d’incapables ! Je ne tolérerai plus une seule lâcheté sur mes remparts ! Foutez le camp avant que je vous brise les os !";
+const GEMINI_PANIC_TEXT: &str = "Pitié, mon capitaine, ne me frappez pas ! J’ai… j’ai couru aussi vite que j’ai pu dans le brouillard, il y avait des ombres partout !";
+const GEMINI_COLD_FEMALE_TEXT: &str = "Quel spectacle pathétique, vraiment. Vous méprisez tout ce qui vous échappe, et votre orgueil nous mènera tous droit à la fosse.";
+const GEMINI_WARM_LOYAL_TEXT: &str = "Vous pouvez avoir confiance en moi, capitaine. Les pointes sont trempées et affûtées, tout est prêt pour tenir jusqu’à l’aube.";
+
+fn is_young_nervous_cast_sheet(sheet: &CharacterSheet) -> bool {
+    let traits_joined = sheet
+        .anatomy
+        .physical_speech_traits
+        .join(" ")
+        .to_lowercase();
+    matches!(sheet.social_posture, SocialPosture::SubmissiveWhiny)
+        || (matches!(sheet.anatomy.age_band, AgeBand::Child | AgeBand::YoungAdult)
+            && (traits_joined.contains("aigu")
+                || traits_joined.contains("chevrot")
+                || traits_joined.contains("chétif")
+                || matches!(
+                    sheet.temperament.primary,
+                    TemperamentKind::Docile | TemperamentKind::Sly
+                )))
+}
+
+fn is_gravelly_deep_cast_sheet(
+    sheet: &CharacterSheet,
+    vocal: &audiobook_dag::character_sheet::VocalSheet,
+) -> bool {
+    let traits_joined = sheet
+        .anatomy
+        .physical_speech_traits
+        .join(" ")
+        .to_lowercase();
+    matches!(
+        vocal.grain,
+        audiobook_dag::character_sheet::VocalGrain::Gravelly
+    ) || matches!(
+        vocal.placement,
+        audiobook_dag::character_sheet::VocalPlacement::ChestDeep
+    ) || traits_joined.contains("grave")
+        || traits_joined.contains("rocaille")
+}
+
+/// Build a Gemini `POST /v1beta/voices` (`type = "prompted"`) specification when a character
+/// requires an explicit age/timbre beyond standard 25–45yo prebuilt voices (e.g., `Elderly` or
+/// `Child`), returning `(display_name, gender_str, prompt_description)`.
+fn build_gemini_prompted_voice_spec(
+    sheet: &CharacterSheet,
+    vocal: &audiobook_dag::character_sheet::VocalSheet,
+) -> Option<(String, &'static str, String)> {
+    if sheet.character_id.eq_ignore_ascii_case("narrator") {
+        return None;
+    }
+    if !matches!(sheet.anatomy.age_band, AgeBand::Elderly | AgeBand::Child) {
+        return None;
+    }
+    let gender_str = match sheet.anatomy.gender {
+        CharacterGender::Female => "female",
+        _ => "male",
+    };
+    let age_desc = match (sheet.anatomy.age_band, sheet.anatomy.gender) {
+        (AgeBand::Elderly, CharacterGender::Female) => "A 70-year-old elderly French woman",
+        (AgeBand::Elderly, _) => "A 70-year-old elderly French man",
+        (AgeBand::Child, CharacterGender::Female) => "A 10-year-old French girl",
+        (AgeBand::Child, _) => "A 10-year-old French boy",
+        _ => return None,
+    };
+    let mut qualifiers: Vec<&str> = Vec::new();
+    if let Some(ref vd) = sheet.voice_design {
+        match vd.register {
+            audiobook_dag::character_sheet::VocalRegister::Contralto => {
+                qualifiers.push("deep low contralto register")
+            }
+            audiobook_dag::character_sheet::VocalRegister::SubBass
+            | audiobook_dag::character_sheet::VocalRegister::Bass => {
+                qualifiers.push("very deep weathered bass-baritone register")
+            }
+            audiobook_dag::character_sheet::VocalRegister::HighLight
+            | audiobook_dag::character_sheet::VocalRegister::Shrill => {
+                qualifiers.push("light high register")
+            }
+            _ => {}
+        }
+        for tex in [Some(vd.primary_texture), vd.secondary_texture]
+            .into_iter()
+            .flatten()
+        {
+            match tex {
+                audiobook_dag::character_sheet::VocalTexture::Dry => {
+                    qualifiers.push("dry crisp weathered tone")
+                }
+                audiobook_dag::character_sheet::VocalTexture::Cracked => {
+                    qualifiers.push("slightly cracked aged vocal cords")
+                }
+                audiobook_dag::character_sheet::VocalTexture::Gravelly
+                | audiobook_dag::character_sheet::VocalTexture::Hoarse => {
+                    qualifiers.push("gravelly raspy smoker-worn throat texture")
+                }
+                audiobook_dag::character_sheet::VocalTexture::Breathy => {
+                    qualifiers.push("soft breathy aged texture")
+                }
+                _ => {}
+            }
+        }
+    }
+    if qualifiers.is_empty() {
+        match vocal.grain {
+            audiobook_dag::character_sheet::VocalGrain::Gravelly => {
+                qualifiers.push("weathered gravelly aged texture")
+            }
+            audiobook_dag::character_sheet::VocalGrain::DryClipped => {
+                qualifiers.push("dry crisp slightly cracked aged voice")
+            }
+            _ => qualifiers.push("distinctive weathered aged voice"),
+        }
+    }
+    let attitude = match sheet.temperament.primary {
+        TemperamentKind::Austere | TemperamentKind::Malicious | TemperamentKind::BitingGruff => {
+            "icy, sharp, poised, cynical authority"
+        }
+        TemperamentKind::Affable | TemperamentKind::Earnest => "warm, calm, wise tone",
+        _ => "measured, natural French audiobook delivery",
+    };
+    let desc = format!(
+        "{age_desc} with {}, speaking French with {}. Authentic aged timbre, clear studio microphone.",
+        qualifiers.join(", "),
+        attitude
+    );
+    let disp = format!("Liseor {} FR", sheet.canonical_name);
+    Some((disp, gender_str, desc))
+}
+
+fn pick_gemini_cast_voice(
+    sheet: &CharacterSheet,
+    vocal: &audiobook_dag::character_sheet::VocalSheet,
+    used_voices: &mut Vec<String>,
+) -> (&'static str, &'static str, &'static str) {
+    if sheet.character_id.eq_ignore_ascii_case("narrator") {
+        return (
+            "Charon",
+            "[calm, somber, deep baritone French dark-fantasy audiobook narrator, slow measured literary cadence]",
+            GEMINI_NARRATOR_DARK_TEXT,
+        );
+    }
+
+    let is_gravelly_deep = is_gravelly_deep_cast_sheet(sheet, vocal);
+    let is_young_nervous = is_young_nervous_cast_sheet(sheet);
+    let is_elderly = sheet.anatomy.age_band == AgeBand::Elderly;
+
+    let (pool, cue, text): (&[&'static str], &'static str, &'static str) = match sheet
+        .anatomy
+        .gender
+    {
+        CharacterGender::Female => {
+            let female_pool: &[&'static str] = if is_elderly {
+                &["Gacrux", "Despina", "Kore", "Aoede"]
+            } else {
+                &["Kore", "Gacrux", "Despina", "Aoede"]
+            };
+            let female_cue = if is_elderly {
+                "[elderly 70-year-old French woman, dry slightly cracked low contralto voice, icy poised cynical tone, sharp cutting articulation]"
+            } else if matches!(
+                sheet.temperament.primary,
+                TemperamentKind::Austere
+                    | TemperamentKind::Malicious
+                    | TemperamentKind::BitingGruff
+            ) {
+                "[cold, dry, sharp cutting mature female French voice, poised cynical tone, clear articulation]"
+            } else {
+                "[clear expressive mature female French voice, natural literary dialogue delivery]"
+            };
+            (female_pool, female_cue, GEMINI_COLD_FEMALE_TEXT)
+        }
+        CharacterGender::Male | CharacterGender::Unknown | CharacterGender::NeutralPosthuman => {
+            if is_young_nervous {
+                (
+                    &["Puck", "Fenrir", "Orus", "Algenib"],
+                    "[terrified scrawny young male scout pleading anxiously, breathless trembling quavering fast stammering, hurried panic]",
+                    GEMINI_PANIC_TEXT,
+                )
+            } else if is_gravelly_deep {
+                (
+                    &["Enceladus", "Algenib", "Orus", "Fenrir"],
+                    "[very deep, gravelly, raspy, hoarse mature veteran male chest voice, thick vocal fry, rough weathered throat texture, commanding tone]",
+                    GEMINI_VETERAN_BASE_TEXT,
+                )
+            } else {
+                (
+                    &["Orus", "Fenrir", "Algenib", "Enceladus"],
+                    "[warm, sincere, steady frank young adult male French voice, calm loyal grounded tone]",
+                    GEMINI_WARM_LOYAL_TEXT,
+                )
+            }
+        }
+    };
+
+    let chosen = pool
+        .iter()
+        .copied()
+        .find(|v| !used_voices.iter().any(|u| u == v))
+        .unwrap_or(pool[0]);
+    used_voices.push(chosen.to_string());
+    (chosen, cue, text)
+}
+
+fn synthesize_gemini_studio_anchor(
+    client: &GeminiTtsClient,
+    voice_name: &str,
+    cue: &str,
+    text: &str,
+    target_rms_db: f32,
+    sheet: &CharacterSheet,
+    base_f0_for_anger: Option<f32>,
+) -> Result<(AudioBuffer, f32, bool)> {
+    let gender = sheet.anatomy.gender;
+    let age = sheet.anatomy.age_band;
+    let is_anger = base_f0_for_anger.is_some();
+    let char_len = text.chars().count() as f64;
+    let min_dur = (char_len * 0.032).max(2.5);
+    let max_dur = (char_len * 0.095 + 1.8).max(5.5);
+    // Keep best candidate prioritizing F0 validity first, then smallest duration error.
+    let mut best: Option<(AudioBuffer, f32, bool, f64)> = None;
+
+    for attempt in 0..3u32 {
+        let prompt = if attempt < 2 {
+            format!("{cue} {text}")
+        } else {
+            text.to_string()
+        };
+        let (buf, _) = client.synthesize_voice_clip(voice_name, &prompt)?;
+        let trimmed = trim_silence(&buf.samples, buf.sample_rate, -44.0, 45);
+        let dur = trimmed.len() as f64 / buf.sample_rate.max(1) as f64;
+        let mut mastered = normalize_rms_db(&trimmed, target_rms_db, -1.0);
+        apply_edge_fades(&mut mastered, buf.sample_rate, 8);
+        let clean_buf = AudioBuffer::new(mastered, buf.sample_rate);
+        let (f0_opt, _, _, _) = audiobook_prosody::segment_pitch_guard_metrics(
+            &clean_buf.samples,
+            clean_buf.sample_rate,
+            55.0,
+            420.0,
+        );
+        let med_f0 = f0_opt.unwrap_or(0.0);
+        let dur_ok = dur >= min_dur && dur <= max_dur;
+        let f0_ok = anchor_f0_gender_ok(gender, age, med_f0, is_anger)
+            && base_f0_for_anger.is_none_or(|bf| anchor_anger_f0_continuous(bf, med_f0));
+        if dur_ok && f0_ok {
+            return Ok((clean_buf, med_f0, true));
+        }
+        let dur_err = if dur < min_dur {
+            min_dur - dur
+        } else if dur > max_dur {
+            dur - max_dur
+        } else {
+            0.0
+        };
+        tracing::warn!(
+            "DesignCast(gemini) retry {}/3 for voice '{voice_name}': dur={dur:.2}s [{min_dur:.1}..{max_dur:.1}s] f0={med_f0:.1}Hz (f0_ok={f0_ok})",
+            attempt + 1
+        );
+        let replace = match &best {
+            None => true,
+            Some((_, _, best_f0_ok, best_err)) => {
+                (f0_ok && !*best_f0_ok) || (f0_ok == *best_f0_ok && dur_err < *best_err)
+            }
+        };
+        if replace {
+            best = Some((clean_buf, med_f0, f0_ok, dur_err));
+        }
+    }
+    let (buf, med_f0, f0_ok, _) = best.expect("at least 1 attempt");
+    Ok((buf, med_f0, f0_ok))
+}
+
+fn run_design_cast_gemini(
+    cmd: &DesignCastCmd,
+    bible: &mut BookCastBible,
+    anchors_dir: &Path,
+) -> Result<()> {
+    let t0 = Instant::now();
+    let api_key = load_gemini_api_key(cmd.env_file.as_deref())?;
+    let client = GeminiTtsClient::new(api_key, cmd.gemini_tts_model.clone(), "Charon".to_string());
+    let mut used_voices = vec!["Charon".to_string()];
+    let mut catalog_lines = vec![
+        "# Synthetic Cast Voice Bank (Gemini Studio FR ICL Anchors)".to_string(),
+        String::new(),
+        "| ID | Name | Gemini Voice | Mode | Dur (s) | F0 med (Hz) | WAV |".to_string(),
+        "|---|---|---|---|---:|---:|---|".to_string(),
+    ];
+
+    for sheet in &bible.characters {
+        let vocal = bible
+            .vocal_sheets
+            .iter_mut()
+            .find(|v| v.character_id.eq_ignore_ascii_case(&sheet.character_id))
+            .expect("vocal sheet ensured for every character");
+
+        let is_narrator = sheet.character_id.eq_ignore_ascii_case("narrator");
+        let (fallback_voice, cue, anchor_text) =
+            pick_gemini_cast_voice(sheet, vocal, &mut used_voices);
+        let wav_path = anchors_dir.join(format!("{}.wav", sheet.character_id));
+        let txt_path = anchors_dir.join(format!("{}.txt", sheet.character_id));
+        let anger_wav_path = anchors_dir.join(format!("{}_anger.wav", sheet.character_id));
+        let need_synth_base = !(cmd.resume
+            && wav_path.exists()
+            && fs::metadata(&wav_path)
+                .map(|m| m.len() > 44)
+                .unwrap_or(false));
+        let need_synth_anger = cmd.with_anger_anchors
+            && !(cmd.resume
+                && anger_wav_path.exists()
+                && fs::metadata(&anger_wav_path)
+                    .map(|m| m.len() > 44)
+                    .unwrap_or(false));
+        let voice_name: String = if (need_synth_base || need_synth_anger)
+            && build_gemini_prompted_voice_spec(sheet, vocal).is_some()
+        {
+            let (disp, g_str, desc) = build_gemini_prompted_voice_spec(sheet, vocal).unwrap();
+            match client.create_prompted_voice(&disp, g_str, &desc, None) {
+                Ok(vid) => {
+                    println!(
+                        "  [VOICE ] {:<20} | prompted {vid} ({disp})",
+                        sheet.character_id
+                    );
+                    vid
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "DesignCast(gemini) prompted voice creation failed for '{}', falling back to '{fallback_voice}': {e}",
+                        sheet.character_id
+                    );
+                    fallback_voice.to_string()
+                }
+            }
+        } else {
+            fallback_voice.to_string()
+        };
+
+        let (dur_secs, med_f0, status_tag, effective_anchor_text) = if !need_synth_base {
+            let buf = AudioBuffer::load(&wav_path)?;
+            let (f0, _, _, _) = audiobook_prosody::segment_pitch_guard_metrics(
+                &buf.samples,
+                buf.sample_rate,
+                55.0,
+                420.0,
+            );
+            let cached_txt = fs::read_to_string(&txt_path)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| anchor_text.to_string());
+            (
+                buf.duration() as f64,
+                f0.unwrap_or(0.0),
+                "CACHED",
+                cached_txt,
+            )
+        } else {
+            let target_db = if voice_name == "Enceladus" {
+                -18.5
+            } else if voice_name == "Puck" {
+                -20.5
+            } else {
+                -20.0
+            };
+            let (buf, med_f0, _) = synthesize_gemini_studio_anchor(
+                &client,
+                &voice_name,
+                cue,
+                anchor_text,
+                target_db,
+                sheet,
+                None,
+            )?;
+            buf.save(&wav_path)?;
+            fs::write(&txt_path, anchor_text)?;
+            (
+                buf.duration() as f64,
+                med_f0,
+                "SYNTH ",
+                anchor_text.to_string(),
+            )
+        };
+
+        let is_gravelly = is_gravelly_deep_cast_sheet(sheet, vocal);
+        let abs_wav = fs::canonicalize(&wav_path).unwrap_or_else(|_| wav_path.clone());
+        vocal.custom_anchor_wav = Some(abs_wav.to_string_lossy().into_owned());
+        vocal.custom_anchor_text = Some(effective_anchor_text.clone());
+        vocal.custom_anchor_xvec_only = Some(false);
+        vocal.custom_anchor_language = Some("French".to_string());
+        vocal.display_en = Some(format!("Gemini studio FR ICL ({voice_name})"));
+        vocal.display_fr = Some(format!("Ancre studio FR ICL ({voice_name})"));
+
+        if cmd.with_anger_anchors {
+            let anger_txt_path = anchors_dir.join(format!("{}_anger.txt", sheet.character_id));
+            let (anger_cue, anger_text, anger_db, label) = if is_narrator {
+                (
+                    "[tense, sharp, urgent dramatic French audiobook narrator, crisp gripping momentum, deep baritone]",
+                    GEMINI_NARRATOR_TENSE_TEXT,
+                    -19.5_f32,
+                    "TENSE ",
+                )
+            } else if matches!(sheet.anatomy.gender, CharacterGender::Female) {
+                (
+                    "[furious angry sharp commanding female French voice, intense fierce projection, biting authority]",
+                    GEMINI_FURY_TEXT,
+                    -18.2_f32,
+                    "ANGER ",
+                )
+            } else if is_young_nervous_cast_sheet(sheet) {
+                (
+                    "[panicked desperate young male scout pleading urgently, breathless fast quavering fear, forceful projection]",
+                    GEMINI_PANIC_TEXT,
+                    -19.0_f32,
+                    "ANGER ",
+                )
+            } else if is_gravelly {
+                (
+                    "[furious battle-scarred veteran barking brutal angry orders, deep heavily gravelly raspy hoarse chest voice, thick vocal fry, sharp explosive projection]",
+                    GEMINI_FURY_TEXT,
+                    -18.0_f32,
+                    "ANGER ",
+                )
+            } else {
+                (
+                    "[angry firm commanding adult male voice, forceful resonant chest projection, sharp brisk fury]",
+                    GEMINI_FURY_TEXT,
+                    -18.0_f32,
+                    "ANGER ",
+                )
+            };
+            let (anger_tag, anger_f0, effective_anger_wav, effective_anger_txt) =
+                if !need_synth_anger {
+                    let buf = AudioBuffer::load(&anger_wav_path)?;
+                    let (f0, _, _, _) = audiobook_prosody::segment_pitch_guard_metrics(
+                        &buf.samples,
+                        buf.sample_rate,
+                        55.0,
+                        420.0,
+                    );
+                    let cached_txt = fs::read_to_string(&anger_txt_path)
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| anger_text.to_string());
+                    (
+                        "CACHED",
+                        f0.unwrap_or(0.0),
+                        anger_wav_path.clone(),
+                        cached_txt,
+                    )
+                } else {
+                    let (buf, f0, f0_ok) = synthesize_gemini_studio_anchor(
+                        &client,
+                        &voice_name,
+                        anger_cue,
+                        anger_text,
+                        anger_db,
+                        sheet,
+                        Some(med_f0),
+                    )?;
+                    if f0_ok {
+                        buf.save(&anger_wav_path)?;
+                        fs::write(&anger_txt_path, anger_text)?;
+                        ("SYNTH ", f0, anger_wav_path.clone(), anger_text.to_string())
+                    } else {
+                        tracing::warn!(
+                            "DesignCast(gemini) '{}' anger anchor F0={f0:.1}Hz drifted too far from base {med_f0:.1}Hz; reusing base anchor for pitch continuity",
+                            sheet.character_id
+                        );
+                        ("BASE  ", med_f0, wav_path.clone(), effective_anchor_text)
+                    }
+                };
+            let abs_anger = fs::canonicalize(&effective_anger_wav)
+                .unwrap_or_else(|_| effective_anger_wav.clone());
+            vocal.custom_anchor_anger_wav = Some(abs_anger.to_string_lossy().into_owned());
+            vocal.custom_anchor_anger_text = Some(effective_anger_txt);
+            println!(
+                "  [{anger_tag}] {:<20} | {voice_name:<10} {label}->icl:French | F0={anger_f0:>5.1}Hz -> {}",
+                sheet.character_id,
+                effective_anger_wav.display()
+            );
+        }
+
+        println!(
+            "  [{status_tag}] {:<20} | {voice_name:<10} ->icl :French   | {dur_secs:>4.1}s | F0={med_f0:>5.1}Hz",
+            sheet.character_id
+        );
+        catalog_lines.push(format!(
+            "| `{}` | {} | `{voice_name}` | `icl` | {dur_secs:.1} | {med_f0:.1} | `{}` |",
+            sheet.character_id,
+            sheet.canonical_name,
+            wav_path.display()
+        ));
+    }
+
+    let voiced_path = cmd.out_dir.join("cast_vocal_sheets_voiced.json");
+    fs::write(&voiced_path, serde_json::to_string_pretty(&bible)?)?;
+    catalog_lines.push(String::new());
+    let catalog_path = cmd.out_dir.join("CATALOG.md");
+    fs::write(&catalog_path, catalog_lines.join("\n"))?;
+    println!(
+        "[Stage 3b/DesignCast(gemini)] DONE in {:.2}s | voices={} -> {}",
+        t0.elapsed().as_secs_f64(),
+        bible.characters.len(),
+        voiced_path.display()
+    );
+    Ok(())
 }
 
 fn run_design_cast(cmd: &DesignCastCmd) -> Result<()> {
@@ -1714,6 +2294,14 @@ fn run_design_cast(cmd: &DesignCastCmd) -> Result<()> {
         }
     }
 
+    if cmd.engine.eq_ignore_ascii_case("gemini") {
+        return run_design_cast_gemini(cmd, &mut bible, &anchors_dir);
+    }
+    let voice_design_dir = cmd
+        .voice_design_dir
+        .as_ref()
+        .context("--voice-design-dir is required when --engine local")?;
+
     let mut pending_load = true;
     let mut engine_opt: Option<VoiceDesignEngine> = None;
     let mut catalog_lines = vec![
@@ -1757,6 +2345,7 @@ fn run_design_cast(cmd: &DesignCastCmd) -> Result<()> {
         };
         let display_fr = axes.display_fr();
         let display_en = axes.display_en();
+        let target_lang = axes.target_language_override().map(str::to_string);
         let anchor_lang_str = axes.anchor_language();
         let anchor_lang = parse_qwen_language(Some(anchor_lang_str));
         let anchor_text = if anchor_lang_str == "English" {
@@ -1765,7 +2354,6 @@ fn run_design_cast(cmd: &DesignCastCmd) -> Result<()> {
             ZH_DESIGN_ANCHOR_TEXT
         };
         let xvec_only = axes.use_xvec_only();
-        let target_lang = axes.target_language_override().map(str::to_string);
 
         let wav_path = anchors_dir.join(format!("{}.wav", sheet.character_id));
         let txt_path = anchors_dir.join(format!("{}.txt", sheet.character_id));
@@ -1788,11 +2376,11 @@ fn run_design_cast(cmd: &DesignCastCmd) -> Result<()> {
             if pending_load {
                 println!(
                     "  Loading VoiceDesignEngine from {} (device={})...",
-                    cmd.voice_design_dir.display(),
+                    voice_design_dir.display(),
                     cmd.device
                 );
                 engine_opt = Some(VoiceDesignEngine::load(
-                    &ModelSource::local(&cmd.voice_design_dir),
+                    &ModelSource::local(voice_design_dir),
                     &cmd.device,
                 )?);
                 pending_load = false;
@@ -1922,11 +2510,11 @@ fn run_design_cast(cmd: &DesignCastCmd) -> Result<()> {
                 if pending_load {
                     println!(
                         "  Loading VoiceDesignEngine from {} (device={})...",
-                        cmd.voice_design_dir.display(),
+                        voice_design_dir.display(),
                         cmd.device
                     );
                     engine_opt = Some(VoiceDesignEngine::load(
-                        &ModelSource::local(&cmd.voice_design_dir),
+                        &ModelSource::local(voice_design_dir),
                         &cmd.device,
                     )?);
                     pending_load = false;
@@ -2128,6 +2716,42 @@ fn run_arbitrate(cmd: &ArbitrateCmd) -> Result<()> {
     };
     let summary = arbitrate_dag_emotions(&mut dag, cast_bible.as_ref(), cmd.chapter_index, &cfg);
 
+    if let Some(ref vad_path) = cmd.vad_model {
+        let Some(ref labse_dir) = cmd.labse_dir else {
+            bail!("--labse-dir is required when --vad-model is provided");
+        };
+        let vad_model = VadLinearModel::from_path(vad_path)?;
+        let embedder = MultilingualEmbedder::load(labse_dir, &cmd.device)?;
+        let tgt_texts: Vec<String> = dag.nodes.iter().map(|n| n.fr_text.clone()).collect();
+        let ctx_texts: Vec<String> = (0..dag.nodes.len())
+            .map(|i| {
+                let prev = i
+                    .checked_sub(1)
+                    .map(|p| dag.nodes[p].fr_text.as_str())
+                    .unwrap_or("");
+                let next = dag
+                    .nodes
+                    .get(i + 1)
+                    .map(|n| n.fr_text.as_str())
+                    .unwrap_or("");
+                format!("{prev} | {} | {next}", dag.nodes[i].fr_text)
+            })
+            .collect();
+        let emb_tgt = embedder.encode(&tgt_texts)?;
+        let emb_ctx = embedder.encode(&ctx_texts)?;
+        drop(embedder);
+        let vad_sum = apply_vad_ml_to_dag(&mut dag, &vad_model, &emb_tgt, &emb_ctx)?;
+        println!(
+            "  VAD ML ({}): scored={} lifted={} adj={} cmd_like={} conf_like={}",
+            vad_path.display(),
+            vad_sum.scored_nodes,
+            vad_sum.lifted_emotions,
+            vad_sum.intensity_adjusted,
+            vad_sum.command_like_nodes,
+            vad_sum.confrontation_like_nodes
+        );
+    }
+
     if let Some(parent) = cmd.out.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -2191,7 +2815,11 @@ fn run_render(cmd: &RenderCmd) -> Result<()> {
     }
 
     let reading_style: ReadingStyle = cmd.style.parse()?;
-    let mastering_preset: MasteringPreset = cmd.mastering.parse()?;
+    let mastering_preset: MasteringPreset = match cmd.mastering.as_deref() {
+        Some(s) => s.parse()?,
+        None if cmd.use_cast_voices => MasteringPreset::StudioRaw,
+        None => MasteringPreset::DefizzClean,
+    };
     let profile = ReadingProfile::from_style(reading_style);
     println!(
         "  Reading Profile: style={} | mastering={} | pause caps={}/{}/{}ms (split>={}ms, scale={:.2}x)",
@@ -2436,11 +3064,17 @@ fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
                 let roster = discover_book_roster_deterministic(&chapters_slice, 2);
                 let evidence = mine_book_character_evidence(&chapters_slice, &roster, 6);
                 let sheets = build_deterministic_character_sheets(&evidence);
+                let relations =
+                    audiobook_dag::character_sheet::mine_character_relations_deterministic(
+                        &chapters_slice,
+                        &sheets,
+                    );
                 let vocals = compile_vocal_sheets(&sheets);
                 let bible = BookCastBible {
                     book_title: format!("Chapter {}", cmd.chapter),
                     characters: sheets,
                     vocal_sheets: vocals,
+                    relations,
                 };
                 fs::create_dir_all(&auto_bible_dir)?;
                 fs::write(&auto_bible_path, serde_json::to_string_pretty(&bible)?)?;
@@ -2466,8 +3100,28 @@ fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
                 fr: cmd.fr.clone(),
                 cast_bible: effective_cast_bible.clone(),
                 chapter_index: cmd.chapter_index,
-                out: arb_path.clone(),
+                out: dag_path.clone(),
             })?;
+            if let Some(ref vad_path) = cmd.vad_model {
+                run_arbitrate(&ArbitrateCmd {
+                    dag_json: dag_path.clone(),
+                    prosody_json: None,
+                    audio: None,
+                    sample_rate: cmd.sample_rate,
+                    audio_offset_ms: cmd.audio_offset_ms,
+                    ser_model_onnx: None,
+                    reconcile_only: true,
+                    cast_bible: effective_cast_bible.clone(),
+                    chapter_index: Some(cmd.chapter_index),
+                    audio_arousal_weight: cmd.audio_arousal_weight,
+                    device: cmd.device.clone(),
+                    vad_model: Some(vad_path.clone()),
+                    labse_dir: cmd.labse_dir.clone(),
+                    out: arb_path.clone(),
+                })?;
+            } else {
+                fs::copy(&dag_path, &arb_path)?;
+            }
         }
         if matches!(
             cmd.stop_after,
@@ -2513,8 +3167,8 @@ fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
             audio_arousal_weight: cmd.audio_arousal_weight,
             device: cmd.device.clone(),
             quantize: cmd.quantize.clone(),
-            use_cast_voices: false,
-            subtalker_temp: None,
+            use_cast_voices: cmd.use_cast_voices,
+            subtalker_temp: cmd.subtalker_temp,
             resume: reuse,
         })?;
         println!(
@@ -2644,6 +3298,8 @@ fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
             chapter_index: Some(cmd.chapter_index),
             audio_arousal_weight: cmd.audio_arousal_weight,
             device: cmd.device.clone(),
+            vad_model: cmd.vad_model.clone(),
+            labse_dir: cmd.labse_dir.clone(),
             out: arb_path.clone(),
         })?;
     }
@@ -2690,8 +3346,8 @@ fn run_chapter(cmd: &ChapterCmd) -> Result<()> {
         audio_arousal_weight: cmd.audio_arousal_weight,
         device: cmd.device.clone(),
         quantize: cmd.quantize.clone(),
-        use_cast_voices: false,
-        subtalker_temp: None,
+        use_cast_voices: cmd.use_cast_voices,
+        subtalker_temp: cmd.subtalker_temp,
         resume: reuse,
     })?;
 
@@ -3003,9 +3659,12 @@ fn run_book(cmd: &BookCmd) -> Result<()> {
             cache_dag: true,
             stop_after: cmd.stop_after,
             ml_micropauses: true,
-            tonic_emphasis: true,
+            tonic_emphasis: false,
             breath: false,
             lora_inline_tags: false,
+            use_cast_voices: false,
+            subtalker_temp: None,
+            vad_model: None,
             style: cmd.style.clone(),
             mastering: cmd.mastering.clone(),
             audio_arousal_weight: 1.0,
@@ -3349,6 +4008,7 @@ mod tests {
             },
             rhetorical_stance: None,
             arbitration: None,
+            vad_ml: None,
             pause_before_ms: 0,
             pause_after_ms: 0,
             needs_llm_escalation: false,
@@ -3391,5 +4051,85 @@ mod tests {
             (Some(1), Some(2))
         );
         assert!(resolve_node_range_from_time_window(&dag, Some("1:00"), Some("2:00")).is_err());
+    }
+
+    #[test]
+    fn gemini_cast_voice_routing_and_f0_guard_respect_archetypes() {
+        let make_sheet = |id: &str, name: &str| CharacterSheet {
+            character_id: id.to_string(),
+            canonical_name: name.to_string(),
+            aliases: Vec::new(),
+            social_role: None,
+            social_posture: SocialPosture::Neutral,
+            anatomy: audiobook_dag::character_sheet::PhysicalVocalAnatomy::default(),
+            temperament: audiobook_dag::character_sheet::CoreTemperament::default(),
+            arc_modifiers: Vec::new(),
+            voice_design: None,
+        };
+
+        let mut tomas = make_sheet("tomas", "Tomas");
+        tomas.social_posture = SocialPosture::Deferential;
+        tomas.anatomy.gender = CharacterGender::Male;
+        tomas.anatomy.age_band = AgeBand::YoungAdult;
+        tomas.temperament.primary = TemperamentKind::Earnest;
+
+        let mut soren = make_sheet("soren", "Soren");
+        soren.social_posture = SocialPosture::SubmissiveWhiny;
+        soren.anatomy.gender = CharacterGender::Male;
+        soren.anatomy.age_band = AgeBand::YoungAdult;
+        soren.temperament.primary = TemperamentKind::Docile;
+
+        let mut marek = make_sheet("marek", "Marek");
+        marek.social_posture = SocialPosture::Commanding;
+        marek.anatomy.gender = CharacterGender::Male;
+        marek.anatomy.age_band = AgeBand::MiddleAged;
+        marek.anatomy.physical_speech_traits = vec!["très grave".into(), "rocailleuse".into()];
+
+        let mut ines = make_sheet("ines", "Inès");
+        ines.anatomy.gender = CharacterGender::Female;
+        ines.anatomy.age_band = AgeBand::Elderly;
+        ines.temperament.primary = TemperamentKind::Austere;
+
+        let vocals =
+            compile_vocal_sheets(&[marek.clone(), soren.clone(), tomas.clone(), ines.clone()]);
+        let mut used = vec!["Charon".to_string()];
+        let (v_marek, _, _) = pick_gemini_cast_voice(&marek, &vocals[0], &mut used);
+        let (v_soren, _, _) = pick_gemini_cast_voice(&soren, &vocals[1], &mut used);
+        let (v_tomas, _, _) = pick_gemini_cast_voice(&tomas, &vocals[2], &mut used);
+        let (v_ines, _, _) = pick_gemini_cast_voice(&ines, &vocals[3], &mut used);
+
+        assert_eq!(v_marek, "Enceladus");
+        assert_eq!(v_soren, "Puck");
+        assert_eq!(v_tomas, "Orus");
+        assert_eq!(v_ines, "Gacrux");
+        let prompted_ines = build_gemini_prompted_voice_spec(&ines, &vocals[3]);
+        assert!(
+            prompted_ines
+                .as_ref()
+                .is_some_and(|(_, g, d)| *g == "female" && d.contains("70-year-old")),
+            "elderly female should build prompted 70-year-old voice spec"
+        );
+        assert!(build_gemini_prompted_voice_spec(&tomas, &vocals[2]).is_none());
+        assert!(!anchor_f0_gender_ok(
+            CharacterGender::Male,
+            AgeBand::YoungAdult,
+            228.8,
+            false
+        ));
+        assert!(anchor_f0_gender_ok(
+            CharacterGender::Male,
+            AgeBand::YoungAdult,
+            150.0,
+            false
+        ));
+        assert!(!anchor_f0_gender_ok(
+            CharacterGender::Female,
+            AgeBand::Adult,
+            95.0,
+            false
+        ));
+        assert!(!anchor_anger_f0_continuous(84.1, 159.4));
+        assert!(anchor_anger_f0_continuous(72.9, 110.0));
+        assert!(anchor_anger_f0_continuous(112.5, 132.3));
     }
 }

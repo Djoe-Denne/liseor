@@ -978,6 +978,7 @@ pub fn build_audition_block(
             book_title: "Audition".to_string(),
             characters: Vec::new(),
             vocal_sheets: Vec::new(),
+            relations: Vec::new(),
         });
         apply_cast_character_update(
             bible,
@@ -1041,6 +1042,7 @@ pub fn build_audition_block(
             node_ids: vec![node.node_id],
             speaker_roles: vec![speaker],
             primary_character_id: primary_char,
+            primary_addressee_id: node.addressee_id.clone(),
             character_vocal_cue: None,
             has_dialogue: is_dialogue,
             has_attribution: node.segment_kind == SegmentKind::Attribution,
@@ -1096,6 +1098,7 @@ pub fn build_audition_block(
             node_ids: Vec::new(),
             speaker_roles: vec![speaker.clone()],
             primary_character_id: if is_named { Some(speaker) } else { None },
+            primary_addressee_id: None,
             character_vocal_cue: None,
             has_dialogue: is_named,
             has_attribution: false,

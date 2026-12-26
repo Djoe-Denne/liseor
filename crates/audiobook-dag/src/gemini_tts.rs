@@ -455,12 +455,107 @@ impl GeminiTtsClient {
         Ok(results)
     }
 
+    /// Synthesize a single clean clip using an explicit Gemini prebuilt voice name (e.g. `"Charon"`,
+    /// `"Enceladus"`, `"Puck"`, `"Kore"`) or persistent custom voice ID (`"voice_..."`).
+    pub fn synthesize_voice_clip(
+        &self,
+        voice_name: &str,
+        text: &str,
+    ) -> Result<(AudioBuffer, f64)> {
+        self.synthesize_raw_text_with_voice(voice_name, text)
+    }
+
+    /// Create a persistent prompted custom voice via Gemini `POST /v1beta/voices`
+    /// (`voice.type = "prompted"`, `store = true`, `language_code = "fr-FR"`), returning its
+    /// reusable `"voice_..."` ID for bespoke age/timbre casting (e.g. elderly cracked voices).
+    pub fn create_prompted_voice(
+        &self,
+        display_name: &str,
+        gender: &str,
+        description: &str,
+        base_voice: Option<&str>,
+    ) -> Result<String> {
+        let url = "https://generativelanguage.googleapis.com/v1beta/voices";
+        let mut prompted = json!({ "input": description });
+        if let Some(bv) = base_voice {
+            if !bv.trim().is_empty() {
+                prompted["base_voice"] = json!(bv);
+            }
+        }
+        let body = json!({
+            "store": true,
+            "voice": {
+                "model": self.model,
+                "type": "prompted",
+                "display_name": display_name,
+                "gender": gender,
+                "language_code": "fr-FR",
+                "prompted": prompted
+            }
+        });
+
+        let mut resp_opt = None;
+        for attempt in 0..3u32 {
+            match self
+                .agent
+                .post(url)
+                .set("x-goog-api-key", &self.api_key)
+                .set("Content-Type", "application/json")
+                .send_json(body.clone())
+            {
+                Ok(r) => {
+                    resp_opt = Some(r);
+                    break;
+                }
+                Err(ureq::Error::Status(429, r)) if attempt < 2 => {
+                    let _ = r.into_string();
+                    std::thread::sleep(Duration::from_secs(12 + attempt as u64 * 8));
+                }
+                Err(ureq::Error::Status(code, r)) => {
+                    let msg = r.into_string().unwrap_or_default();
+                    anyhow::bail!("Gemini /v1beta/voices HTTP {code}: {msg}");
+                }
+                Err(other) => {
+                    anyhow::bail!("Gemini /v1beta/voices transport error: {other}");
+                }
+            }
+        }
+        let resp = resp_opt.context("Gemini /v1beta/voices exhausted retries")?;
+        let raw: Value = resp
+            .into_json()
+            .context("Failed to decode Gemini /v1beta/voices JSON response")?;
+        let voice_id = raw["name"]
+            .as_str()
+            .or_else(|| raw["voice"]["id"].as_str())
+            .or_else(|| raw["voice"]["name"].as_str())
+            .or_else(|| raw["id"].as_str())
+            .with_context(|| format!("Missing voice ID in /v1beta/voices response: {raw}"))?;
+        Ok(voice_id.to_string())
+    }
+
     fn synthesize_raw_text(&self, text: &str) -> Result<(AudioBuffer, f64)> {
+        self.synthesize_raw_text_with_voice(&self.voice_name, text)
+    }
+
+    fn synthesize_raw_text_with_voice(
+        &self,
+        voice_name: &str,
+        text: &str,
+    ) -> Result<(AudioBuffer, f64)> {
         let t0 = Instant::now();
         let url = format!(
             "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
             self.model
         );
+        let voice_config = if voice_name.starts_with("voice_") {
+            json!({ "voice": voice_name })
+        } else {
+            json!({
+                "prebuiltVoiceConfig": {
+                    "voiceName": voice_name
+                }
+            })
+        };
         let body = json!({
             "contents": [
                 {
@@ -471,11 +566,7 @@ impl GeminiTtsClient {
             "generationConfig": {
                 "responseModalities": ["AUDIO"],
                 "speechConfig": {
-                    "voiceConfig": {
-                        "prebuiltVoiceConfig": {
-                            "voiceName": self.voice_name
-                        }
-                    },
+                    "voiceConfig": voice_config,
                     "languageCode": "fr-FR"
                 }
             }

@@ -424,6 +424,93 @@ MINED BOOK EVIDENCE:\n{ev_json}"
         Ok((parsed.characters, usage))
     }
 
+    /// Infer directed interpersonal [`crate::character_sheet::CharacterRelation`] edges (`from_id -> to_id`)
+    /// between already-profiled roster characters using chapter prose excerpts.
+    pub fn infer_character_relations(
+        &self,
+        book_title: &str,
+        characters: &[CharacterSheet],
+        prose_excerpt: &str,
+    ) -> Result<(Vec<crate::character_sheet::CharacterRelation>, GeminiUsage)> {
+        if characters.len() < 2 {
+            return Ok((Vec::new(), GeminiUsage::default()));
+        }
+        let roster: Vec<serde_json::Value> = characters
+            .iter()
+            .map(|c| {
+                json!({
+                    "character_id": c.character_id,
+                    "canonical_name": c.canonical_name,
+                    "aliases": c.aliases,
+                    "social_role": c.social_role,
+                    "social_posture": c.social_posture,
+                })
+            })
+            .collect();
+        let roster_json = serde_json::to_string_pretty(&roster)?;
+        // Cap prompt prose cleanly to keep token spend bounded.
+        let excerpt: String = prose_excerpt.chars().take(18_000).collect();
+        let prompt = format!(
+            "You are building the directed Character Relationship Graph for the French audiobook \"{book_title}\".\n\
+Use ONLY the roster IDs below and ground every edge in the provided prose. Do not invent self-edges.\n\
+Valid `kind` values (directed from `from_id` speaking TO `to_id`):\n\
+- `affinity`: warm, friendly, trusting, protective\n\
+- `intimacy`: tender, close, confiding, affectionate/softened tone toward `to_id`\n\
+- `rivalry`: hostile, competitive friction, bickering, open shouting clash\n\
+- `contempt`: open disgust, insults, verbal disdain, hatred\n\
+- `hierarchy`: `from_id` defers to superior/boss/lord `to_id`\n\
+- `mentor`: guiding, instructing, steadying elder toward junior `to_id`\n\
+Keep `intensity` in [0.35, 1.0]. Include a short factual `note` citing the relationship dynamic.\n\n\
+ROSTER:\n{roster_json}\n\n\
+PROSE EXCERPT:\n{excerpt}"
+        );
+        let schema = json!({
+            "type": "OBJECT",
+            "properties": {
+                "relations": {
+                    "type": "ARRAY",
+                    "items": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "from_id": { "type": "STRING" },
+                            "to_id": { "type": "STRING" },
+                            "kind": { "type": "STRING", "enum": ["affinity", "rivalry", "hierarchy", "intimacy", "contempt", "mentor"] },
+                            "intensity": { "type": "NUMBER" },
+                            "note": { "type": "STRING", "nullable": true }
+                        },
+                        "required": ["from_id", "to_id", "kind", "intensity"]
+                    }
+                }
+            },
+            "required": ["relations"]
+        });
+        let (val, usage) = self.generate_structured_json(&prompt, schema)?;
+        #[derive(Deserialize)]
+        struct RelResp {
+            relations: Vec<crate::character_sheet::CharacterRelation>,
+        }
+        let parsed: RelResp = serde_json::from_value(val)
+            .context("Failed to deserialize Gemini CharacterRelation graph payload")?;
+        let valid_ids: std::collections::HashSet<String> = characters
+            .iter()
+            .map(|c| c.character_id.to_lowercase())
+            .collect();
+        let cleaned = parsed
+            .relations
+            .into_iter()
+            .filter(|r| {
+                let f = r.from_id.to_lowercase();
+                let t = r.to_id.to_lowercase();
+                f != t && valid_ids.contains(&f) && valid_ids.contains(&t)
+            })
+            .map(|mut r| {
+                r.intensity = r.intensity.clamp(0.35, 1.0);
+                r
+            })
+            .collect();
+        Ok((cleaned, usage))
+    }
+
     fn call_structured(&self, prompt: &str) -> Result<(GeminiParsedPayload, GeminiUsage)> {
         let url = format!(
             "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",

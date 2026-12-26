@@ -81,7 +81,10 @@ pub use crate::schema::{
     DeliveryNode, EscalationReason, GenderHint, NarrativePerspective, ParagraphNode, SceneNode,
     TransitionKind,
 };
-pub use crate::vad_ml::{extract_vad_cues, VadLinearModel, VadPrediction, VAD_CUE_COUNT};
+pub use crate::vad_ml::{
+    apply_vad_ml_to_dag, extract_vad_cues, VadApplySummary, VadLinearModel, VadPrediction,
+    VAD_CUE_COUNT,
+};
 pub use crate::voice_cluster::{cluster_dialogue_voices, VoiceFingerprintEngine};
 
 /// Configuration for building a chapter DAG without LLM calls.
@@ -117,7 +120,23 @@ pub fn build_chapter_dag(
     voice_engine: Option<&VoiceFingerprintEngine>,
     cfg: DagBuildConfig,
 ) -> Result<ChapterDag> {
+    build_chapter_dag_with_cast(triple, audio_samples, voice_engine, None, cfg)
+}
+
+/// Same as [`build_chapter_dag`], optionally pre-seeding known character genders and aliases
+/// from a whole-book [`BookCastBible`] so pronominal incises (`murmura-t-elle`, `conclut-elle`)
+/// resolve accurately by gender from the very first dialogue turn.
+pub fn build_chapter_dag_with_cast(
+    triple: &TripleAlignmentReport,
+    audio_samples: Option<(&[f32], u32)>,
+    voice_engine: Option<&VoiceFingerprintEngine>,
+    cast_bible: Option<&BookCastBible>,
+    cfg: DagBuildConfig,
+) -> Result<ChapterDag> {
     let mut registry = CharacterRegistry::new();
+    if let Some(bible) = cast_bible {
+        registry.seed_from_cast_bible(bible);
+    }
     let mut nodes: Vec<DeliveryNode> = Vec::new();
     let mut edges: Vec<DagEdge> = Vec::new();
 
@@ -223,15 +242,27 @@ pub fn build_chapter_dag(
             ));
 
             if let Some((ref spk, _, _, _, _)) = resolved_turn_speaker {
-                paragraphs[para_id].is_dialogue_turn = true;
-                paragraphs[para_id].macro_speaker_id = spk.clone();
-                para_state.insert(src_para, (para_id, true, Some(spk.clone())));
+                // Only open an active spoken dialogue turn when this unit actually contains
+                // spoken `Dialogue`; an unquoted `InternalMonologue` (`..., songea-t-il.`) must
+                // NOT turn subsequent narrative sentences in the same paragraph into `Dialogue`.
+                let has_spoken_dialogue = atoms
+                    .iter()
+                    .any(|a| a.segment_kind == SegmentKind::Dialogue);
+                if has_spoken_dialogue {
+                    paragraphs[para_id].is_dialogue_turn = true;
+                    paragraphs[para_id].macro_speaker_id = spk.clone();
+                    para_state.insert(src_para, (para_id, true, Some(spk.clone())));
+                }
             }
         } else {
             // Pure narration unit -> harvest character mentions & update `last_narrative_subject`!
             let mentions = extract_narrative_character_mentions(&unit.en_text, &unit.fr_text);
             for (name, gender, is_subj) in mentions {
                 registry.record_mention(&name, nodes.len(), gender, false, is_subj);
+            }
+            registry.record_known_mentions_in_text(&unit.fr_text, nodes.len());
+            if !unit.en_text.is_empty() {
+                registry.record_known_mentions_in_text(&unit.en_text, nodes.len());
             }
         }
 
@@ -344,6 +375,7 @@ pub fn build_chapter_dag(
                 directive,
                 rhetorical_stance: None,
                 arbitration: None,
+                vad_ml: None,
                 pause_before_ms,
                 pause_after_ms,
                 needs_llm_escalation,
@@ -629,7 +661,8 @@ pub fn build_fr_only_chapter_dag(
         units,
     };
 
-    let mut dag = build_chapter_dag(&report, None, None, DagBuildConfig::default())?;
+    let mut dag =
+        build_chapter_dag_with_cast(&report, None, None, cast_bible, DagBuildConfig::default())?;
     arbitrate_dag_emotions(
         &mut dag,
         cast_bible,
@@ -982,6 +1015,71 @@ mod tests {
     }
 
     #[test]
+    fn fr_only_dag_resolves_feminine_pronoun_with_cast_bible_gender() {
+        use crate::character_sheet::{
+            AgeBand, CharacterGender, CharacterSheet, CoreTemperament, PhysicalVocalAnatomy,
+            SocialPosture, TemperamentKind,
+        };
+        let bible = BookCastBible {
+            book_title: "Synthetic".into(),
+            characters: vec![
+                CharacterSheet {
+                    character_id: "ines".into(),
+                    canonical_name: "Inès".into(),
+                    aliases: vec![],
+                    social_role: None,
+                    social_posture: SocialPosture::Neutral,
+                    anatomy: PhysicalVocalAnatomy {
+                        gender: CharacterGender::Female,
+                        age_band: AgeBand::Elderly,
+                        ..Default::default()
+                    },
+                    temperament: CoreTemperament {
+                        primary: TemperamentKind::Austere,
+                        secondary_traits: vec![],
+                    },
+                    arc_modifiers: vec![],
+                    voice_design: None,
+                },
+                CharacterSheet {
+                    character_id: "tomas".into(),
+                    canonical_name: "Tomas".into(),
+                    aliases: vec![],
+                    social_role: None,
+                    social_posture: SocialPosture::Neutral,
+                    anatomy: PhysicalVocalAnatomy {
+                        gender: CharacterGender::Male,
+                        age_band: AgeBand::YoungAdult,
+                        ..Default::default()
+                    },
+                    temperament: CoreTemperament {
+                        primary: TemperamentKind::Earnest,
+                        secondary_traits: vec![],
+                    },
+                    arc_modifiers: vec![],
+                    voice_design: None,
+                },
+            ],
+            vocal_sheets: vec![],
+            relations: vec![],
+        };
+        let fr = "Inès serra l’épaule de Tomas et fixa la porte close.\n\n\
+                  — Alors cette nuit, conclut-elle à voix basse, personne ne sortira vivant.";
+        let dag = build_fr_only_chapter_dag(fr, Some(&bible), Some(1)).unwrap();
+        let dlgs: Vec<&str> = dag
+            .nodes
+            .iter()
+            .filter(|n| n.segment_kind == SegmentKind::Dialogue)
+            .map(|n| n.speaker_id.as_str())
+            .collect();
+        assert!(!dlgs.is_empty());
+        assert!(
+            dlgs.iter().all(|&s| s == "ines"),
+            "feminine pronoun `conclut-elle` must resolve to ines, got {dlgs:?}"
+        );
+    }
+
+    #[test]
     fn merges_bare_opening_chapter_number_with_title() {
         let fr = "1.\n\nGenèse orbitale\n\nLe ciel était sombre au-dessus de la cité.";
         let dag = build_fr_only_chapter_dag(fr, None, Some(1)).unwrap();
@@ -1002,5 +1100,25 @@ mod tests {
         ]);
         assert_eq!(no_title[0], "Chapitre deux.");
         assert_eq!(no_title.len(), 2);
+    }
+
+    #[test]
+    fn fr_only_thought_incise_does_not_turn_following_sentence_into_dialogue() {
+        let fr = "Marc souffla lentement. Quelle erreur d’avoir laissé un débutant ici, songea-t-il amèrement. Ce fort tout entier tombe en ruine depuis des années.";
+        let dag = build_fr_only_chapter_dag(fr, None, Some(1)).unwrap();
+        let spoken_dialogue_count = dag
+            .nodes
+            .iter()
+            .filter(|n| n.segment_kind == SegmentKind::Dialogue)
+            .count();
+        assert_eq!(
+            spoken_dialogue_count,
+            0,
+            "sentence after `songea-t-il` must remain narration/monologue, got: {:?}",
+            dag.nodes
+                .iter()
+                .map(|n| (&n.segment_kind, &n.fr_text))
+                .collect::<Vec<_>>()
+        );
     }
 }

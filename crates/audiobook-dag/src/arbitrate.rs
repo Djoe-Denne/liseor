@@ -1562,6 +1562,7 @@ mod tests {
             directive: DeliveryDirective::new(EmotionBucket::Neutral).with_segment_kind(kind),
             rhetorical_stance: None,
             arbitration: None,
+            vad_ml: None,
             pause_before_ms: 150,
             pause_after_ms: 150,
             needs_llm_escalation: false,
@@ -1855,6 +1856,7 @@ mod tests {
                 voice_design: None,
             }],
             vocal_sheets: vec![],
+            relations: vec![],
         };
 
         let mut dag = wrap_dag(vec![n39, n44, n56, n57, n63, n_cap, n_sarc], Some("ogilvy"));

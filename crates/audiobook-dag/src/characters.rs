@@ -555,8 +555,135 @@ impl CharacterRegistry {
         }
     }
 
+    /// Pre-seed known characters, aliases, and gender hints from a whole-book `BookCastBible`
+    /// without polluting recency or active-exchange stacks.
+    pub fn seed_from_cast_bible(&mut self, bible: &crate::character_sheet::BookCastBible) {
+        use crate::character_sheet::CharacterGender;
+        for sheet in &bible.characters {
+            if sheet.character_id.eq_ignore_ascii_case(NARRATOR_ID) {
+                continue;
+            }
+            let gender = match sheet.anatomy.gender {
+                CharacterGender::Male => GenderHint::Male,
+                CharacterGender::Female => GenderHint::Female,
+                CharacterGender::NeutralPosthuman | CharacterGender::Unknown => GenderHint::Unknown,
+            };
+            let slug = fold_diacritics_slug(&sheet.canonical_name);
+            let id = if slug.len() >= 2 {
+                slug
+            } else {
+                sheet.character_id.clone()
+            };
+            let idx = if let Some(&existing) = self.alias_to_idx.get(&id) {
+                existing
+            } else {
+                let new_idx = self.entities.len();
+                self.entities.push(CharacterEntity {
+                    id: id.clone(),
+                    canonical_name: sheet.canonical_name.clone(),
+                    aliases: vec![sheet.canonical_name.clone()],
+                    gender_hint: gender,
+                    mention_count: 0,
+                    dialogue_node_count: 0,
+                    first_seen_node: 0,
+                    last_seen_node: 0,
+                    audio_cluster_votes: BTreeMap::new(),
+                    voice_design_hint: None,
+                });
+                self.alias_to_idx.insert(id.clone(), new_idx);
+                new_idx
+            };
+            if gender != GenderHint::Unknown {
+                self.entities[idx].gender_hint = gender;
+            }
+            let id_slug = fold_diacritics_slug(&sheet.character_id);
+            if id_slug.len() >= 2 {
+                self.alias_to_idx.entry(id_slug).or_insert(idx);
+            }
+            for alias in &sheet.aliases {
+                if let Some((a_slug, disp, _)) = Self::normalize_mention(alias) {
+                    self.alias_to_idx.entry(a_slug).or_insert(idx);
+                    if !self.entities[idx]
+                        .aliases
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(&disp))
+                    {
+                        self.entities[idx].aliases.push(disp);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Scan a narrative sentence for mentions of ALREADY-KNOWN characters (e.g. seeded from
+    /// `BookCastBible`), recording them into recency without needing a hardcoded action verb list.
+    /// The first non-prepositional known character in the sentence becomes `last_narrative_subject`;
+    /// object mentions preceded by `de`/`du`/`à`/`au`/`avec`/`pour`/`vers`/`contre` only update
+    /// `recent_active` so `"Inès serra l'épaule de Tomas"` keeps `ines` as subject!
+    pub fn record_known_mentions_in_text(&mut self, text: &str, node_id: usize) {
+        let tokens: Vec<&str> = text.split_whitespace().collect();
+        let mut set_subject = false;
+        for (i, raw) in tokens.iter().enumerate() {
+            let clean = raw
+                .trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’' && c != '-');
+            if clean.chars().count() < 2 || !clean.chars().next().is_some_and(char::is_uppercase) {
+                continue;
+            }
+            let slug = fold_diacritics_slug(clean);
+            let Some(&idx) = self.alias_to_idx.get(&slug) else {
+                continue;
+            };
+            let id = self.entities[idx].id.clone();
+            if id == NARRATOR_ID {
+                continue;
+            }
+            let prev_lower = if i > 0 {
+                tokens[i - 1]
+                    .trim_matches(|c: char| !c.is_alphabetic())
+                    .to_lowercase()
+            } else {
+                String::new()
+            };
+            let is_object_prep = matches!(
+                prev_lower.as_str(),
+                "de" | "du"
+                    | "des"
+                    | "d"
+                    | "à"
+                    | "au"
+                    | "aux"
+                    | "avec"
+                    | "pour"
+                    | "vers"
+                    | "contre"
+                    | "chez"
+                    | "par"
+                    | "devant"
+                    | "derrière"
+                    | "of"
+                    | "to"
+                    | "from"
+                    | "with"
+                    | "for"
+                    | "at"
+                    | "by"
+            );
+            self.entities[idx].mention_count += 1;
+            self.entities[idx].last_seen_node = node_id;
+            self.touch_recent(&id);
+            if !set_subject && !is_object_prep {
+                self.last_narrative_subject = Some((id, node_id));
+                set_subject = true;
+            }
+        }
+    }
+
     /// Resolve a pronominal speaker (`he`/`she`/`il`/`elle`) given an optional `excluded_addressee`
     /// (e.g. `"Henderson," he called` excludes `henderson` and resolves `he` -> `ogilvy`!).
+    ///
+    /// Respects `last_narrative_subject` whenever gender-compatible (rejecting explicit gender
+    /// conflicts like `Male` vs `elle`), then scans `recent_active` preferring exact gender matches
+    /// before `GenderHint::Unknown` fallbacks.
     pub fn resolve_pronoun_speaker(
         &self,
         gender: GenderHint,
@@ -572,7 +699,15 @@ impl CharacterRegistry {
                 return Some(subj.clone());
             }
         }
-        // 2. Otherwise walk recent active characters from most recent backwards.
+        // 2. Walk recent active characters preferring exact gender match first.
+        if gender != GenderHint::Unknown {
+            for cid in self.recent_active.iter().rev() {
+                if excluded_addressee != Some(cid.as_str()) && self.gender_exact(cid, gender) {
+                    return Some(cid.clone());
+                }
+            }
+        }
+        // 3. Fallback to any gender-compatible recent active character (`Unknown` allowed).
         for cid in self.recent_active.iter().rev() {
             if excluded_addressee != Some(cid.as_str()) && self.gender_compatible(cid, gender) {
                 return Some(cid.clone());
@@ -642,6 +777,16 @@ impl CharacterRegistry {
 
     pub fn entities(&self) -> &[CharacterEntity] {
         &self.entities
+    }
+
+    fn gender_exact(&self, id: &str, requested: GenderHint) -> bool {
+        if requested == GenderHint::Unknown {
+            return false;
+        }
+        self.alias_to_idx
+            .get(id)
+            .map(|&i| self.entities[i].gender_hint == requested)
+            .unwrap_or(false)
     }
 
     fn gender_compatible(&self, id: &str, requested: GenderHint) -> bool {
@@ -887,13 +1032,58 @@ pub fn extract_narrative_character_mentions(
                         | "lance"
                         | "lança"
                         | "tranche"
+                        | "trancha"
                         | "rétorque"
+                        | "rétorqua"
                         | "réplique"
+                        | "répliqua"
                         | "gronde"
+                        | "gronda"
                         | "souffle"
+                        | "souffla"
                         | "insiste"
+                        | "insista"
                         | "objecte"
+                        | "objecta"
                         | "proteste"
+                        | "protesta"
+                        | "bafouille"
+                        | "bafouilla"
+                        | "balbutie"
+                        | "balbutia"
+                        | "couine"
+                        | "couina"
+                        | "halète"
+                        | "haleta"
+                        | "lâche"
+                        | "lâcha"
+                        | "coupe"
+                        | "coupa"
+                        | "braille"
+                        | "brailla"
+                        | "rugit"
+                        | "confie"
+                        | "confia"
+                        | "assure"
+                        | "assura"
+                        | "conclut"
+                        | "peste"
+                        | "pesta"
+                        | "crache"
+                        | "cracha"
+                        | "beugle"
+                        | "beugla"
+                        | "gueule"
+                        | "gueula"
+                        | "croasse"
+                        | "croassa"
+                        | "hoquette"
+                        | "hoqueta"
+                        | "siffle"
+                        | "siffla"
+                        | "clame"
+                        | "clama"
+                        | "intervint"
                 )
                 || matches!(
                     next_lower.as_str(),

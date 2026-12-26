@@ -978,6 +978,7 @@ mod tests {
                 .with_intensity(intensity),
             rhetorical_stance: None,
             arbitration: None,
+            vad_ml: None,
             pause_before_ms: 200,
             pause_after_ms: 200,
             needs_llm_escalation: false,

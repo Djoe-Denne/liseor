@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::arbitrate::EmotionArbitrationTrace;
 use crate::character_sheet::RhetoricalStance;
+use crate::vad_ml::VadPrediction;
 
 /// How a leaf node's speaker was attributed (tracks zero-LLM provenance cleanly).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +171,9 @@ pub struct DeliveryNode {
     /// Optional auditable provenance from the 3-source Valence × Arousal Arbitration Engine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arbitration: Option<EmotionArbitrationTrace>,
+    /// Optional Pure-Rust `LaBSE -> VAD` text-only prediction (`--vad-model` on `liseor arbitrate`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vad_ml: Option<VadPrediction>,
     pub pause_before_ms: u32,
     pub pause_after_ms: u32,
     pub needs_llm_escalation: bool,

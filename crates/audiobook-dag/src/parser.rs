@@ -270,6 +270,20 @@ const FR_SPEECH_VERBS: &[&str] = &[
     "grondai",
     "grondait",
     "gronde",
+    "bafouilla",
+    "bafouillai",
+    "bafouillait",
+    "bafouille",
+    "confia",
+    "confiai",
+    "confiait",
+    "confie",
+    "assura",
+    "assurai",
+    "assurait",
+    "assure",
+    "conclut",
+    "concluait",
     "intervenait",
     "intervint",
     "intervient",
@@ -953,19 +967,28 @@ fn split_fr_dialogue_and_incise(
         let mut after = rest[incise_len..].trim();
 
         // If the incise stopped at `,` and is immediately followed by a descriptive narrator modifier
-        // (`hurla-t-il, sur un ton qui dut parvenir jusqu'au cylindre. Maintenant...`) before a
-        // resumed quote, fold the descriptive sentence into the `Attribution` node!
-        if en_reopens_quote == Some(true)
+        // (`hurla-t-il, sur un ton qui dut parvenir jusqu'au cylindre. Maintenant...`,
+        //  `couina Soren, les larmes aux yeux. J'ai entendu...`,
+        //  `coupa Inès, soudain très calme.`), fold the descriptive clause into `Attribution`!
+        let mut folded_comma_modifier = false;
+        if en_reopens_quote != Some(false)
             && incise_str.ends_with(',')
             && starts_with_narrative_modifier(after)
         {
+            let ws_gap = rest[incise_len..].len() - after.len();
             if let Some(dot_pos) = after.find(". ") {
-                let extra_end = incise_len + (rest[incise_len..].len() - after.len()) + dot_pos + 1;
+                let extra_end = incise_len + ws_gap + dot_pos + 1;
                 if extra_end <= rest.len() {
                     incise_len = extra_end;
                     incise_str = rest[..incise_len].trim();
                     after = rest[incise_len..].trim();
+                    folded_comma_modifier = true;
                 }
+            } else if after.ends_with('.') && after.split_whitespace().count() <= 14 {
+                incise_len = rest.len();
+                incise_str = rest[..incise_len].trim();
+                after = "";
+                folded_comma_modifier = true;
             }
         }
 
@@ -989,7 +1012,11 @@ fn split_fr_dialogue_and_incise(
             });
         }
         if !after.is_empty() {
-            let after_is_narration = classify_post_incise_tail(incise_str, after, en_reopens_quote);
+            let after_is_narration = if folded_comma_modifier && en_reopens_quote.is_none() {
+                starts_with_explicit_narration(&after.to_ascii_lowercase())
+            } else {
+                classify_post_incise_tail(incise_str, after, en_reopens_quote)
+            };
             atoms.push(ParsedAtom {
                 fr_text: after.to_string(),
                 segment_kind: if after_is_narration {
@@ -1124,7 +1151,7 @@ fn starts_with_explicit_narration(after_lower: &str) -> bool {
 }
 
 fn starts_with_narrative_modifier(after: &str) -> bool {
-    let lower = after.to_ascii_lowercase();
+    let lower = after.to_lowercase();
     const MODS: &[&str] = &[
         "en ",
         "sur un ",
@@ -1139,6 +1166,24 @@ fn starts_with_narrative_modifier(after: &str) -> bool {
         "toussant",
         "fronçant",
         "pendant ",
+        "les larmes ",
+        "les yeux ",
+        "les dents ",
+        "les poings ",
+        "le regard ",
+        "le visage ",
+        "la voix ",
+        "la gorge ",
+        "soudain ",
+        "tout à coup ",
+        "à voix ",
+        "tout bas",
+        "presque ",
+        "doucement",
+        "calmement",
+        "froidement",
+        "brusquement",
+        "sèchement",
     ];
     MODS.iter().any(|m| lower.starts_with(m))
 }
@@ -2168,5 +2213,30 @@ mod tests {
         );
         assert_eq!(lead.len(), 1, "got: {lead:?}");
         assert_eq!(lead[0].segment_kind, SegmentKind::Attribution);
+    }
+
+    #[test]
+    fn folds_comma_tailed_fr_only_attribution_modifiers() {
+        let mid = parse_unit_atoms(
+            "— Non, pardonnez-moi ! couina Luc, les larmes aux yeux. J’ai entendu des pas dans la brume.",
+            "",
+            false,
+        );
+        assert_eq!(mid.len(), 3, "got: {mid:?}");
+        assert_eq!(mid[0].segment_kind, SegmentKind::Dialogue);
+        assert_eq!(mid[1].segment_kind, SegmentKind::Attribution);
+        assert_eq!(mid[1].fr_text, "couina Luc, les larmes aux yeux.");
+        assert_eq!(mid[2].segment_kind, SegmentKind::Dialogue);
+        assert_eq!(mid[2].fr_text, "J’ai entendu des pas dans la brume.");
+
+        let end = parse_unit_atoms(
+            "— Menacez-moi encore et vous le regretterez, coupa Claire, soudain très calme.",
+            "",
+            false,
+        );
+        assert_eq!(end.len(), 2, "got: {end:?}");
+        assert_eq!(end[0].segment_kind, SegmentKind::Dialogue);
+        assert_eq!(end[1].segment_kind, SegmentKind::Attribution);
+        assert_eq!(end[1].fr_text, "coupa Claire, soudain très calme.");
     }
 }

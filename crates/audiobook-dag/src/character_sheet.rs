@@ -973,12 +973,263 @@ pub struct VocalSheet {
     pub reviewed_by: Option<String>,
 }
 
+/// Directed interpersonal relationship edge (`from_id` speaking to `to_id`) persisted in
+/// `BookCastBible` so spoken dialogue adapts automatically to who the speaker addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelationKind {
+    /// Warm, supportive, or friendly stance toward the addressee.
+    Affinity,
+    /// Competitive friction, hostility, or guarded antagonism.
+    Rivalry,
+    /// Directed deference (`from_id` is subordinate to superior `to_id`).
+    Hierarchy,
+    /// Close, tender, or confiding delivery reserved for a trusted addressee.
+    Intimacy,
+    /// Open disdain, disgust, or verbal contempt toward the addressee.
+    Contempt,
+    /// Protective, guiding, or instructive authority toward a younger/junior addressee.
+    Mentor,
+}
+
+/// Directed weighted edge in the whole-book Character Relationship Graph.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CharacterRelation {
+    pub from_id: String,
+    pub to_id: String,
+    pub kind: RelationKind,
+    /// Relationship strength in `[0.0, 1.0]`.
+    #[serde(default = "default_relation_intensity")]
+    pub intensity: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+fn default_relation_intensity() -> f32 {
+    0.6
+}
+
 /// Editable whole-book manifest persisted once per novel (`cast_vocal_sheets.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BookCastBible {
     pub book_title: String,
     pub characters: Vec<CharacterSheet>,
     pub vocal_sheets: Vec<VocalSheet>,
+    /// Directed interpersonal edges (`from_id -> to_id`) modulating spoken `Dialogue` delivery.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relations: Vec<CharacterRelation>,
+}
+
+impl BookCastBible {
+    /// Look up the strongest directed relationship edge from `from_id` speaking to `to_id`.
+    /// Matches canonical `character_id` or aliases case-insensitively.
+    pub fn relation_between(&self, from_id: &str, to_id: &str) -> Option<&CharacterRelation> {
+        let resolve = |candidate: &str| -> Option<&str> {
+            self.characters
+                .iter()
+                .find(|c| {
+                    c.character_id.eq_ignore_ascii_case(candidate)
+                        || c.canonical_name.eq_ignore_ascii_case(candidate)
+                        || c.aliases.iter().any(|a| a.eq_ignore_ascii_case(candidate))
+                })
+                .map(|c| c.character_id.as_str())
+        };
+        let from_canon = resolve(from_id).unwrap_or(from_id);
+        let to_canon = resolve(to_id).unwrap_or(to_id);
+        if from_canon.eq_ignore_ascii_case(to_canon) {
+            return None;
+        }
+        self.relations
+            .iter()
+            .filter(|r| {
+                r.from_id.eq_ignore_ascii_case(from_canon) && r.to_id.eq_ignore_ascii_case(to_canon)
+            })
+            .max_by(|a, b| {
+                a.intensity
+                    .partial_cmp(&b.intensity)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    }
+}
+
+/// Zero-LLM deterministic miner extracting directed [`CharacterRelation`] edges from chapter prose
+/// where two roster characters co-occur in the same paragraph.
+pub fn mine_character_relations_deterministic(
+    chapter_texts: &[&str],
+    characters: &[CharacterSheet],
+) -> Vec<CharacterRelation> {
+    if characters.len() < 2 {
+        return Vec::new();
+    }
+    const CONTEMPT_CUES: &[&str] = &[
+        "ordure",
+        "charogne",
+        "lâche",
+        "vermine",
+        "imbécile",
+        "crétin",
+        "mépris",
+        "déteste",
+        "cracha",
+        "insult",
+        "peste",
+        "idiot",
+        "salaud",
+        "traitre",
+        "traître",
+        "fous-moi",
+    ];
+    const RIVALRY_CUES: &[&str] = &[
+        "hurla", "brailla", "rugit", "aboya", "gronda", "rétorqu", "ricana", "coupa", "menaç",
+        "défi", "colère", "rage", "rival", "ennemi", "ferme-la", "tais-toi", "dégage",
+    ];
+    const INTIMACY_CUES: &[&str] = &[
+        "doucement",
+        "tendre",
+        "chuchot",
+        "murmur",
+        "caress",
+        "confia",
+        "mon ami",
+        "ma chère",
+        "chérie",
+        "mon cœur",
+        "pardon",
+        "s'il te plaît",
+    ];
+    const AFFINITY_CUES: &[&str] = &[
+        "sourit",
+        "chaleureux",
+        "bienveill",
+        "remerci",
+        "rassur",
+        "soutint",
+        "confiance",
+        "aide",
+        "protèg",
+        "loyal",
+    ];
+    const MENTOR_CUES: &[&str] = &[
+        "enseign",
+        "conseill",
+        "expliqua patiemment",
+        "rappelle-toi",
+        "apprends",
+        "élève",
+        "apprenti",
+        "écoute-moi bien",
+        "jeune homme",
+        "petite",
+    ];
+    const HIERARCHY_CUES: &[&str] = &[
+        "capitaine",
+        "seigneur",
+        "commandant",
+        "maître",
+        "général",
+        "ordre",
+        "à vos ordres",
+        "pardonnez-moi",
+        "mon lieutenant",
+        "madame",
+        "messire",
+        "chef",
+    ];
+
+    let match_name = |hay_low: &str, ch: &CharacterSheet| -> bool {
+        let mut names: Vec<&str> = Vec::with_capacity(2 + ch.aliases.len());
+        names.push(ch.canonical_name.as_str());
+        for a in &ch.aliases {
+            if a.len() >= 3 {
+                names.push(a.as_str());
+            }
+        }
+        names.into_iter().any(|n| {
+            let nl = n.to_lowercase();
+            nl.len() >= 3 && hay_low.contains(&nl)
+        })
+    };
+
+    let mut scores: HashMap<(String, String, RelationKind), (usize, String)> = HashMap::new();
+    for text in chapter_texts {
+        for para in text.split("\n\n") {
+            let low = para.to_lowercase();
+            let present: Vec<&CharacterSheet> =
+                characters.iter().filter(|c| match_name(&low, c)).collect();
+            if present.len() < 2 {
+                continue;
+            }
+            let hits = [
+                (
+                    RelationKind::Contempt,
+                    CONTEMPT_CUES.iter().filter(|k| low.contains(**k)).count(),
+                    "contempt/insult lexical cue",
+                ),
+                (
+                    RelationKind::Rivalry,
+                    RIVALRY_CUES.iter().filter(|k| low.contains(**k)).count(),
+                    "conflict/shout lexical cue",
+                ),
+                (
+                    RelationKind::Intimacy,
+                    INTIMACY_CUES.iter().filter(|k| low.contains(**k)).count(),
+                    "intimate/soft lexical cue",
+                ),
+                (
+                    RelationKind::Affinity,
+                    AFFINITY_CUES.iter().filter(|k| low.contains(**k)).count(),
+                    "affinity/warm lexical cue",
+                ),
+                (
+                    RelationKind::Mentor,
+                    MENTOR_CUES.iter().filter(|k| low.contains(**k)).count(),
+                    "mentor/guidance lexical cue",
+                ),
+                (
+                    RelationKind::Hierarchy,
+                    HIERARCHY_CUES.iter().filter(|k| low.contains(**k)).count(),
+                    "hierarchy/deference lexical cue",
+                ),
+            ];
+            for (kind, count, label) in hits {
+                if count == 0 {
+                    continue;
+                }
+                for a in &present {
+                    for b in &present {
+                        if a.character_id == b.character_id {
+                            continue;
+                        }
+                        let entry = scores
+                            .entry((a.character_id.clone(), b.character_id.clone(), kind))
+                            .or_insert_with(|| (0, label.to_string()));
+                        entry.0 += count;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut best_by_pair: BTreeMap<(String, String), CharacterRelation> = BTreeMap::new();
+    for ((from_id, to_id, kind), (hits, label)) in scores {
+        let intensity = (0.45 + 0.12 * (hits as f32).min(4.0)).clamp(0.45, 0.92);
+        let replace = best_by_pair
+            .get(&(from_id.clone(), to_id.clone()))
+            .is_none_or(|cur| intensity > cur.intensity);
+        if replace {
+            best_by_pair.insert(
+                (from_id.clone(), to_id.clone()),
+                CharacterRelation {
+                    from_id,
+                    to_id,
+                    kind,
+                    intensity,
+                    note: Some(format!("offline deterministic ({hits}x {label})")),
+                },
+            );
+        }
+    }
+    best_by_pair.into_values().collect()
 }
 
 /// Zero-LLM evidence bundle mined across all chapters of a novel for one character.
@@ -1703,6 +1954,34 @@ pub fn discover_book_roster_deterministic(
         "regarde",
         "souri",
         "pleur",
+        "bafouill",
+        "balbuti",
+        "couin",
+        "halet",
+        "rétorqu",
+        "braill",
+        "grond",
+        "lâcha",
+        "lâche",
+        "coupa",
+        "confia",
+        "assura",
+        "conclut",
+        "rugi",
+        "souffl",
+        "pesta",
+        "cracha",
+        "lança",
+        "beugl",
+        "gueul",
+        "croass",
+        "hoquet",
+        "siffl",
+        "sanglot",
+        "clama",
+        "clame",
+        "intervint",
+        "interven",
         "said",
         "cried",
         "asked",
@@ -2464,5 +2743,38 @@ Aldric reprit sa marche.";
         assert_eq!(axes.register, VocalRegister::HighLight);
         assert_eq!(axes.projection, VocalProjection::Subdued);
         assert_eq!(axes.attitude, VocalAttitude::Submissive);
+    }
+
+    #[test]
+    fn relation_graph_backwards_compat_and_deterministic_mining() {
+        let legacy = r#"{"book_title":"Legacy","characters":[],"vocal_sheets":[]}"#;
+        let parsed: BookCastBible = serde_json::from_str(legacy).expect("legacy json");
+        assert!(parsed.relations.is_empty());
+
+        let mk = |id: &str, name: &str| CharacterSheet {
+            character_id: id.into(),
+            canonical_name: name.into(),
+            aliases: Vec::new(),
+            social_role: None,
+            social_posture: SocialPosture::Neutral,
+            anatomy: PhysicalVocalAnatomy::default(),
+            temperament: CoreTemperament::default(),
+            arc_modifiers: Vec::new(),
+            voice_design: None,
+        };
+        let chars = vec![mk("bram", "Bram"), mk("lyra", "Lyra")];
+        let text = "« Espèce d'ordure, lâche ! » hurla Bram à Lyra avec mépris.";
+        let rels = mine_character_relations_deterministic(&[text], &chars);
+        let bible = BookCastBible {
+            book_title: "Synthetic".into(),
+            characters: chars,
+            vocal_sheets: Vec::new(),
+            relations: rels,
+        };
+        let edge = bible
+            .relation_between("Bram", "Lyra")
+            .expect("directed edge mined");
+        assert_eq!(edge.kind, RelationKind::Contempt);
+        assert!(edge.intensity >= 0.65);
     }
 }

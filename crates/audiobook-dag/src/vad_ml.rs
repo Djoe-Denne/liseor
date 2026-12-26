@@ -9,8 +9,10 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
-use audiobook_tts::SegmentKind;
+use audiobook_tts::{EmotionBucket, SegmentKind};
 use serde::{Deserialize, Serialize};
+
+use crate::schema::ChapterDag;
 
 /// Number of deterministic text/punctuation/incise cues concatenated after embeddings.
 pub const VAD_CUE_COUNT: usize = 10;
@@ -216,6 +218,128 @@ pub fn extract_vad_cues(
         is_dlg, is_mono, has_excl, excl_cnt, has_quest, has_ellip, is_short, log_words, nb_shout,
         nb_whisper,
     ]
+}
+
+/// Summary statistics produced by [`apply_vad_ml_to_dag`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VadApplySummary {
+    pub scored_nodes: usize,
+    pub lifted_emotions: usize,
+    pub intensity_adjusted: usize,
+    pub command_like_nodes: usize,
+    pub confrontation_like_nodes: usize,
+}
+
+/// Attach Pure-Rust `LaBSE -> VAD` predictions to every non-attribution node of `dag` and
+/// conservatively refine neutral fallback emotions / intensity without clobbering acoustic
+/// `Whisper`, `Attribution`, or strong SER-confirmed emotions.
+pub fn apply_vad_ml_to_dag(
+    dag: &mut ChapterDag,
+    model: &VadLinearModel,
+    emb_tgt: &[Vec<f32>],
+    emb_ctx: &[Vec<f32>],
+) -> Result<VadApplySummary> {
+    let n = dag.nodes.len();
+    if emb_tgt.len() != n || emb_ctx.len() != n {
+        bail!(
+            "embedding count mismatch: dag has {n} nodes, got tgt={} ctx={}",
+            emb_tgt.len(),
+            emb_ctx.len()
+        );
+    }
+
+    let snapshot: Vec<(String, String)> = dag
+        .nodes
+        .iter()
+        .map(|node| (node.fr_text.clone(), node.en_text.clone()))
+        .collect();
+
+    let mut summary = VadApplySummary::default();
+    for (i, node) in dag.nodes.iter_mut().enumerate() {
+        if node.segment_kind == SegmentKind::Attribution {
+            continue;
+        }
+        let prev_fr = i
+            .checked_sub(1)
+            .map(|p| snapshot[p].0.as_str())
+            .unwrap_or("");
+        let next_fr = snapshot.get(i + 1).map(|(s, _)| s.as_str()).unwrap_or("");
+        let cues = extract_vad_cues(
+            node.segment_kind,
+            &snapshot[i].0,
+            &snapshot[i].1,
+            prev_fr,
+            next_fr,
+        );
+        let pred = model.predict(
+            &emb_tgt[i],
+            &emb_ctx[i],
+            &cues,
+            node.segment_kind,
+            &snapshot[i].0,
+        )?;
+        node.vad_ml = Some(pred);
+        summary.scored_nodes += 1;
+        if pred.is_command_like {
+            summary.command_like_nodes += 1;
+        }
+        if pred.is_confrontation_like {
+            summary.confrontation_like_nodes += 1;
+        }
+
+        if node.directive.emotion == EmotionBucket::Whisper {
+            continue;
+        }
+        let has_ser = node
+            .prosody
+            .as_ref()
+            .and_then(|p| p.ser_emotion.as_ref())
+            .is_some();
+        let vad_intensity = (0.52 + 0.18 * pred.z_arousal).clamp(0.30, 0.95);
+        let prev_int = node.directive.intensity;
+        node.directive.intensity = if has_ser {
+            (0.70 * prev_int + 0.30 * vad_intensity).clamp(0.25, 0.98)
+        } else {
+            (0.45 * prev_int + 0.55 * vad_intensity).clamp(0.25, 0.98)
+        };
+        if (node.directive.intensity - prev_int).abs() >= 0.03 {
+            summary.intensity_adjusted += 1;
+        }
+
+        // Only lift neutral/cold weak defaults so strong SER/explicit emotion rules stay authoritative.
+        let is_weak_default = matches!(
+            node.directive.emotion,
+            EmotionBucket::Neutral | EmotionBucket::Cold
+        ) && prev_int < 0.72;
+        if !has_ser && is_weak_default {
+            if pred.is_confrontation_like {
+                node.directive.emotion = EmotionBucket::Anger;
+                node.directive.intensity = node.directive.intensity.max(0.78);
+                summary.lifted_emotions += 1;
+            } else if pred.is_command_like {
+                node.directive.emotion = EmotionBucket::Tense;
+                node.directive.intensity = node.directive.intensity.max(0.76);
+                summary.lifted_emotions += 1;
+            } else if pred.z_arousal >= 0.9 && pred.z_valence <= -0.5 {
+                node.directive.emotion = EmotionBucket::Tense;
+                node.directive.intensity = node.directive.intensity.max(0.68);
+                summary.lifted_emotions += 1;
+            } else if pred.z_arousal <= -0.6
+                && pred.z_valence <= -0.5
+                && matches!(
+                    node.segment_kind,
+                    SegmentKind::Narration | SegmentKind::InternalMonologue
+                )
+            {
+                node.directive.emotion = EmotionBucket::Ominous;
+                // Keep lift floor above `ReadingStyle::Literary`'s `0.58` ominous anchor gate.
+                node.directive.intensity = node.directive.intensity.max(0.60);
+                summary.lifted_emotions += 1;
+            }
+        }
+    }
+
+    Ok(summary)
 }
 
 #[cfg(test)]
