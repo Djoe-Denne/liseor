@@ -34,6 +34,7 @@
 *.ogg
 *.m4a
 *.m4b
+*.mka
 *.opus
 *.aac
 *.pcm
@@ -43,6 +44,26 @@ anchors*/
 /voices/
 **/blocks_*/
 **/nodes/
+
+# Training datasets, aligned shards, transcripts, and archives (NEVER commit training data)
+/data/
+/datasets/
+**/datasets/
+**/shards/
+**/scenes/
+**/transcripts/
+**/eval_wavs/
+**/diag_wavs/
+**/raw_corpus/
+**/train*.jsonl
+**/val*.jsonl
+**/speaker_bank.json
+**/latent_stats.json
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+*.7z
 
 # Local ML/LLM model weights, checkpoints, and caches
 *.safetensors
@@ -55,6 +76,8 @@ anchors*/
 *.gguf
 *.npy
 *.npz
+**/lora_best/
+**/lora_final/
 /models/
 /hf_cache/
 

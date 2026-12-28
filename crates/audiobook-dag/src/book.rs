@@ -632,21 +632,70 @@ fn collapse_inline_whitespace(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Convert an EPUB XHTML document into clean double-newline-separated UTF-8 paragraphs.
+fn is_italic_span_tag(tag: &str) -> bool {
+    if let Some(class_val) = extract_xml_attr(tag, "class") {
+        for tok in class_val.split_whitespace() {
+            let low = tok.to_ascii_lowercase();
+            if matches!(low.as_str(), "it" | "i" | "em") || low.contains("ital") {
+                return true;
+            }
+        }
+    }
+    if let Some(style_val) = extract_xml_attr(tag, "style") {
+        let low = style_val.to_ascii_lowercase();
+        if low.contains("font-style") && (low.contains("italic") || low.contains("oblique")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn clean_inline_italic_markers(s: &str) -> String {
+    let mut out = s.to_string();
+    loop {
+        let next = out
+            .replace("<i></i>", "")
+            .replace("<i> </i>", " ")
+            .replace("</i><i>", "")
+            .replace("</i> <i>", " ")
+            .replace("<i> ", " <i>")
+            .replace(" </i>", "</i> ");
+        if next == out {
+            break;
+        }
+        out = next;
+    }
+    collapse_inline_whitespace(&out)
+}
+
+/// Convert an EPUB XHTML document into clean double-newline-separated UTF-8 paragraphs,
+/// preserving semantic italics (`<i>`, `<em>`, `<span class="It">`, `font-style:italic`) as
+/// canonical `<i>...</i>` markers so downstream DAG parsing detects `InternalMonologue`.
 pub fn xhtml_to_plain_paragraphs(xhtml: &str) -> (Option<String>, String) {
     let title = extract_tag_inner_text(xhtml, &["h1", "h2", "h3", "title"]);
     let mut s = strip_tag_block(xhtml, "head");
     s = strip_tag_block(&s, "script");
     s = strip_tag_block(&s, "style");
 
-    // Mark block-level boundaries before stripping tags
+    // Mark block-level boundaries and preserve semantic italics before stripping remaining tags
     let mut with_breaks = String::with_capacity(s.len() + 256);
     let mut idx = 0usize;
+    let mut italic_depth: usize = 0;
+    let mut span_italic_stack: Vec<bool> = Vec::new();
     while idx < s.len() {
         if s.as_bytes()[idx] == b'<' {
             if let Some(gt_rel) = s[idx..].find('>') {
                 let tag = &s[idx + 1..idx + gt_rel];
-                let tag_l = tag.trim().to_lowercase();
+                let tag_trim = tag.trim();
+                let is_self_closing = tag_trim.ends_with('/');
+                let tag_l = tag_trim.to_lowercase();
+                let tag_name = tag_l
+                    .trim_start_matches('/')
+                    .split(|c: char| c.is_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or("");
+                let is_closing = tag_l.starts_with('/');
+
                 let is_block = tag_l.starts_with("/p")
                     || tag_l.starts_with("/div")
                     || tag_l.starts_with("/h1")
@@ -659,7 +708,50 @@ pub fn xhtml_to_plain_paragraphs(xhtml: &str) -> (Option<String>, String) {
                     || tag_l.starts_with("/blockquote")
                     || tag_l.starts_with("br");
                 if is_block {
+                    if italic_depth > 0 {
+                        with_breaks.push_str("</i>");
+                        italic_depth = 0;
+                        span_italic_stack.clear();
+                    }
                     with_breaks.push_str("\n\n");
+                } else if !is_self_closing {
+                    match (is_closing, tag_name) {
+                        (false, "i" | "em") => {
+                            if italic_depth == 0 {
+                                with_breaks.push_str("<i>");
+                            }
+                            italic_depth += 1;
+                        }
+                        (true, "i" | "em") => {
+                            if italic_depth > 0 {
+                                italic_depth -= 1;
+                                if italic_depth == 0 {
+                                    with_breaks.push_str("</i>");
+                                }
+                            }
+                        }
+                        (false, "span") => {
+                            let is_it = is_italic_span_tag(tag_trim);
+                            span_italic_stack.push(is_it);
+                            if is_it {
+                                if italic_depth == 0 {
+                                    with_breaks.push_str("<i>");
+                                }
+                                italic_depth += 1;
+                            }
+                        }
+                        (true, "span") => {
+                            if let Some(was_it) = span_italic_stack.pop() {
+                                if was_it && italic_depth > 0 {
+                                    italic_depth -= 1;
+                                    if italic_depth == 0 {
+                                        with_breaks.push_str("</i>");
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 idx += gt_rel + 1;
                 continue;
@@ -669,11 +761,14 @@ pub fn xhtml_to_plain_paragraphs(xhtml: &str) -> (Option<String>, String) {
         with_breaks.push(ch);
         idx += ch.len_utf8();
     }
+    if italic_depth > 0 {
+        with_breaks.push_str("</i>");
+    }
 
     let decoded = decode_html_entities(&with_breaks).replace('\u{00A0}', " ");
     let mut paragraphs = Vec::new();
     for raw_para in decoded.split("\n\n") {
-        let clean = collapse_inline_whitespace(raw_para);
+        let clean = clean_inline_italic_markers(raw_para);
         if !clean.is_empty() {
             paragraphs.push(clean);
         }
@@ -682,7 +777,8 @@ pub fn xhtml_to_plain_paragraphs(xhtml: &str) -> (Option<String>, String) {
 }
 
 fn is_chapter_heading_line(line: &str) -> bool {
-    let t = line.trim();
+    let stripped = crate::parser::strip_italic_tags(line);
+    let t = stripped.trim();
     if t.is_empty() || t.chars().count() > 140 {
         return false;
     }
@@ -1148,5 +1244,25 @@ mod tests {
             format_ffmpeg_concat_path(Path::new(r"\\?\C:\Users\alice\d'or\ch01.wav")),
             "C:/Users/alice/d'\\''or/ch01.wav"
         );
+    }
+
+    #[test]
+    fn xhtml_extractor_preserves_epub_italics_as_canonical_tags() {
+        let xhtml = r#"<html><body>
+            <p class="Courant">— Pitié ! <span class="It">(« Pitié », j’en ai assez.)</span> Écoutez-moi !</p>
+            <p class="Courant">Un mot <span class="normal">normal</span> et <span style="font-style: italic;">une pensée interne entière.</span></p>
+            <p><em>Autre pensée en em.</em></p>
+        </body></html>"#;
+        let (_, plain) = xhtml_to_plain_paragraphs(xhtml);
+        assert!(
+            plain.contains("<i>(« Pitié », j’en ai assez.)</i>"),
+            "span class=It must survive as <i>...</i>: {plain}"
+        );
+        assert!(
+            plain.contains("<i>une pensée interne entière.</i>"),
+            "inline style italic must survive: {plain}"
+        );
+        assert!(plain.contains("<i>Autre pensée en em.</i>"));
+        assert!(!plain.contains("<span"));
     }
 }

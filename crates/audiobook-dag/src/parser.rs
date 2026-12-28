@@ -239,6 +239,52 @@ const FR_SPEECH_VERBS: &[&str] = &[
     "répliquai",
     "rétorqua",
     "rétorquai",
+    "riposta",
+    "ripostai",
+    "ripostait",
+    "riposte",
+    "tonna",
+    "tonnai",
+    "tonnait",
+    "tonne",
+    "persifla",
+    "persiflai",
+    "persiflait",
+    "persifle",
+    "susurra",
+    "susurrai",
+    "susurrait",
+    "susurre",
+    "chantonna",
+    "chantonnait",
+    "chantonne",
+    "renchérit",
+    "renchérissait",
+    "héla",
+    "hélai",
+    "hélait",
+    "hèle",
+    "pesta",
+    "pestai",
+    "pestait",
+    "peste",
+    "clama",
+    "clamai",
+    "clamait",
+    "clame",
+    "vociféra",
+    "vociférait",
+    "vocifère",
+    "bougonna",
+    "bougonnait",
+    "bougonne",
+    "ronchonna",
+    "ronchonnait",
+    "ronchonne",
+    "glapit",
+    "glapissait",
+    "s'esclaffa",
+    "s’esclaffa",
     "gémis",
     "gémit",
     "sanglota",
@@ -387,6 +433,20 @@ const FR_SPEECH_PAST_PARTICIPLES: &[&str] = &[
     "suggéré",
     "répliqué",
     "rétorqué",
+    "riposté",
+    "tonné",
+    "persiflé",
+    "susurré",
+    "chantonné",
+    "renchéri",
+    "hélé",
+    "pesté",
+    "clamé",
+    "vociféré",
+    "bougonné",
+    "ronchonné",
+    "glapi",
+    "esclaffé",
     "gémi",
     "sangloté",
     "couiné",
@@ -540,6 +600,27 @@ pub struct ParsedAtom {
     /// Leading vocative name inside a dialogue line (e.g. `"Henderson"` in `--Henderson! cria-t-il`),
     /// which identifies the `addressee` rather than the `speaker`.
     pub vocative_addressee: Option<String>,
+    /// True when this `Narration` atom came from an inline literary parenthetical stage direction
+    /// inside a dialogue paragraph (e.g. `(Aldric secoua tristement la tête.)`).
+    pub is_parenthetical_action: bool,
+}
+
+/// Strip inline semantic italic markers (`<i>`, `</i>`, `<em>`, `</em>`) cleanly while collapsing
+/// any residual double spaces so HTML tags never leak into TTS text or `CastBible` quotes.
+pub fn strip_italic_tags(s: &str) -> String {
+    if !s.contains('<') {
+        return s.to_string();
+    }
+    let cleaned = s
+        .replace("<i>", "")
+        .replace("</i>", "")
+        .replace("<em>", "")
+        .replace("</em>", "")
+        .replace("<I>", "")
+        .replace("</I>", "")
+        .replace("<EM>", "")
+        .replace("</EM>", "");
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Parse one aligned EN+FR unit into 1..N atomic segments (`Dialogue` / `Attribution` /
@@ -550,22 +631,245 @@ pub fn parse_unit_atoms(
     en_text: &str,
     in_dialogue_paragraph: bool,
 ) -> Vec<ParsedAtom> {
+    let mut atoms = parse_unit_atoms_raw(fr_text, en_text, in_dialogue_paragraph);
+    for atom in &mut atoms {
+        if atom.fr_text.contains('<') {
+            atom.fr_text = strip_italic_tags(&atom.fr_text);
+        }
+    }
+    atoms.retain(|a| !a.fr_text.trim().is_empty());
+    atoms
+}
+
+fn unwrap_outer_parens(s: &str) -> Option<&str> {
+    let t = s.trim();
+    if t.starts_with('(') && t.ends_with(')') && t.len() >= 2 {
+        let inner = t[1..t.len() - 1].trim();
+        // Verify the opening '(' actually matches the final ')' (no intermediate close-then-reopen)
+        let mut depth = 0i32;
+        for (i, ch) in t.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 && i + 1 < t.len() {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if depth == 0 && !inner.is_empty() {
+            return Some(inner);
+        }
+    }
+    None
+}
+
+fn is_literary_parenthetical_stage_direction(inner: &str) -> bool {
+    let t = inner.trim();
+    if t.split_whitespace().count() < 3 {
+        return false;
+    }
+    if starts_with_dialogue_dash(t) {
+        return false;
+    }
+    let first_alpha = t
+        .trim_start_matches(['«', '“', '"', ' '])
+        .chars()
+        .next()
+        .is_some_and(char::is_uppercase);
+    first_alpha
+}
+
+/// Split a unit containing an embedded `<i>...</i>` thought clause (`>= 3` words, or `>= 2` inside
+/// parentheses) OR an embedded literary parenthetical stage direction `(Uppercase... >= 3 words)`
+/// into ordered pieces `(slice, kind_hint)` where `kind_hint` is `Some(InternalMonologue)` for
+/// italic asides, `Some(Narration)` for parenthetical stage directions, and `None` for normal text.
+fn split_embedded_italics_and_parens(s: &str) -> Option<Vec<(String, Option<SegmentKind>)>> {
+    let mut pieces: Vec<(String, Option<SegmentKind>)> = Vec::new();
+    let mut cursor = 0usize;
+    let mut found_special = false;
+
+    while cursor < s.len() {
+        let rest = &s[cursor..];
+        let next_it = rest.find("<i>").or_else(|| rest.find("<em>"));
+        let next_paren = rest.find('(');
+
+        let next_pos = match (next_it, next_paren) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+
+        let Some(rel) = next_pos else {
+            let tail = rest.trim();
+            if !tail.is_empty() {
+                pieces.push((tail.to_string(), None));
+            }
+            break;
+        };
+
+        let abs = cursor + rel;
+        if rest[rel..].starts_with("<i>") || rest[rel..].starts_with("<em>") {
+            let (open_tag, close_tag) = if rest[rel..].starts_with("<i>") {
+                ("<i>", "</i>")
+            } else {
+                ("<em>", "</em>")
+            };
+            let after_open = abs + open_tag.len();
+            if let Some(close_rel) = s[after_open..].find(close_tag) {
+                let inner_raw = s[after_open..after_open + close_rel].trim();
+                let close_end = after_open + close_rel + close_tag.len();
+                let (inner_unwrapped, was_paren) = match unwrap_outer_parens(inner_raw) {
+                    Some(u) => (u, true),
+                    None => (inner_raw, false),
+                };
+                let wc = inner_unwrapped.split_whitespace().count();
+                let is_monologue = (was_paren && wc >= 2) || wc >= 3;
+                if is_monologue {
+                    let before = s[cursor..abs].trim();
+                    if !before.is_empty() {
+                        pieces.push((before.to_string(), None));
+                    }
+                    pieces.push((
+                        inner_unwrapped.to_string(),
+                        Some(SegmentKind::InternalMonologue),
+                    ));
+                    cursor = close_end;
+                    found_special = true;
+                    continue;
+                }
+            }
+            // Short emphasis italic (1-2 words) -> keep inline in normal text
+            let advance = after_open.min(s.len());
+            if let Some((last_txt, None)) = pieces.last_mut() {
+                last_txt.push_str(&s[cursor..advance]);
+            } else {
+                pieces.push((s[cursor..advance].to_string(), None));
+            }
+            cursor = advance;
+            continue;
+        }
+
+        // Parenthetical candidate starting at `abs`
+        if let Some(close_rel) = s[abs + 1..].find(')') {
+            let close_end = abs + 1 + close_rel + 1;
+            let cand = &s[abs..close_end];
+            if let Some(inner) = unwrap_outer_parens(cand) {
+                if !inner.contains("<i>") && is_literary_parenthetical_stage_direction(inner) {
+                    let before = s[cursor..abs].trim();
+                    if !before.is_empty() {
+                        pieces.push((before.to_string(), None));
+                    }
+                    pieces.push((inner.to_string(), Some(SegmentKind::Narration)));
+                    cursor = close_end;
+                    found_special = true;
+                    continue;
+                }
+            }
+        }
+        // Not a stage direction -> advance past '('
+        let advance = abs + 1;
+        if let Some((last_txt, None)) = pieces.last_mut() {
+            last_txt.push_str(&s[cursor..advance]);
+        } else {
+            pieces.push((s[cursor..advance].to_string(), None));
+        }
+        cursor = advance;
+    }
+
+    if found_special && pieces.len() > 1 {
+        Some(pieces)
+    } else {
+        None
+    }
+}
+
+fn parse_unit_atoms_raw(
+    fr_text: &str,
+    en_text: &str,
+    in_dialogue_paragraph: bool,
+) -> Vec<ParsedAtom> {
     let fr_trim = fr_text.trim();
     if fr_trim.is_empty() {
         return Vec::new();
     }
 
-    // 1. Check EPUB/Markdown-style full-clause italics (`<i>...</i>`, `<em>...</em>`, `*...*`)
+    // 1. Check EPUB/Markdown-style full-clause italics (`<i>...</i>`, `<em>...</em>`, `*...*`,
+    //    including parenthetical thoughts `<i>(« ... », j'en ai ma claque.)</i>`)
     //    for deterministic `InternalMonologue` detection.
-    if let Some(inner) = strip_full_italics(fr_trim) {
-        if inner.split_whitespace().count() >= 3 {
+    if let Some(inner_raw) = strip_full_italics(fr_trim) {
+        let (inner, was_paren) = match unwrap_outer_parens(&inner_raw) {
+            Some(u) => (u.to_string(), true),
+            None => (inner_raw, false),
+        };
+        let wc = inner.split_whitespace().count();
+        if (was_paren && wc >= 2) || wc >= 3 {
             return vec![ParsedAtom {
                 fr_text: inner,
                 segment_kind: SegmentKind::InternalMonologue,
                 incise: None,
                 vocative_addressee: None,
+                is_parenthetical_action: false,
             }];
         }
+    }
+
+    // 1b. Standalone non-italic literary parenthetical stage direction inside a dialogue paragraph
+    //     (e.g. `(Aldric secoua tristement la tête.)`, `(Les lèvres pâles de Tomas se retroussèrent.)`).
+    if in_dialogue_paragraph {
+        if let Some(inner) = unwrap_outer_parens(fr_trim) {
+            if !inner.contains("<i>") && is_literary_parenthetical_stage_direction(inner) {
+                return vec![ParsedAtom {
+                    fr_text: inner.to_string(),
+                    segment_kind: SegmentKind::Narration,
+                    incise: None,
+                    vocative_addressee: None,
+                    is_parenthetical_action: true,
+                }];
+            }
+        }
+    }
+
+    // 1c. Embedded italic thought or parenthetical stage direction inside a multi-clause unit
+    //     (e.g. `— Pitié ! <i>(« Pitié », j'en ai ma claque.)</i> Vous devez me croire !` or
+    //      `— Elle n'est pas ici. (Aldric secoua la tête.) Ça, on peut dire que…`).
+    if let Some(pieces) = split_embedded_italics_and_parens(fr_trim) {
+        let mut out = Vec::new();
+        let mut active_dlg =
+            in_dialogue_paragraph || starts_with_dialogue_dash(fr_trim) || fr_trim.starts_with('«');
+        for (piece_txt, special_kind) in pieces {
+            match special_kind {
+                Some(SegmentKind::InternalMonologue) => {
+                    out.push(ParsedAtom {
+                        fr_text: piece_txt,
+                        segment_kind: SegmentKind::InternalMonologue,
+                        incise: None,
+                        vocative_addressee: None,
+                        is_parenthetical_action: false,
+                    });
+                }
+                Some(SegmentKind::Narration) => {
+                    out.push(ParsedAtom {
+                        fr_text: piece_txt,
+                        segment_kind: SegmentKind::Narration,
+                        incise: None,
+                        vocative_addressee: None,
+                        is_parenthetical_action: true,
+                    });
+                }
+                _ => {
+                    let sub = parse_unit_atoms_raw(&piece_txt, en_text, active_dlg);
+                    if sub.iter().any(|a| a.segment_kind == SegmentKind::Dialogue) {
+                        active_dlg = true;
+                    }
+                    out.extend(sub);
+                }
+            }
+        }
+        return out;
     }
 
     // 2. Check closing French guillemet at start of unit (`» remarque Tecker.` or
@@ -585,6 +889,7 @@ pub fn parse_unit_atoms(
                 segment_kind: SegmentKind::Attribution,
                 incise: Some(inc_info),
                 vocative_addressee: None,
+                is_parenthetical_action: false,
             }];
             if !rest.is_empty() {
                 out.push(ParsedAtom {
@@ -592,6 +897,7 @@ pub fn parse_unit_atoms(
                     segment_kind: SegmentKind::Narration,
                     incise: None,
                     vocative_addressee: None,
+                    is_parenthetical_action: false,
                 });
             }
             return out;
@@ -601,6 +907,7 @@ pub fn parse_unit_atoms(
             segment_kind: SegmentKind::Narration,
             incise: None,
             vocative_addressee: None,
+            is_parenthetical_action: false,
         }];
     }
 
@@ -615,6 +922,7 @@ pub fn parse_unit_atoms(
                 segment_kind: SegmentKind::Attribution,
                 incise: Some(inc_info),
                 vocative_addressee: None,
+                is_parenthetical_action: false,
             }];
             if !rest.is_empty() {
                 out.push(ParsedAtom {
@@ -622,6 +930,7 @@ pub fn parse_unit_atoms(
                     segment_kind: SegmentKind::Narration,
                     incise: None,
                     vocative_addressee: None,
+                    is_parenthetical_action: false,
                 });
             }
             return out;
@@ -659,6 +968,7 @@ pub fn parse_unit_atoms(
             segment_kind: SegmentKind::Narration,
             incise: None,
             vocative_addressee: None,
+            is_parenthetical_action: false,
         }];
     }
 
@@ -679,6 +989,7 @@ pub fn parse_unit_atoms(
                 segment_kind: SegmentKind::Narration,
                 incise: None,
                 vocative_addressee: None,
+                is_parenthetical_action: false,
             });
         }
     }
@@ -732,6 +1043,7 @@ fn split_mid_sentence_guillemet(fr_trim: &str, en_text: &str) -> Option<Vec<Pars
         segment_kind: SegmentKind::Narration,
         incise: None,
         vocative_addressee: None,
+        is_parenthetical_action: false,
     }];
     let en_incise = extract_en_incise(en_text);
 
@@ -744,6 +1056,7 @@ fn split_mid_sentence_guillemet(fr_trim: &str, en_text: &str) -> Option<Vec<Pars
                 segment_kind: SegmentKind::Dialogue,
                 incise: en_incise.clone(),
                 vocative_addressee: detect_vocative_addressee(quoted),
+                is_parenthetical_action: false,
             });
         }
         if !tail.is_empty() {
@@ -755,6 +1068,7 @@ fn split_mid_sentence_guillemet(fr_trim: &str, en_text: &str) -> Option<Vec<Pars
                     segment_kind: SegmentKind::Attribution,
                     incise: Some(inc_info),
                     vocative_addressee: None,
+                    is_parenthetical_action: false,
                 });
                 if !rest.is_empty() {
                     atoms.push(ParsedAtom {
@@ -762,6 +1076,7 @@ fn split_mid_sentence_guillemet(fr_trim: &str, en_text: &str) -> Option<Vec<Pars
                         segment_kind: SegmentKind::Narration,
                         incise: None,
                         vocative_addressee: None,
+                        is_parenthetical_action: false,
                     });
                 }
             } else {
@@ -770,6 +1085,7 @@ fn split_mid_sentence_guillemet(fr_trim: &str, en_text: &str) -> Option<Vec<Pars
                     segment_kind: SegmentKind::Narration,
                     incise: None,
                     vocative_addressee: None,
+                    is_parenthetical_action: false,
                 });
             }
         }
@@ -780,6 +1096,7 @@ fn split_mid_sentence_guillemet(fr_trim: &str, en_text: &str) -> Option<Vec<Pars
             segment_kind: SegmentKind::Dialogue,
             incise: en_incise,
             vocative_addressee: detect_vocative_addressee(after_open),
+            is_parenthetical_action: false,
         });
     }
     Some(atoms)
@@ -831,12 +1148,14 @@ fn split_fr_thought_and_incise(
                 segment_kind: SegmentKind::InternalMonologue,
                 incise: Some(inc_info.clone()),
                 vocative_addressee: None,
+                is_parenthetical_action: false,
             },
             ParsedAtom {
                 fr_text: inc_str.to_string(),
                 segment_kind: SegmentKind::Attribution,
                 incise: Some(inc_info),
                 vocative_addressee: None,
+                is_parenthetical_action: false,
             },
         ];
         if !after.is_empty() {
@@ -845,6 +1164,7 @@ fn split_fr_thought_and_incise(
                 segment_kind: SegmentKind::Narration,
                 incise: None,
                 vocative_addressee: None,
+                is_parenthetical_action: false,
             });
         }
         return Some(atoms);
@@ -1001,6 +1321,7 @@ fn split_fr_dialogue_and_incise(
                 segment_kind: SegmentKind::Dialogue,
                 incise: Some(incise_info.clone()),
                 vocative_addressee: vocative.clone(),
+                is_parenthetical_action: false,
             });
         }
         if !incise_str.is_empty() {
@@ -1009,6 +1330,7 @@ fn split_fr_dialogue_and_incise(
                 segment_kind: SegmentKind::Attribution,
                 incise: Some(incise_info.clone()),
                 vocative_addressee: None,
+                is_parenthetical_action: false,
             });
         }
         if !after.is_empty() {
@@ -1030,6 +1352,7 @@ fn split_fr_dialogue_and_incise(
                     Some(incise_info)
                 },
                 vocative_addressee: None,
+                is_parenthetical_action: false,
             });
         }
         return atoms;
@@ -1041,6 +1364,7 @@ fn split_fr_dialogue_and_incise(
         segment_kind: SegmentKind::Dialogue,
         incise: en_incise.cloned(),
         vocative_addressee: detect_vocative_addressee(body),
+        is_parenthetical_action: false,
     }]
 }
 
@@ -1154,6 +1478,12 @@ fn starts_with_narrative_modifier(after: &str) -> bool {
     let lower = after.to_lowercase();
     const MODS: &[&str] = &[
         "en ",
+        "dont ",
+        "qui ",
+        "que ",
+        "qu'",
+        "qu’",
+        "où ",
         "sur un ",
         "sur le ",
         "d'une ",
@@ -1170,6 +1500,9 @@ fn starts_with_narrative_modifier(after: &str) -> bool {
         "les yeux ",
         "les dents ",
         "les poings ",
+        "les veines ",
+        "les sourcils ",
+        "les épaules ",
         "le regard ",
         "le visage ",
         "la voix ",
@@ -1488,12 +1821,64 @@ pub fn extract_fr_nominal_subject(tail_words: &[&str]) -> Option<(String, Gender
         return Some((parts.join(" "), GenderHint::Unknown));
     }
 
-    // Case B: Definite / demonstrative determiner + 1..=2 noun/adj words.
-    // Note: omit `son`/`sa` because `<verb> son/sa <noun>` in French is overwhelmingly a direct
-    // object (`reprit sa marche`, `secoua sa tête`), not an inverted speaking subject!
-    let (det_display, gender) = match first_low.as_str() {
-        "le" | "un" | "ce" | "cet" | "mon" => ("Le", GenderHint::Male),
-        "la" | "une" | "cette" | "ma" => ("La", GenderHint::Female),
+    // Case B: Definite / demonstrative determiner + 1..=2 noun/adj words, plus possessive
+    // `son`/`sa` strictly restricted to explicit human relational roles (`aboya son maître`,
+    // `murmura sa mère`) so direct objects like `reprit sa marche` stay excluded.
+    const POSSESSIVE_HUMAN_ROLES: &[&str] = &[
+        "maître",
+        "maîtresse",
+        "père",
+        "mère",
+        "frère",
+        "sœur",
+        "fils",
+        "fille",
+        "femme",
+        "mari",
+        "épouse",
+        "époux",
+        "compagnon",
+        "compagne",
+        "ami",
+        "amie",
+        "chef",
+        "capitaine",
+        "lieutenant",
+        "sergent",
+        "colonel",
+        "général",
+        "commandant",
+        "apprenti",
+        "apprentie",
+        "élève",
+        "guide",
+        "voisin",
+        "voisine",
+        "serviteur",
+        "servante",
+        "garde",
+        "supérieur",
+        "mentor",
+        "roi",
+        "reine",
+        "prince",
+        "princesse",
+        "seigneur",
+        "dame",
+        "oncle",
+        "tante",
+        "cousin",
+        "cousine",
+        "neveu",
+        "nièce",
+        "aîné",
+        "cadet",
+    ];
+    let (det_display, gender, require_human_role) = match first_low.as_str() {
+        "le" | "un" | "ce" | "cet" | "mon" => ("Le", GenderHint::Male, false),
+        "la" | "une" | "cette" | "ma" => ("La", GenderHint::Female, false),
+        "son" => ("Le", GenderHint::Male, true),
+        "sa" => ("La", GenderHint::Female, true),
         _ => return None,
     };
 
@@ -1514,6 +1899,9 @@ pub fn extract_fr_nominal_subject(tail_words: &[&str]) -> Option<(String, Gender
 
     let head = content.last()?.as_str();
     if head.chars().count() < 3 || NON_SPEAKER_NOMINAL_HEADS.contains(&head) {
+        return None;
+    }
+    if require_human_role && !POSSESSIVE_HUMAN_ROLES.contains(&head) {
         return None;
     }
     // Reject if the extracted tokens are solely adverbs/verbs (e.g. `le bien`, `le plus`)
@@ -1555,6 +1943,17 @@ fn is_fr_incise_clause_stopper(tok: &str) -> bool {
             | "avant"
             | "vers"
             | "chez"
+            | "entre"
+            | "quand"
+            | "lorsque"
+            | "contre"
+            | "devant"
+            | "derrière"
+            | "pendant"
+            | "selon"
+            | "depuis"
+            | "hors"
+            | "malgré"
             | "au"
             | "aux"
             | "du"
@@ -1638,24 +2037,56 @@ pub fn extract_en_nominal_subject(tail_words: &[&str]) -> Option<String> {
     Some(format!("The {}", content.join(" ")))
 }
 
-/// Scan any chapter text (FR or EN) for grammar-grounded nominal speakers appearing in speech
-/// incises (`grommelle le thane`, `risque le petit contremaître`, `said the foreman`), allowing
-/// whole-book `CastBible` discovery with zero hardcoded role dictionaries.
+/// Scan any chapter text (FR or EN) for grammar-grounded nominal speakers appearing strictly in
+/// real dialogue speech incises (`— Avancez ! aboie le commandant.`, `“Wait,” said the foreman.`),
+/// ignoring ordinary narration verbs (`firent la navette`, `fit un signe`, `fit la moue`, `dit la vérité`).
 pub fn extract_incise_nominal_speakers(text: &str) -> Vec<String> {
     let mut found = Vec::new();
-    for line in text.lines() {
-        let words: Vec<&str> = line.split_whitespace().collect();
-        for (i, w) in words.iter().enumerate() {
-            let clean = w
-                .trim_matches(|c: char| !c.is_alphabetic() && c != '\'' && c != '’' && c != '-')
-                .to_lowercase();
-            if FR_SPEECH_VERBS.contains(&clean.as_str()) {
-                if let Some((role, _)) = extract_fr_nominal_subject(&words[i + 1..]) {
-                    found.push(role);
+    let is_nominal = |name: &str| {
+        let low = name.to_lowercase();
+        low.starts_with("le ")
+            || low.starts_with("la ")
+            || low.starts_with("l'")
+            || low.starts_with("l’")
+            || low.starts_with("the ")
+    };
+    for raw_line in text.lines() {
+        let line = strip_italic_tags(raw_line);
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let has_dialogue_cue = starts_with_dialogue_dash(t)
+            || t.contains('«')
+            || t.contains('»')
+            || t.contains('“')
+            || t.contains('"');
+        if !has_dialogue_cue {
+            continue;
+        }
+        // Scan all French incise boundaries inside the dialogue line (`!`, `?`, `,`, `…`, `»`)
+        let body = strip_leading_dialogue_marker(t);
+        for (idx, ch) in body.char_indices() {
+            if !matches!(ch, '!' | '?' | ',' | '…' | '»') {
+                continue;
+            }
+            let rest = body[idx + ch.len_utf8()..]
+                .trim_start_matches(|c: char| c.is_whitespace() || c == '»');
+            if let Some((_, info)) = match_fr_incise_prefix(rest) {
+                if let Some(ref name) = info.explicit_name {
+                    if is_nominal(name) {
+                        found.push(name.clone());
+                    }
                 }
-            } else if EN_SPEECH_VERBS.contains(&clean.as_str()) {
-                if let Some(role) = extract_en_nominal_subject(&words[i + 1..]) {
-                    found.push(role);
+            }
+        }
+        // Also support English quoted dialogue lines (`“Hold on,” said the foreman.`)
+        if t.contains('“') || t.contains('"') {
+            if let Some(en_info) = extract_en_incise(t) {
+                if let Some(ref name) = en_info.explicit_name {
+                    if is_nominal(name) {
+                        found.push(name.clone());
+                    }
                 }
             }
         }
@@ -2238,5 +2669,77 @@ mod tests {
         assert_eq!(end[0].segment_kind, SegmentKind::Dialogue);
         assert_eq!(end[1].segment_kind, SegmentKind::Attribution);
         assert_eq!(end[1].fr_text, "coupa Claire, soudain très calme.");
+    }
+
+    #[test]
+    fn handles_inline_epub_italics_parenthetical_actions_relative_modifiers_and_possessive_incises()
+    {
+        // 1. Embedded italic parenthetical thought inside dialogue -> InternalMonologue, no `<i>` leak
+        let a1 = parse_unit_atoms(
+            "— Pitié ! <i>(« Pitié », j’en ai ma claque.)</i> Vous devez me croire !",
+            "",
+            false,
+        );
+        assert_eq!(a1.len(), 3, "got: {a1:?}");
+        assert_eq!(a1[0].segment_kind, SegmentKind::Dialogue);
+        assert_eq!(a1[1].segment_kind, SegmentKind::InternalMonologue);
+        assert_eq!(a1[1].fr_text, "« Pitié », j’en ai ma claque.");
+        assert_eq!(a1[2].segment_kind, SegmentKind::Dialogue);
+        assert!(a1.iter().all(|a| !a.fr_text.contains('<')));
+
+        // 2. Non-italic literary parenthetical stage direction inside dialogue -> Narration
+        let a2 = parse_unit_atoms(
+            "— Elle n’est pas ici. (Aldric secoua tristement la tête.) Ça, on peut dire que…",
+            "",
+            false,
+        );
+        assert_eq!(a2.len(), 3, "got: {a2:?}");
+        assert_eq!(a2[0].segment_kind, SegmentKind::Dialogue);
+        assert_eq!(a2[1].segment_kind, SegmentKind::Narration);
+        assert!(a2[1].is_parenthetical_action);
+        assert_eq!(a2[1].fr_text, "Aldric secoua tristement la tête.");
+        assert_eq!(a2[2].segment_kind, SegmentKind::Dialogue);
+
+        // 3. `riposta` speech verb + possessive human role (`aboya son maître`) + `dont` relative modifier
+        let a3 = parse_unit_atoms(
+            "— Occupez-vous de vos défauts, riposta Corvis en reculant. Vous avez de quoi faire !",
+            "",
+            false,
+        );
+        assert_eq!(a3.len(), 3, "got: {a3:?}");
+        assert_eq!(a3[1].segment_kind, SegmentKind::Attribution);
+        assert_eq!(
+            a3[1].incise.as_ref().unwrap().explicit_name.as_deref(),
+            Some("Corvis")
+        );
+
+        let a4 = parse_unit_atoms(
+            "— Crois-tu cela sans valeur ? aboya son maître en jetant la pierre.",
+            "",
+            false,
+        );
+        assert_eq!(a4.len(), 2, "got: {a4:?}");
+        assert_eq!(a4[1].segment_kind, SegmentKind::Attribution);
+        assert_eq!(
+            a4[1].incise.as_ref().unwrap().explicit_name.as_deref(),
+            Some("Le maître")
+        );
+
+        let a5 = parse_unit_atoms(
+            "— Rien qu’une pierre ? grogna Lyra, dont les yeux fixaient les éclats au sol. Vous m’aviez promis mieux !",
+            "",
+            false,
+        );
+        assert_eq!(a5.len(), 3, "got: {a5:?}");
+        assert_eq!(a5[1].segment_kind, SegmentKind::Attribution);
+        assert!(a5[1].fr_text.contains("dont les yeux"));
+        assert_eq!(a5[2].segment_kind, SegmentKind::Dialogue);
+
+        // 4. `extract_incise_nominal_speakers` must ignore ordinary narration (`firent la navette`, `fit la moue`, `fit un signe`)
+        let prose = "Ses yeux firent la navette entre les deux portes. Il fit un signe et elle fit la moue.\n\
+                     Il dit la vérité en silence.\n\
+                     — Halte ! aboie le capitaine.";
+        let noms = extract_incise_nominal_speakers(prose);
+        assert_eq!(noms, vec!["Le capitaine".to_string()]);
     }
 }

@@ -137,16 +137,21 @@ pub fn build_chapter_dag_with_cast(
     if let Some(bible) = cast_bible {
         registry.seed_from_cast_bible(bible);
     }
+    let chapter_focal_char = detect_chapter_focal_character(&triple.units, &registry);
     let mut nodes: Vec<DeliveryNode> = Vec::new();
     let mut edges: Vec<DagEdge> = Vec::new();
 
     // Paragraph tracking: map source FR paragraph index -> (dag_para_id, is_dialogue_turn, active_speaker)
     let mut para_state: BTreeMap<usize, (usize, bool, Option<String>)> = BTreeMap::new();
     let mut paragraphs: Vec<ParagraphNode> = Vec::new();
+    // Track whether the immediately preceding paragraph ended in spoken dialogue by `S` (no
+    // intervening pure narration paragraph), so consecutive `—` turns with a pronoun incise
+    // (`cria-t-il`) alternate cleanly to the other speaker instead of repeating `S`.
+    let mut prev_para_dialogue_speaker: Option<(usize, String)> = None;
 
     for unit in &triple.units {
         let src_para = unit.paragraph_index_fr.unwrap_or(unit.unit_index);
-        let (para_id, in_dialogue_para, para_speaker) =
+        let (para_id, in_dialogue_para, mut para_speaker) =
             if let Some(state) = para_state.get(&src_para) {
                 state.clone()
             } else {
@@ -167,25 +172,78 @@ pub fn build_chapter_dag_with_cast(
             continue;
         }
 
-        // Determine if this unit resolves a dialogue speaker at the turn level.
-        let unit_has_dialogue = atoms.iter().any(|a| {
-            matches!(
-                a.segment_kind,
-                SegmentKind::Dialogue | SegmentKind::InternalMonologue
-            )
-        });
+        let has_spoken_dialogue = atoms
+            .iter()
+            .any(|a| a.segment_kind == SegmentKind::Dialogue);
+        let has_internal_monologue = atoms
+            .iter()
+            .any(|a| a.segment_kind == SegmentKind::InternalMonologue);
+        let has_parenthetical_action = atoms.iter().any(|a| a.is_parenthetical_action);
+        let unit_has_dialogue = has_spoken_dialogue || has_internal_monologue;
 
         let mut resolved_turn_speaker: Option<ResolvedTurnSpeaker> = None;
 
-        // If a unit opened with closing `»` and parsed cleanly as Narration (no dialogue left),
-        // close the paragraph's active dialogue turn so trailing narration stays Narration!
+        // If a unit opened with closing `»` and parsed cleanly as Narration (not a mid-dialogue
+        // parenthetical stage direction), close the paragraph's active dialogue turn!
         if !unit_has_dialogue
+            && !has_parenthetical_action
             && atoms
                 .iter()
                 .any(|a| a.segment_kind == SegmentKind::Narration)
         {
             if let Some(st) = para_state.get_mut(&src_para) {
                 st.1 = false;
+            }
+        }
+
+        // Parenthetical stage direction inside an active dialogue paragraph (e.g.
+        // `(Aldric secoua tristement la tête.)`, `(Les lèvres pâles de Tomas se retroussèrent.)`):
+        // keep the dialogue turn open and retroactively/forward bind the paragraph's speaker if a
+        // single character is named in that action!
+        let mut parenthetical_speaker_hint: Option<String> = None;
+        if has_parenthetical_action {
+            let mut named_in_paren: Vec<String> = Vec::new();
+            for a in atoms.iter().filter(|a| a.is_parenthetical_action) {
+                for cid in registry.find_known_characters_in_text(&a.fr_text) {
+                    if !named_in_paren.contains(&cid) {
+                        named_in_paren.push(cid);
+                    }
+                }
+                for (name, gender, _) in extract_narrative_character_mentions("", &a.fr_text) {
+                    if let Some(cid) =
+                        registry.record_mention(&name, nodes.len(), gender, false, true)
+                    {
+                        if !named_in_paren.contains(&cid) {
+                            named_in_paren.push(cid);
+                        }
+                    }
+                }
+            }
+            if named_in_paren.len() == 1 {
+                let spk = named_in_paren.remove(0);
+                parenthetical_speaker_hint = Some(spk.clone());
+                if in_dialogue_para || has_spoken_dialogue {
+                    for prev_n in nodes.iter_mut().rev() {
+                        if prev_n.paragraph_id != para_id {
+                            break;
+                        }
+                        if prev_n.segment_kind == SegmentKind::Dialogue
+                            && prev_n.attribution_confidence < 0.96
+                        {
+                            prev_n.speaker_id = spk.clone();
+                            prev_n.attribution_source = AttributionSource::ExplicitIncise;
+                            prev_n.attribution_confidence = 0.96;
+                        }
+                    }
+                    para_speaker = Some(spk.clone());
+                    if let Some(st) = para_state.get_mut(&src_para) {
+                        st.1 = true;
+                        st.2 = Some(spk.clone());
+                    }
+                    paragraphs[para_id].is_dialogue_turn = true;
+                    paragraphs[para_id].macro_speaker_id = spk.clone();
+                    registry.note_dialogue_speaker(&spk, nodes.len());
+                }
             }
         }
 
@@ -202,6 +260,7 @@ pub fn build_chapter_dag_with_cast(
                     Some(inc),
                     None,
                     para_speaker.as_deref(),
+                    None,
                     nodes.len(),
                 );
                 if spk != NARRATOR_ID {
@@ -226,36 +285,94 @@ pub fn build_chapter_dag_with_cast(
             }
         }
 
-        if unit_has_dialogue {
+        if has_spoken_dialogue {
             let incise = atoms.iter().find_map(|a| a.incise.as_ref());
             let vocative_raw = atoms.iter().find_map(|a| a.vocative_addressee.as_deref());
             // Only match vocatives against ALREADY-KNOWN characters (never invent fake characters
             // from capitalized exclamations like `--Halte!`, `--Pourquoi?`, `--Comment?`).
             let vocative_id = vocative_raw.and_then(|v| registry.lookup(v).map(|e| e.id.clone()));
 
-            resolved_turn_speaker = Some(resolve_turn_speaker(
-                &mut registry,
-                incise,
-                vocative_id.as_deref(),
-                para_speaker.as_deref(),
-                nodes.len(),
-            ));
+            // When starting a brand-new dialogue paragraph immediately after another dialogue
+            // paragraph (zero intervening narration), exclude the previous paragraph's speaker on
+            // ambiguous pronominal incises (`cria-t-il`).
+            let exclude_prev_turn = if para_speaker.is_none() {
+                prev_para_dialogue_speaker
+                    .as_ref()
+                    .filter(|(prev_pid, _)| *prev_pid != para_id)
+                    .map(|(_, s)| s.as_str())
+            } else {
+                None
+            };
+
+            if incise.is_none() {
+                if let Some(ref p_spk) = parenthetical_speaker_hint {
+                    let addr = vocative_id
+                        .as_deref()
+                        .filter(|&v| v != p_spk.as_str())
+                        .map(ToString::to_string)
+                        .or_else(|| registry.infer_addressee(p_spk, nodes.len()));
+                    resolved_turn_speaker = Some((
+                        p_spk.clone(),
+                        addr,
+                        AttributionSource::ExplicitIncise,
+                        0.96,
+                        None,
+                    ));
+                }
+            }
+            if resolved_turn_speaker.is_none() {
+                resolved_turn_speaker = Some(resolve_turn_speaker(
+                    &mut registry,
+                    incise,
+                    vocative_id.as_deref(),
+                    para_speaker.as_deref(),
+                    exclude_prev_turn,
+                    nodes.len(),
+                ));
+            }
 
             if let Some((ref spk, _, _, _, _)) = resolved_turn_speaker {
-                // Only open an active spoken dialogue turn when this unit actually contains
-                // spoken `Dialogue`; an unquoted `InternalMonologue` (`..., songea-t-il.`) must
-                // NOT turn subsequent narrative sentences in the same paragraph into `Dialogue`.
-                let has_spoken_dialogue = atoms
-                    .iter()
-                    .any(|a| a.segment_kind == SegmentKind::Dialogue);
-                if has_spoken_dialogue {
-                    paragraphs[para_id].is_dialogue_turn = true;
-                    paragraphs[para_id].macro_speaker_id = spk.clone();
-                    para_state.insert(src_para, (para_id, true, Some(spk.clone())));
+                paragraphs[para_id].is_dialogue_turn = true;
+                paragraphs[para_id].macro_speaker_id = spk.clone();
+                para_state.insert(src_para, (para_id, true, Some(spk.clone())));
+                if spk != NARRATOR_ID {
+                    prev_para_dialogue_speaker = Some((para_id, spk.clone()));
                 }
+            }
+        } else if has_internal_monologue {
+            // Standalone internal monologue unit (`<i>(« Pitié... », j'en ai ma claque.)</i>` or
+            // `Curieux, a-t-il pensé.`): resolve thought speaker WITHOUT overwriting an enclosing
+            // dialogue paragraph's spoken `para_speaker` or clobbering `exchange_pair`!
+            let incise = atoms.iter().find_map(|a| a.incise.as_ref());
+            if let Some(inc) = incise {
+                resolved_turn_speaker = Some(resolve_turn_speaker(
+                    &mut registry,
+                    Some(inc),
+                    None,
+                    None,
+                    None,
+                    nodes.len(),
+                ));
+            } else {
+                let pov_spk = resolve_inline_monologue_pov_speaker(
+                    chapter_focal_char.as_deref(),
+                    para_speaker.as_deref(),
+                    in_dialogue_para,
+                    &registry,
+                );
+                let conf = if chapter_focal_char.is_some() {
+                    0.90
+                } else {
+                    0.82
+                };
+                resolved_turn_speaker =
+                    Some((pov_spk, None, AttributionSource::PronounSubject, conf, None));
             }
         } else {
             // Pure narration unit -> harvest character mentions & update `last_narrative_subject`!
+            if !has_parenthetical_action {
+                prev_para_dialogue_speaker = None;
+            }
             let mentions = extract_narrative_character_mentions(&unit.en_text, &unit.fr_text);
             for (name, gender, is_subj) in mentions {
                 registry.record_mention(&name, nodes.len(), gender, false, is_subj);
@@ -302,9 +419,42 @@ pub fn build_chapter_dag_with_cast(
                         atom.incise.as_ref().map(|i| i.verb.clone()),
                     )
                 }
-                SegmentKind::Dialogue
-                | SegmentKind::InternalMonologue
-                | SegmentKind::FreeIndirect => {
+                SegmentKind::InternalMonologue | SegmentKind::FreeIndirect => {
+                    if atom.incise.is_none() && has_spoken_dialogue {
+                        // Inline italic thought inside a spoken dialogue unit -> assign to POV
+                        // focal character without adopting the spoken dialogue speaker!
+                        let pov_spk = resolve_inline_monologue_pov_speaker(
+                            chapter_focal_char.as_deref(),
+                            resolved_turn_speaker.as_ref().map(|r| r.0.as_str()),
+                            true,
+                            &registry,
+                        );
+                        (
+                            pov_spk,
+                            None,
+                            AttributionSource::PronounSubject,
+                            if chapter_focal_char.is_some() {
+                                0.90
+                            } else {
+                                0.82
+                            },
+                            None,
+                        )
+                    } else if let Some((ref spk, ref addr, src, conf, ref verb)) =
+                        resolved_turn_speaker
+                    {
+                        (spk.clone(), addr.clone(), src, conf, verb.clone())
+                    } else {
+                        (
+                            NARRATOR_ID.to_string(),
+                            None,
+                            AttributionSource::Unresolved,
+                            0.30,
+                            None,
+                        )
+                    }
+                }
+                SegmentKind::Dialogue => {
                     if let Some((ref spk, ref addr, src, conf, ref verb)) = resolved_turn_speaker {
                         (spk.clone(), addr.clone(), src, conf, verb.clone())
                     } else {
@@ -462,7 +612,7 @@ pub fn build_chapter_dag_with_cast(
         paragraph_ids: paragraphs.iter().map(|p| p.paragraph_id).collect(),
         active_character_ids,
         narrator_id: "narrator".to_string(),
-        focal_character_id: None,
+        focal_character_id: chapter_focal_char,
         perspective: NarrativePerspective::OmniscientThird,
     }];
 
@@ -482,7 +632,8 @@ pub fn build_chapter_dag_with_cast(
 }
 
 /// Split a single French paragraph into literary sentences while protecting abbreviations (`M.`,
-/// `MM.`, `Dr.`, `etc.`), decimal numbers, and ellipses (`...`).
+/// `MM.`, `Dr.`, `etc.`), decimal numbers, ellipses (`...`), and balanced inline parentheticals /
+/// italic asides (`<i>(Ah bon ? Vraiment ?)</i>`, `(Aldric secoua la tête.)`).
 pub fn split_french_sentences_for_dag(paragraph: &str) -> Vec<String> {
     let clean = paragraph.split_whitespace().collect::<Vec<_>>().join(" ");
     if clean.is_empty() {
@@ -491,10 +642,36 @@ pub fn split_french_sentences_for_dag(paragraph: &str) -> Vec<String> {
     let tokens: Vec<&str> = clean.split(' ').collect();
     let mut sents = Vec::new();
     let mut cur: Vec<&str> = Vec::new();
+    let mut paren_depth: usize = 0;
+    let mut italic_depth: usize = 0;
+    let mut aside_tokens: usize = 0;
 
     for (idx, &tok) in tokens.iter().enumerate() {
         cur.push(tok);
-        let trimmed = tok.trim_end_matches(['»', '”', '"', ')', ']']);
+        let opens_it = tok.matches("<i>").count() + tok.matches("<em>").count();
+        let closes_it = tok.matches("</i>").count() + tok.matches("</em>").count();
+        italic_depth = italic_depth
+            .saturating_add(opens_it)
+            .saturating_sub(closes_it);
+        let opens_p = tok.matches('(').count();
+        let closes_p = tok.matches(')').count();
+        paren_depth = paren_depth.saturating_add(opens_p).saturating_sub(closes_p);
+
+        if paren_depth > 0 || italic_depth > 0 {
+            aside_tokens += 1;
+            if aside_tokens < 35 {
+                continue;
+            }
+            // Safety valve for malformed unclosed '(' or '<i>'
+            paren_depth = 0;
+            italic_depth = 0;
+            aside_tokens = 0;
+        } else {
+            aside_tokens = 0;
+        }
+
+        let no_it = tok.trim_end_matches("</i>").trim_end_matches("</em>");
+        let trimmed = no_it.trim_end_matches(['»', '”', '"', ')', ']']);
         let ends_sent = trimmed.ends_with('.')
             || trimmed.ends_with('!')
             || trimmed.ends_with('?')
@@ -506,7 +683,9 @@ pub fn split_french_sentences_for_dag(paragraph: &str) -> Vec<String> {
         let next_starts_lower = tokens
             .get(idx + 1)
             .and_then(|t| {
-                t.trim_start_matches(['«', '“', '(', '–', '—', '-'])
+                t.trim_start_matches("<i>")
+                    .trim_start_matches("<em>")
+                    .trim_start_matches(['«', '“', '(', '–', '—', '-'])
                     .chars()
                     .next()
             })
@@ -672,11 +851,71 @@ pub fn build_fr_only_chapter_dag(
     Ok(dag)
 }
 
+/// Identify the chapter's dominant narrative POV / focal character from pre-seeded `CastBible`
+/// mentions across narrative sentences so inline italicized thoughts (`<i>(...)</i>`) resolve to
+/// the POV character even when interrupting another speaker's dialogue paragraph.
+fn detect_chapter_focal_character(
+    units: &[audiobook_align::ProjectedUnit],
+    registry: &CharacterRegistry,
+) -> Option<String> {
+    if registry.entities().len() <= 1 {
+        return None;
+    }
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for u in units {
+        let t = u.fr_text.trim();
+        let is_narr_line = !t.starts_with('—')
+            && !t.starts_with("--")
+            && !t.starts_with('–')
+            && !t.starts_with('«');
+        let weight = if is_narr_line { 2 } else { 1 };
+        for cid in registry.find_known_characters_in_text(&crate::parser::strip_italic_tags(t)) {
+            *counts.entry(cid).or_insert(0) += weight;
+        }
+    }
+    counts
+        .into_iter()
+        .filter(|(_, c)| *c >= 2)
+        .max_by_key(|(_, c)| *c)
+        .map(|(cid, _)| cid)
+}
+
+/// Resolve the thinker of an unattributed inline `InternalMonologue` (e.g. EPUB `<i>(...)</i>`).
+fn resolve_inline_monologue_pov_speaker(
+    focal_char: Option<&str>,
+    para_speaker: Option<&str>,
+    in_dialogue_para: bool,
+    registry: &CharacterRegistry,
+) -> String {
+    if let Some(fc) = focal_char {
+        return fc.to_string();
+    }
+    if in_dialogue_para {
+        if let Some(ps) = para_speaker {
+            if let Some(other) = registry
+                .exchange_pair
+                .iter()
+                .flatten()
+                .find(|c| c.as_str() != ps && c.as_str() != NARRATOR_ID)
+            {
+                return other.clone();
+            }
+        }
+    }
+    if let Some((ref subj, _)) = registry.last_narrative_subject {
+        return subj.clone();
+    }
+    para_speaker
+        .map(ToString::to_string)
+        .unwrap_or_else(|| NARRATOR_ID.to_string())
+}
+
 fn resolve_turn_speaker(
     registry: &mut CharacterRegistry,
     incise: Option<&crate::parser::InciseInfo>,
     vocative_id: Option<&str>,
     para_speaker: Option<&str>,
+    exclude_prev_turn: Option<&str>,
     node_id: usize,
 ) -> ResolvedTurnSpeaker {
     let verb = incise.map(|i| i.verb.clone());
@@ -707,8 +946,12 @@ fn resolve_turn_speaker(
 
         // Rule 2: Pronominal incise (`cria-t-il`, `fit-il`, `he called`, `he said`)
         if inc.pronoun_gender != GenderHint::Unknown {
-            if let Some(spk_id) =
-                registry.resolve_pronoun_speaker(inc.pronoun_gender, vocative_id, node_id)
+            let effective_excl = vocative_id.or(exclude_prev_turn);
+            if let Some(spk_id) = registry
+                .resolve_pronoun_speaker(inc.pronoun_gender, effective_excl, node_id)
+                .or_else(|| {
+                    registry.resolve_pronoun_speaker(inc.pronoun_gender, vocative_id, node_id)
+                })
             {
                 registry.update_gender(&spk_id, inc.pronoun_gender);
                 registry.note_dialogue_speaker(&spk_id, node_id);
@@ -1119,6 +1362,102 @@ mod tests {
                 .iter()
                 .map(|n| (&n.segment_kind, &n.fr_text))
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn fr_only_dag_resolves_epub_italics_pov_parenthetical_stage_actions_and_turn_switch() {
+        use crate::character_sheet::{
+            AgeBand, CharacterGender, CharacterSheet, CoreTemperament, PhysicalVocalAnatomy,
+            SocialPosture, TemperamentKind,
+        };
+        let mk_sheet =
+            |id: &str, name: &str, aliases: Vec<&str>, gender: CharacterGender| CharacterSheet {
+                character_id: id.into(),
+                canonical_name: name.into(),
+                aliases: aliases.into_iter().map(String::from).collect(),
+                social_role: None,
+                social_posture: SocialPosture::Neutral,
+                anatomy: PhysicalVocalAnatomy {
+                    gender,
+                    age_band: AgeBand::Adult,
+                    ..Default::default()
+                },
+                temperament: CoreTemperament {
+                    primary: TemperamentKind::Neutral,
+                    secondary_traits: vec![],
+                },
+                arc_modifiers: vec![],
+                voice_design: None,
+            };
+        let bible = BookCastBible {
+            book_title: "Synthetic".into(),
+            characters: vec![
+                mk_sheet("marcus", "Marcus", vec!["Marcus"], CharacterGender::Male),
+                mk_sheet("tomas", "Tomas", vec!["Tomas"], CharacterGender::Male),
+                mk_sheet("aldric", "Aldric", vec!["Aldric"], CharacterGender::Male),
+            ],
+            vocal_sheets: vec![],
+            relations: vec![],
+        };
+
+        let fr = "Marcus observa la salle. Marcus fronça les sourcils en fixant Tomas.\n\n\
+                  — Je n’avais pas l’intention de… Pitié ! <i>(« Pitié, pitié », j’en ai ma claque.)</i> Vous devez me croire !\n\n\
+                  — Elle n’est pas ici. (Aldric secoua tristement la tête.) Ça, on peut dire que…\n\n\
+                  — Restez baissé ! souffla Aldric en le poussant au sol. Vous voulez nous faire tuer ?\n\n\
+                  — Lâchez-moi ! cria-t-il en se redressant.";
+
+        let dag = build_fr_only_chapter_dag(fr, Some(&bible), Some(1)).unwrap();
+        assert_eq!(
+            dag.scenes[0].focal_character_id.as_deref(),
+            Some("marcus"),
+            "chapter focal character should be Marcus"
+        );
+        // 1. Inline EPUB italic thought -> InternalMonologue by POV Marcus, while Tomas resumes after
+        let mono = dag
+            .nodes
+            .iter()
+            .find(|n| n.segment_kind == SegmentKind::InternalMonologue)
+            .expect("italic thought detected as InternalMonologue");
+        assert_eq!(mono.speaker_id, "marcus");
+        assert!(!mono.fr_text.contains('<'));
+
+        // 2. Parenthetical action `(Aldric secoua tristement la tête.)` -> Narration, retroactively
+        //    and forward binds `Elle n’est pas ici.` and `Ça, on peut dire que…` to Aldric!
+        let paren_narr = dag
+            .nodes
+            .iter()
+            .find(|n| n.fr_text.contains("secoua tristement"))
+            .expect("parenthetical action present");
+        assert_eq!(paren_narr.segment_kind, SegmentKind::Narration);
+        assert_eq!(paren_narr.speaker_id, "narrator");
+
+        let aldric_before = dag
+            .nodes
+            .iter()
+            .find(|n| n.fr_text.contains("Elle n’est pas ici"))
+            .expect("dialogue before parenthetical");
+        assert_eq!(aldric_before.segment_kind, SegmentKind::Dialogue);
+        assert_eq!(aldric_before.speaker_id, "aldric");
+
+        let aldric_after = dag
+            .nodes
+            .iter()
+            .find(|n| n.fr_text.contains("on peut dire"))
+            .expect("dialogue after parenthetical");
+        assert_eq!(aldric_after.segment_kind, SegmentKind::Dialogue);
+        assert_eq!(aldric_after.speaker_id, "aldric");
+
+        // 3. Consecutive `—` dialogue paragraph with `cria-t-il` right after Aldric must alternate!
+        let lachez = dag
+            .nodes
+            .iter()
+            .find(|n| n.fr_text.contains("Lâchez-moi"))
+            .expect("Lâchez-moi node");
+        assert_eq!(lachez.segment_kind, SegmentKind::Dialogue);
+        assert_ne!(
+            lachez.speaker_id, "aldric",
+            "consecutive dialogue turn with `cria-t-il` must not repeat Aldric"
         );
     }
 }

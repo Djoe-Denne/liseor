@@ -1253,6 +1253,14 @@ pub struct MinedCharacterEvidence {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub arc_shift_sentences: Vec<String>,
     pub sample_dialogue_lines: Vec<String>,
+    #[serde(default)]
+    pub female_votes: usize,
+    #[serde(default)]
+    pub male_votes: usize,
+    #[serde(default)]
+    pub elderly_votes: usize,
+    #[serde(default)]
+    pub young_votes: usize,
 }
 
 /// Resolved per-node vocal direction combining Layers 1 + 2 + active Layer 3 + Layer 4.
@@ -1742,6 +1750,66 @@ pub fn mine_book_character_evidence(
         "broken",
     ];
 
+    const ELDERLY_PERSON_PATTERNS: &[&str] = &[
+        "vieillard",
+        "vieil homme",
+        "vieille femme",
+        "vieux mage",
+        "vieux soldat",
+        "vieux guerrier",
+        "vieux maître",
+        "vieux père",
+        "vieille mère",
+        "vieux compagnon",
+        "vieux bâtard",
+        "âgé",
+        "âgée",
+        "cheveux blancs",
+        "cheveux gris",
+        "barbe blanche",
+        "barbe grise",
+        "old man",
+        "old woman",
+        "elderly",
+    ];
+    const YOUNG_PERSON_PATTERNS: &[&str] = &[
+        "jeune homme",
+        "jeune femme",
+        "jeune fille",
+        "jeune officier",
+        "jeune noble",
+        "jeune soldat",
+        "adolescent",
+        "gamin",
+        "gamine",
+        "garçon",
+        "enfant",
+        "young man",
+        "young woman",
+        "boy",
+        "girl",
+    ];
+    const FEMALE_PERSON_CUES: &[&str] = &[
+        "femme",
+        "fille",
+        "dame",
+        "madame",
+        "mademoiselle",
+        "reine",
+        "princesse",
+        "guerrière",
+        "sœur",
+        "mère",
+        "épouse",
+        "veuve",
+        "garce",
+        "maîtresse",
+    ];
+    const MALE_PERSON_CUES: &[&str] = &[
+        "homme", "garçon", "seigneur", "monsieur", "roi", "prince", "guerrier", "frère", "père",
+        "mari", "bâtard",
+    ];
+
     let mut out: Vec<MinedCharacterEvidence> = roster
         .iter()
         .map(|(id, name, aliases)| MinedCharacterEvidence {
@@ -1757,6 +1825,10 @@ pub fn mine_book_character_evidence(
             role_or_age_sentences: Vec::new(),
             arc_shift_sentences: Vec::new(),
             sample_dialogue_lines: Vec::new(),
+            female_votes: 0,
+            male_votes: 0,
+            elderly_votes: 0,
+            young_votes: 0,
         })
         .collect();
 
@@ -1768,8 +1840,9 @@ pub fn mine_book_character_evidence(
         let mut last_active_char: Option<(usize, usize)> = None; // (roster_idx, line_idx)
         let mut prev_line_snippet = String::new();
 
-        for (line_idx, raw_line) in chap.lines().enumerate() {
-            let trimmed = raw_line.trim();
+        for (line_idx, raw_line_in) in chap.lines().enumerate() {
+            let cleaned_line = crate::parser::strip_italic_tags(raw_line_in);
+            let trimmed = cleaned_line.trim();
             if trimmed.is_empty() {
                 continue;
             }
@@ -1794,12 +1867,17 @@ pub fn mine_book_character_evidence(
                 }
 
                 // Pronoun-continuation fallback: if NO alias is named in this sentence, check
-                // whether it contains an explicit voice/speech defect cue within 2 lines of the
-                // last uniquely mentioned character.
+                // (a) explicit voice/speech defect cues within 2 lines, and
+                // (b) subject pronoun (`Elle ...` / `Il ...` / `-elle` / `-il`) on the very next
+                //     sentence/line after a solo-mentioned character for clean gender voting!
                 let is_voice_cue = VOICE_CUE_PATTERNS.iter().any(|p| s_low.contains(p));
-                if matched_indices.is_empty() && is_voice_cue {
+                if matched_indices.is_empty() {
                     if let Some((active_idx, active_line)) = last_active_char {
-                        if line_idx.saturating_sub(active_line) <= 2 {
+                        if line_idx.saturating_sub(active_line) <= 1 {
+                            let ev = &mut out[active_idx];
+                            tally_pronoun_gender_votes(&s_low, ev, true);
+                        }
+                        if is_voice_cue && line_idx.saturating_sub(active_line) <= 2 {
                             let ev = &mut out[active_idx];
                             if ev.voice_cue_sentences.len() < max_snippets_per_bucket {
                                 let ctx = if s_pos > 0 {
@@ -1816,7 +1894,43 @@ pub fn mine_book_character_evidence(
                 }
 
                 if matched_indices.len() == 1 {
-                    last_active_char = Some((matched_indices[0], line_idx));
+                    let solo_idx = matched_indices[0];
+                    last_active_char = Some((solo_idx, line_idx));
+
+                    // Character-scoped gender & person-referential age votes (only when uniquely
+                    // mentioned in the sentence so co-occurring characters never cross-contaminate).
+                    // Only inspect pronouns appearing AFTER the character mention (e.g. `Lyra ...
+                    // devant elle`, `— ... dit Lyra ... -elle`) so `"Il fixa Lyra"` does not cast
+                    // a false male vote onto `Lyra`!
+                    let ev = &mut out[solo_idx];
+                    let after_mention = roster[solo_idx]
+                        .2
+                        .iter()
+                        .filter_map(|a| {
+                            let al = a.to_lowercase();
+                            s_low.find(&al).map(|pos| &s_low[pos + al.len()..])
+                        })
+                        .next()
+                        .unwrap_or(&s_low);
+                    tally_pronoun_gender_votes(after_mention, ev, false);
+                    if FEMALE_PERSON_CUES
+                        .iter()
+                        .any(|c| contains_whole_phrase(&s_low, c))
+                    {
+                        ev.female_votes += 2;
+                    }
+                    if MALE_PERSON_CUES
+                        .iter()
+                        .any(|c| contains_whole_phrase(&s_low, c))
+                    {
+                        ev.male_votes += 1;
+                    }
+                    if ELDERLY_PERSON_PATTERNS.iter().any(|p| s_low.contains(p)) {
+                        ev.elderly_votes += 1;
+                    }
+                    if YOUNG_PERSON_PATTERNS.iter().any(|p| s_low.contains(p)) {
+                        ev.young_votes += 1;
+                    }
                 }
 
                 for idx in matched_indices {
@@ -1873,6 +1987,89 @@ pub fn mine_book_character_evidence(
     }
 
     out
+}
+
+/// Tally personal pronoun gender votes on a clause while filtering out impersonal French dummy
+/// `il` constructions (`il y a`, `il faut`, `il fallait`, `il fait`, `il faisait`, `il semble`,
+/// `il s'agit`, `il n'y`, `il était temps`).
+fn tally_pronoun_gender_votes(
+    clause_low: &str,
+    ev: &mut MinedCharacterEvidence,
+    follow_up_sentence: bool,
+) {
+    let words: Vec<&str> = clause_low.split_whitespace().collect();
+    let mut fem_incise = false;
+    let mut masc_incise = false;
+    let mut fem_pron = false;
+    let mut masc_pron = false;
+
+    for (i, w) in words.iter().enumerate() {
+        let cw = w.trim_matches(|c: char| !c.is_alphabetic() && c != '-' && c != '\'' && c != '’');
+        if cw.ends_with("-elle") {
+            fem_incise = true;
+        } else if cw.ends_with("-il") {
+            masc_incise = true;
+        } else if cw == "elle" || cw == "she" {
+            // In a follow-up sentence, only count sentence-initial subject `Elle`/`She`
+            if !follow_up_sentence || i <= 2 {
+                fem_pron = true;
+            }
+        } else if cw == "il" || cw == "he" {
+            if follow_up_sentence && i > 2 {
+                continue;
+            }
+            let nxt = words
+                .get(i + 1)
+                .map(|t| t.trim_matches(|c: char| !c.is_alphabetic() && c != '\'' && c != '’'))
+                .unwrap_or("");
+            let is_impersonal_il = cw == "il"
+                && matches!(
+                    nxt,
+                    "y" | "faut"
+                        | "fallait"
+                        | "fallut"
+                        | "faudra"
+                        | "faudrait"
+                        | "fait"
+                        | "faisait"
+                        | "semble"
+                        | "semblait"
+                        | "paraît"
+                        | "paraissait"
+                        | "s'agit"
+                        | "s’agit"
+                        | "s'agissait"
+                        | "s’agissait"
+                        | "n'y"
+                        | "n’y"
+                        | "est"
+                        | "était"
+                        | "fut"
+                        | "reste"
+                        | "restait"
+                        | "vaut"
+                        | "valait"
+                        | "suffit"
+                        | "suffisait"
+                );
+            if !is_impersonal_il {
+                masc_pron = true;
+            }
+        }
+    }
+
+    if fem_incise {
+        ev.female_votes += 3;
+    }
+    if masc_incise {
+        ev.male_votes += 3;
+    }
+    if fem_pron {
+        ev.female_votes += 1;
+    }
+    if masc_pron {
+        ev.male_votes += 1;
+    }
 }
 
 fn contains_whole_phrase(haystack: &str, needle: &str) -> bool {
@@ -1959,6 +2156,17 @@ pub fn discover_book_roster_deterministic(
         "couin",
         "halet",
         "rétorqu",
+        "ripost",
+        "tonna",
+        "persifl",
+        "susurr",
+        "chantonn",
+        "renchéri",
+        "héla",
+        "vocifér",
+        "bougonn",
+        "ronchonn",
+        "glapi",
         "braill",
         "grond",
         "lâcha",
@@ -2104,6 +2312,23 @@ pub fn discover_book_roster_deterministic(
         "jamais",
         "toujours",
         "encore",
+        "qui",
+        "que",
+        "quoi",
+        "dont",
+        "où",
+        "quel",
+        "quelle",
+        "quels",
+        "quelles",
+        "aucun",
+        "aucune",
+        "autre",
+        "autres",
+        "votre",
+        "notre",
+        "leur",
+        "leurs",
     ];
 
     let mut named_mentions: HashMap<String, (String, usize, usize)> = HashMap::new();
@@ -2121,8 +2346,9 @@ pub fn discover_book_roster_deterministic(
             }
         }
 
-        for raw_line in chap.lines() {
-            let trimmed = raw_line.trim();
+        for raw_line_in in chap.lines() {
+            let cleaned_line = crate::parser::strip_italic_tags(raw_line_in);
+            let trimmed = cleaned_line.trim();
             if trimmed.is_empty() {
                 continue;
             }
@@ -2166,7 +2392,7 @@ pub fn discover_book_roster_deterministic(
     named_sorted.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
 
     let mut roster: Vec<(String, String, Vec<String>)> = Vec::new();
-    for (key, disp, _, _) in named_sorted.into_iter().take(18) {
+    for (key, disp, _, _) in named_sorted.into_iter().take(28) {
         let mut aliases = vec![disp.clone()];
         if let Some(last_tok) = disp.split_whitespace().last() {
             if last_tok.len() >= 4 && !aliases.iter().any(|a| a.eq_ignore_ascii_case(last_tok)) {
@@ -2175,6 +2401,12 @@ pub fn discover_book_roster_deterministic(
         }
         roster.push((key, disp, aliases));
     }
+
+    // Automatically merge multi-part proper names (`First Last` or `First dan/de/von Last`
+    // appearing >= 2 times across the book, e.g. `Valen dan Corvis`, `Aldric Main-de-Fer`)
+    // into a single canonical character entry with all name parts preserved as aliases.
+    merge_compound_name_aliases(chapters, &mut roster);
+    roster.truncate(18);
 
     // Automatically link nominal titles/epithets to proper-noun characters via generic EN/FR
     // syntactic apposition (`<Name>, le <role>`, `le <role> <Name>`, `<Name> le <role>`),
@@ -2191,9 +2423,27 @@ pub fn discover_book_roster_deterministic(
                 if !aliases.iter().any(|a| a.eq_ignore_ascii_case(role)) {
                     aliases.push(role.clone());
                 }
-                // Also record bare head noun (`Le thane` -> `thane`) when length >= 4
+                // Also record bare head noun (`Le thane` -> `thane`) when length >= 4 and NOT a
+                // generic adjective/ordinal/common word (`premier`, `petit`, `homme`, `femme`, `maître`)
                 if let Some(head) = role.split_whitespace().last() {
+                    let h_low = head.to_lowercase();
+                    let generic_head = matches!(
+                        h_low.as_str(),
+                        "premier"
+                            | "première"
+                            | "second"
+                            | "dernier"
+                            | "petit"
+                            | "grand"
+                            | "vieux"
+                            | "jeune"
+                            | "homme"
+                            | "femme"
+                            | "autre"
+                            | "maître"
+                    );
                     if head.chars().count() >= 4
+                        && !generic_head
                         && !aliases.iter().any(|a| a.eq_ignore_ascii_case(head))
                     {
                         aliases.push(head.to_string());
@@ -2260,8 +2510,33 @@ fn mine_apposition_aliases_filtered(
                 .map(move |a| (a.to_lowercase(), cid.clone()))
         })
         .collect();
-    let role_allowed =
-        |slug: &str| -> bool { allowed_role_slugs.is_none_or(|set| set.contains(slug)) };
+    let all_char_slugs: HashSet<String> = named_roster
+        .iter()
+        .flat_map(|(cid, _, aliases)| {
+            std::iter::once(cid.clone()).chain(aliases.iter().map(|a| fold_diacritics_slug(a)))
+        })
+        .collect();
+    let role_allowed = |slug: &str, role_disp: &str, owner_cid: &str| -> bool {
+        if !allowed_role_slugs.is_none_or(|set| set.contains(slug)) {
+            return false;
+        }
+        // Reject cross-character leaks like `Le général morvan` attaching onto another character
+        for tok in role_disp.split_whitespace() {
+            let ts = fold_diacritics_slug(tok);
+            if ts.len() >= 4 && ts != owner_cid && all_char_slugs.contains(&ts) {
+                return false;
+            }
+        }
+        true
+    };
+    let is_definite_apposition_det = |w: &str| -> bool {
+        let low = w
+            .trim_matches(|c: char| !c.is_alphabetic() && c != '\'' && c != '’')
+            .to_lowercase();
+        matches!(low.as_str(), "le" | "la" | "the")
+            || low.starts_with("l'")
+            || low.starts_with("l’")
+    };
 
     for chap in chapters {
         for line in chap.lines() {
@@ -2275,13 +2550,14 @@ fn mine_apposition_aliases_filtered(
                     continue;
                 };
 
-                // Pattern 1: `<Name>,? (le|la|l'|the) [adj]? <role>`
-                if i + 1 < words.len() {
+                // Pattern 1: `<Name>,? (le|la|l'|the) [adj]? <role>` — strictly definite articles
+                // (never possessive `son maître` / `sa mère`, which refers to ANOTHER person!).
+                if i + 1 < words.len() && is_definite_apposition_det(words[i + 1]) {
                     if let Some((role, _)) =
                         crate::parser::extract_fr_nominal_subject(&words[i + 1..])
                     {
                         let slug = fold_diacritics_slug(&role);
-                        if role_allowed(&slug) {
+                        if role_allowed(&slug, &role, cid) {
                             let entry = votes
                                 .entry(cid.clone())
                                 .or_default()
@@ -2293,7 +2569,7 @@ fn mine_apposition_aliases_filtered(
                         crate::parser::extract_en_nominal_subject(&words[i + 1..])
                     {
                         let slug = fold_diacritics_slug(&role);
-                        if role_allowed(&slug) {
+                        if role_allowed(&slug, &role, cid) {
                             let entry = votes
                                 .entry(cid.clone())
                                 .or_default()
@@ -2306,12 +2582,12 @@ fn mine_apposition_aliases_filtered(
 
                 // Pattern 2: `(le|la|l'|the) [adj]? <role> <Name>` (look 2..=3 words back)
                 for back in [2usize, 3usize] {
-                    if i >= back {
+                    if i >= back && is_definite_apposition_det(words[i - back]) {
                         let slice = &words[i - back..i];
                         if let Some((role, _)) = crate::parser::extract_fr_nominal_subject(slice) {
                             if role.split_whitespace().count() >= back.saturating_sub(1) {
                                 let slug = fold_diacritics_slug(&role);
-                                if role_allowed(&slug) {
+                                if role_allowed(&slug, &role, cid) {
                                     let entry = votes
                                         .entry(cid.clone())
                                         .or_default()
@@ -2325,7 +2601,7 @@ fn mine_apposition_aliases_filtered(
                         {
                             if role.split_whitespace().count() >= back.saturating_sub(1) {
                                 let slug = fold_diacritics_slug(&role);
-                                if role_allowed(&slug) {
+                                if role_allowed(&slug, &role, cid) {
                                     let entry = votes
                                         .entry(cid.clone())
                                         .or_default()
@@ -2342,10 +2618,13 @@ fn mine_apposition_aliases_filtered(
         }
     }
 
-    // Assign each role slug only to the single character with the highest vote count
+    // Assign each role slug only to the single character with the highest vote count (>= 2)
     let mut role_owner: HashMap<String, (String, String, usize)> = HashMap::new();
     for (cid, map) in votes {
         for (slug, (disp, cnt)) in map {
+            if cnt < 2 {
+                continue;
+            }
             let replace = match role_owner.get(&slug) {
                 None => true,
                 Some((_, _, prev_cnt)) => cnt > *prev_cnt,
@@ -2366,6 +2645,119 @@ fn mine_apposition_aliases_filtered(
     out
 }
 
+/// Merge distinct proper-noun entries (`First`, `Last`) when they co-occur directly adjacent as a
+/// compound name (`First Last` or `First <particle> Last`) at least twice across the novel.
+fn merge_compound_name_aliases(chapters: &[&str], roster: &mut Vec<(String, String, Vec<String>)>) {
+    if roster.len() < 2 {
+        return;
+    }
+    const PARTICLES: &[&str] = &[
+        "dan", "de", "du", "des", "la", "le", "von", "van", "al", "ben",
+    ];
+    let slug_to_idx: HashMap<String, usize> = roster
+        .iter()
+        .enumerate()
+        .map(|(i, (cid, _, _))| (cid.clone(), i))
+        .collect();
+
+    let mut pair_counts: HashMap<(usize, usize), (usize, String)> = HashMap::new();
+    for chap in chapters {
+        for raw_line in chap.lines() {
+            let cleaned = crate::parser::strip_italic_tags(raw_line);
+            let words: Vec<&str> = cleaned.split_whitespace().collect();
+            for i in 0..words.len() {
+                let w1 = words[i].trim_matches(|c: char| !c.is_alphabetic() && c != '-');
+                if !w1.chars().next().is_some_and(char::is_uppercase)
+                    || words[i].ends_with([',', '.', ';', ':', '!', '?'])
+                {
+                    continue;
+                }
+                let s1 = fold_diacritics_slug(w1);
+                let Some(&idx1) = slug_to_idx.get(&s1) else {
+                    continue;
+                };
+                // Check direct bigram `A B` or particle trigram `A <particle> B`
+                let next_candidates: [(usize, Option<&str>); 2] =
+                    [(i + 1, None), (i + 2, words.get(i + 1).copied())];
+                for (j, mid_opt) in next_candidates {
+                    let Some(&raw2) = words.get(j) else {
+                        continue;
+                    };
+                    if let Some(mid) = mid_opt {
+                        let mid_low = mid
+                            .trim_matches(|c: char| !c.is_alphabetic())
+                            .to_ascii_lowercase();
+                        if !PARTICLES.contains(&mid_low.as_str()) {
+                            continue;
+                        }
+                    }
+                    let w2 = raw2.trim_matches(|c: char| !c.is_alphabetic() && c != '-');
+                    if !w2.chars().next().is_some_and(char::is_uppercase) {
+                        continue;
+                    }
+                    let s2 = fold_diacritics_slug(w2);
+                    let Some(&idx2) = slug_to_idx.get(&s2) else {
+                        continue;
+                    };
+                    if idx1 == idx2 {
+                        continue;
+                    }
+                    // Lower index in `roster` has higher mention count (canonical target)
+                    let (keep, drop) = if idx1 < idx2 {
+                        (idx1, idx2)
+                    } else {
+                        (idx2, idx1)
+                    };
+                    let full_form = match mid_opt {
+                        Some(m) => format!("{w1} {m} {w2}"),
+                        None => format!("{w1} {w2}"),
+                    };
+                    let entry = pair_counts
+                        .entry((keep, drop))
+                        .or_insert_with(|| (0, full_form));
+                    entry.0 += 1;
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut merges: Vec<(usize, usize, String)> = pair_counts
+        .into_iter()
+        .filter(|(_, (cnt, _))| *cnt >= 2)
+        .map(|((keep, drop), (_, full))| (keep, drop, full))
+        .collect();
+    merges.sort_by_key(|&(keep, drop, _)| (keep, drop));
+
+    let mut dropped: HashSet<usize> = HashSet::new();
+    for (keep, drop, full_form) in merges {
+        if dropped.contains(&keep) || dropped.contains(&drop) {
+            continue;
+        }
+        let drop_aliases = roster[drop].2.clone();
+        let drop_name = roster[drop].1.clone();
+        let keep_aliases = &mut roster[keep].2;
+        for a in std::iter::once(drop_name)
+            .chain(drop_aliases)
+            .chain(std::iter::once(full_form))
+        {
+            if !keep_aliases.iter().any(|k| k.eq_ignore_ascii_case(&a)) {
+                keep_aliases.push(a);
+            }
+        }
+        dropped.insert(drop);
+    }
+
+    if !dropped.is_empty() {
+        let mut idx = 0usize;
+        roster.retain(|_| {
+            let keep = !dropped.contains(&idx);
+            idx += 1;
+            keep
+        });
+    }
+}
+
 /// Pure-Rust zero-LLM fallback builder turning mined evidence into baseline 4-layer
 /// [`CharacterSheet`] entries when running completely offline (`--no-llm`).
 pub fn build_deterministic_character_sheets(
@@ -2384,21 +2776,47 @@ pub fn build_deterministic_character_sheets(
             .to_lowercase();
         let name_low = ev.canonical_name.to_lowercase();
 
-        let gender = if name_low.contains("femme")
+        let explicit_fem_name = name_low.contains("femme")
             || name_low.contains("mme")
             || name_low.contains("madame")
             || name_low.contains("mlle")
-            || combined_low.contains("dit-elle")
-            || combined_low.contains("fit-elle")
-        {
+            || name_low.contains("dame")
+            || name_low.contains("fille")
+            || name_low.contains("reine")
+            || name_low.contains("princesse")
+            || name_low.contains("sœur")
+            || name_low.contains("mère")
+            || name_low.starts_with("la ");
+
+        let is_female = explicit_fem_name
+            || ev.female_votes > ev.male_votes
+            || (ev.male_votes == 0
+                && combined_low.contains("-elle")
+                && !combined_low.contains("-il"));
+        let gender = if is_female {
             CharacterGender::Female
         } else {
             CharacterGender::Male
         };
 
-        let age_band = if combined_low.contains("vieil") || combined_low.contains("vieux") {
+        let age_band = if ev.elderly_votes > 0 || ev.young_votes > 0 {
+            let min_hits = if ev.total_mentions <= 5 { 1 } else { 2 };
+            if ev.elderly_votes >= min_hits && ev.elderly_votes > ev.young_votes {
+                AgeBand::Elderly
+            } else if ev.young_votes >= min_hits && ev.young_votes >= ev.elderly_votes {
+                AgeBand::YoungAdult
+            } else {
+                AgeBand::Adult
+            }
+        } else if combined_low.contains("vieillard")
+            || combined_low.contains("vieil homme")
+            || combined_low.contains("vieille femme")
+        {
             AgeBand::Elderly
-        } else if combined_low.contains("jeune") || combined_low.contains("gamin") {
+        } else if combined_low.contains("jeune homme")
+            || combined_low.contains("jeune femme")
+            || combined_low.contains("gamin")
+        {
             AgeBand::YoungAdult
         } else {
             AgeBand::Adult
@@ -2776,5 +3194,67 @@ Aldric reprit sa marche.";
             .expect("directed edge mined");
         assert_eq!(edge.kind, RelationKind::Contempt);
         assert!(edge.intensity >= 0.65);
+    }
+
+    #[test]
+    fn merges_compound_names_detects_female_votes_and_rejects_narration_noise() {
+        let ch = "\
+Valen dan Corvis observa la cour en silence. Ses yeux firent la navette entre les deux grilles.\n\
+Valen dan Corvis fronça les sourcils et fit un signe. Qui aurait pu prévoir cela ?\n\
+— Silence ! riposta Corvis.\n\
+— Jamais ! hurla Lyra.\n\
+Lyra était une jeune femme farouche. Elle serra les dents.\n\
+— Tu mens ! grommela-t-elle en reculant.\n\
+— De vieux comptes à régler, grogna Valen en crachant au sol.\n\
+— Exactement, dit-elle avec froideur.\n\
+Lyra fit la moue puis reprit sa marche.";
+        let roster = discover_book_roster_deterministic(&[ch], 2);
+        let ids: Vec<&str> = roster.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert!(
+            !ids.contains(&"qui")
+                && !ids.contains(&"le_signe")
+                && !ids.contains(&"la_moue")
+                && !ids.contains(&"la_navette_entre"),
+            "narration noise must not pollute roster: {ids:?}"
+        );
+        let valen = roster
+            .iter()
+            .find(|(id, _, _)| id == "valen" || id == "corvis")
+            .expect("Valen/Corvis discovered");
+        assert!(
+            valen.2.iter().any(|a| a.eq_ignore_ascii_case("Corvis"))
+                && valen.2.iter().any(|a| a.eq_ignore_ascii_case("Valen")),
+            "compound name `Valen dan Corvis` must merge into one character with both aliases: {:?}",
+            valen.2
+        );
+        assert_eq!(
+            roster
+                .iter()
+                .filter(|(id, _, _)| id == "valen" || id == "corvis")
+                .count(),
+            1,
+            "Valen and Corvis must not stay duplicated: {roster:?}"
+        );
+
+        let mined = mine_book_character_evidence(&[ch], &roster, 5);
+        let sheets = build_deterministic_character_sheets(&mined);
+        let lyra = sheets
+            .iter()
+            .find(|s| s.character_id == "lyra")
+            .expect("Lyra sheet");
+        assert_eq!(
+            lyra.anatomy.gender,
+            CharacterGender::Female,
+            "female character with `-elle` / `femme` cues must be Female"
+        );
+        let valen_sheet = sheets
+            .iter()
+            .find(|s| s.character_id == valen.0)
+            .expect("Valen sheet");
+        assert_ne!(
+            valen_sheet.anatomy.age_band,
+            AgeBand::Elderly,
+            "idiom `de vieux comptes` must not mark an adult as Elderly"
+        );
     }
 }

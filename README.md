@@ -70,6 +70,7 @@ See [`examples/audio_samples/README.md`](examples/audio_samples/README.md) for t
 | `examples/wotw_ch02/` | Committed Public Domain *The War of the Worlds* Chapter 2 fixtures (`ch02_en.txt`, `ch02_fr.txt`, `ch02_aligned.json`, `cast_vocal_sheets.json`, precomputed dry-run checkpoints) |
 | `examples/audio_samples/` | Matched A/B audio comparison samples of the same Chapter 2 excerpt (`N51..N67`): Local `Qwen3-TTS` vs Cloud `Gemini TTS` |
 | `scripts/` | One-shot Chapter 2 bootstrapper (`run_wotw_ch02_oneshot.py`) + optional offline Python research/training/QA tools (`train_micropause_ml.py`, `compare_micro_prosody.py`, `pronunciation_qc.py`, `praat_psola_output_rhythm.py`, `eval_oracle.py`, `eval_segments.py`, paused LoRA scripts) |
+| `research/` | 48 kHz expressive French audiobook TTS training pipelines (`liseor_voxcpm2`: multi-turn interleaved KV-cache LoRA on `VoxCPM 2` `AudioVAE v2` with open-vocabulary French semantic DAG tags; `liseor_cfm`: forced-alignment shard builder & APG/CFG-Zero\* Flow Matching baseline — see [`research/README.md`](research/README.md)) |
 | `docs/ARCHITECTURE.md` | Detailed technical architecture, signal flow, data schemas, and algorithmic invariants |
 | `docs/USER_GUIDE.md` | Installation, model acquisition, step-by-step usage, flags, and troubleshooting |
 
