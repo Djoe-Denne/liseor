@@ -42,8 +42,8 @@ struct FrToken {
 /// into `espace` while preserving sequential word positions).
 pub fn tokenize_french_words(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for raw in text.split_whitespace() {
-        let trimmed = raw.trim_matches(|c: char| !c.is_alphabetic());
+    for chunk in text.split(|c: char| c.is_whitespace() || matches!(c, '—' | '–' | '/')) {
+        let trimmed = chunk.trim_matches(|c: char| !c.is_alphabetic());
         if trimmed.is_empty() {
             continue;
         }
@@ -390,5 +390,15 @@ mod tests {
         let proj = project_word_emphases(fr, &emphs, None);
         assert_eq!(proj.len(), 1);
         assert_eq!(proj[0].fr_word, "espace");
+    }
+
+    #[test]
+    fn splits_em_dash_and_slash_compound_tokens_for_word_emphasis_projection() {
+        // MED-09: `ombre—vaste/lumière` must split cleanly into individual words!
+        let fr = "Une ombre—vaste/lumière s’étendait devant eux.";
+        let emphs = vec![mk_emph("VAST", 0.35, 1.80)];
+        let proj = project_word_emphases(fr, &emphs, None);
+        assert_eq!(proj.len(), 1);
+        assert_eq!(proj[0].fr_word, "vaste");
     }
 }

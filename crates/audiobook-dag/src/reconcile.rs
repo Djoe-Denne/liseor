@@ -6,7 +6,7 @@
 //! ready for `audiobook-tts`, flagging ONLY genuinely ambiguous or conflicting nodes for
 //! optional Layer-C LLM review.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use audiobook_prosody::{
     AcousticEnergyHint, AcousticPacingHint, ProsodicSpanSummary, SerEmotionLabel, SerEmotionScores,
@@ -98,7 +98,7 @@ pub fn infer_scene_narratology(dag: &mut ChapterDag) {
         let para_set: HashSet<usize> = scene.paragraph_ids.iter().copied().collect();
         let mut first_person_hits = 0usize;
         let mut past_tense_hits = 0usize;
-        let mut char_dialogue_counts: HashMap<String, usize> = HashMap::new();
+        let mut char_dialogue_counts: BTreeMap<&str, usize> = BTreeMap::new();
 
         for n in &dag.nodes {
             if !para_set.is_empty() && !para_set.contains(&n.paragraph_id) {
@@ -126,16 +126,17 @@ pub fn infer_scene_narratology(dag: &mut ChapterDag) {
                 && n.speaker_id != "unknown"
             {
                 *char_dialogue_counts
-                    .entry(n.speaker_id.clone())
+                    .entry(n.speaker_id.as_str())
                     .or_insert(0) += 1;
             }
         }
 
         if scene.focal_character_id.is_none() {
+            // Deterministic tie-break: highest dialogue count, then lexicographically smallest ID (MED-08)
             scene.focal_character_id = char_dialogue_counts
                 .into_iter()
-                .max_by_key(|(_, c)| *c)
-                .map(|(id, _)| id);
+                .max_by(|(id_a, c_a), (id_b, c_b)| c_a.cmp(c_b).then_with(|| id_b.cmp(id_a)))
+                .map(|(id, _)| id.to_string());
         }
 
         if scene.perspective == NarrativePerspective::OmniscientThird {
@@ -153,6 +154,32 @@ pub fn infer_scene_narratology(dag: &mut ChapterDag) {
             }
         }
     }
+}
+
+fn contains_whole_word(haystack: &str, word: &str) -> bool {
+    if word.is_empty() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(word) {
+        let abs = start + rel;
+        let end = abs + word.len();
+        let left_ok = abs == 0
+            || !haystack[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphabetic);
+        let right_ok = end == haystack.len()
+            || !haystack[end..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphabetic);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = end;
+    }
+    false
 }
 
 pub(crate) fn has_exertion_cue(fr_text: &str, en_text: &str) -> bool {
@@ -173,7 +200,6 @@ pub(crate) fn has_exertion_cue(fr_text: &str, en_text: &str) -> bool {
     ];
     const EN_EXERT: &[&str] = &[
         "running",
-        "ran ",
         "wildly",
         "breathless",
         "panting",
@@ -182,7 +208,9 @@ pub(crate) fn has_exertion_cue(fr_text: &str, en_text: &str) -> bool {
         "fleeing",
         "trembl",
     ];
-    FR_EXERT.iter().any(|k| fr.contains(k)) || EN_EXERT.iter().any(|k| en.contains(k))
+    FR_EXERT.iter().any(|k| fr.contains(k))
+        || EN_EXERT.iter().any(|k| en.contains(k))
+        || contains_whole_word(&en, "ran")
 }
 
 pub(crate) fn has_calming_cue(fr_text: &str, en_text: &str) -> bool {
@@ -815,7 +843,13 @@ fn infer_text_emotion(
         "fou",
     ]
     .iter()
-    .filter(|&&kw| combined.contains(kw))
+    .filter(|&&kw| {
+        if matches!(kw, "fou" | "mort" | "dead" | "fuir" | "flee") {
+            contains_whole_word(&combined, kw)
+        } else {
+            combined.contains(kw)
+        }
+    })
     .count();
 
     if fear_hits >= 2 || (fear_hits >= 1 && (has_exclam || kind == SegmentKind::Dialogue)) {
@@ -1365,5 +1399,25 @@ mod tests {
             Some(&p_sad),
         );
         assert_eq!(d_sad.emotion, EmotionBucket::Sad);
+    }
+
+    #[test]
+    fn whole_word_fear_cues_do_not_match_foule_or_mortier() {
+        // HIGH-12: `foule` / `fouettait` / `mortier` must not match `fou` / `mort`!
+        let (d, _) = reconcile_node(
+            "La foule avançait sur le mortier pendant que le vent fouettait la bannière.",
+            "The crowd marched past the mortar while the wind lashed the banner.",
+            SegmentKind::Narration,
+            None,
+            AttributionSource::NarratorDefault,
+            0.99,
+            None,
+        );
+        assert_eq!(
+            d.emotion,
+            EmotionBucket::Neutral,
+            "foule/mortier/fouettait must not trigger Fear/Tense, got {:?}",
+            d.emotion
+        );
     }
 }

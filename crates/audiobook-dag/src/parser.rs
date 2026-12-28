@@ -682,19 +682,57 @@ fn is_literary_parenthetical_stage_direction(inner: &str) -> bool {
     first_alpha
 }
 
-/// Split a unit containing an embedded `<i>...</i>` thought clause (`>= 3` words, or `>= 2` inside
-/// parentheses) OR an embedded literary parenthetical stage direction `(Uppercase... >= 3 words)`
-/// into ordered pieces `(slice, kind_hint)` where `kind_hint` is `Some(InternalMonologue)` for
-/// italic asides, `Some(Narration)` for parenthetical stage directions, and `None` for normal text.
+fn push_normal_piece(pieces: &mut Vec<(String, Option<SegmentKind>)>, slice: &str) {
+    if slice.is_empty() {
+        return;
+    }
+    if let Some((last_txt, None)) = pieces.last_mut() {
+        last_txt.push_str(slice);
+    } else {
+        pieces.push((slice.to_string(), None));
+    }
+}
+
+fn find_matching_close_paren(s: &str, open_abs: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (rel, ch) in s[open_abs..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open_abs + rel + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Split a unit containing an embedded `<i>...</i>` / `<em>...</em>` thought clause (`>= 3` words,
+/// or `>= 2` inside parentheses) OR an embedded literary parenthetical stage direction
+/// `(Uppercase... >= 3 words)` into ordered pieces `(slice, kind_hint)`.
 fn split_embedded_italics_and_parens(s: &str) -> Option<Vec<(String, Option<SegmentKind>)>> {
+    if !s.as_bytes().contains(&b'<') && !s.as_bytes().contains(&b'(') {
+        return None;
+    }
     let mut pieces: Vec<(String, Option<SegmentKind>)> = Vec::new();
     let mut cursor = 0usize;
     let mut found_special = false;
+    let lower_ascii = s.to_ascii_lowercase();
 
     while cursor < s.len() {
-        let rest = &s[cursor..];
-        let next_it = rest.find("<i>").or_else(|| rest.find("<em>"));
-        let next_paren = rest.find('(');
+        let rest_low = &lower_ascii[cursor..];
+        let next_i = rest_low.find("<i>");
+        let next_em = rest_low.find("<em>");
+        let next_it = match (next_i, next_em) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let next_paren = rest_low.find('(');
 
         let next_pos = match (next_it, next_paren) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -704,24 +742,21 @@ fn split_embedded_italics_and_parens(s: &str) -> Option<Vec<(String, Option<Segm
         };
 
         let Some(rel) = next_pos else {
-            let tail = rest.trim();
-            if !tail.is_empty() {
-                pieces.push((tail.to_string(), None));
-            }
+            push_normal_piece(&mut pieces, &s[cursor..]);
             break;
         };
 
         let abs = cursor + rel;
-        if rest[rel..].starts_with("<i>") || rest[rel..].starts_with("<em>") {
-            let (open_tag, close_tag) = if rest[rel..].starts_with("<i>") {
-                ("<i>", "</i>")
+        if rest_low[rel..].starts_with("<i>") || rest_low[rel..].starts_with("<em>") {
+            let (open_len, close_tag) = if rest_low[rel..].starts_with("<i>") {
+                (3usize, "</i>")
             } else {
-                ("<em>", "</em>")
+                (4usize, "</em>")
             };
-            let after_open = abs + open_tag.len();
-            if let Some(close_rel) = s[after_open..].find(close_tag) {
+            let after_open = abs + open_len;
+            if let Some(close_rel) = lower_ascii[after_open..].find(close_tag) {
                 let inner_raw = s[after_open..after_open + close_rel].trim();
-                let close_end = after_open + close_rel + close_tag.len();
+                let mut close_end = after_open + close_rel + close_tag.len();
                 let (inner_unwrapped, was_paren) = match unwrap_outer_parens(inner_raw) {
                     Some(u) => (u, true),
                     None => (inner_raw, false),
@@ -729,40 +764,48 @@ fn split_embedded_italics_and_parens(s: &str) -> Option<Vec<(String, Option<Segm
                 let wc = inner_unwrapped.split_whitespace().count();
                 let is_monologue = (was_paren && wc >= 2) || wc >= 3;
                 if is_monologue {
-                    let before = s[cursor..abs].trim();
-                    if !before.is_empty() {
-                        pieces.push((before.to_string(), None));
+                    // Absorb consecutive trailing sentence punctuation immediately after `</i>`
+                    // (e.g. `<i>Thought</i>.`, `<i>Thought</i>...`, `<i>Thought ?</i>.`) without
+                    // spawning orphaned punctuation-only atoms (rust-perf-reviewer #2).
+                    let mut mono_txt = inner_unwrapped.to_string();
+                    let already_term = mono_txt.ends_with(['.', '!', '?', '…']);
+                    while close_end < s.len() {
+                        let Some(ch) = s[close_end..].chars().next() else {
+                            break;
+                        };
+                        if matches!(ch, '.' | '!' | '?' | '…') {
+                            if !already_term {
+                                mono_txt.push(ch);
+                            }
+                            close_end += ch.len_utf8();
+                        } else {
+                            break;
+                        }
                     }
-                    pieces.push((
-                        inner_unwrapped.to_string(),
-                        Some(SegmentKind::InternalMonologue),
-                    ));
+                    push_normal_piece(&mut pieces, &s[cursor..abs]);
+                    pieces.push((mono_txt, Some(SegmentKind::InternalMonologue)));
                     cursor = close_end;
                     found_special = true;
                     continue;
                 }
             }
-            // Short emphasis italic (1-2 words) -> keep inline in normal text
+            // Short emphasis italic (1-2 words) -> keep inline in normal text without splitting!
             let advance = after_open.min(s.len());
-            if let Some((last_txt, None)) = pieces.last_mut() {
-                last_txt.push_str(&s[cursor..advance]);
-            } else {
-                pieces.push((s[cursor..advance].to_string(), None));
-            }
+            push_normal_piece(&mut pieces, &s[cursor..advance]);
             cursor = advance;
             continue;
         }
 
-        // Parenthetical candidate starting at `abs`
-        if let Some(close_rel) = s[abs + 1..].find(')') {
-            let close_end = abs + 1 + close_rel + 1;
+        // Parenthetical candidate starting at `abs` (balanced depth)
+        if let Some(close_end) = find_matching_close_paren(s, abs) {
             let cand = &s[abs..close_end];
             if let Some(inner) = unwrap_outer_parens(cand) {
-                if !inner.contains("<i>") && is_literary_parenthetical_stage_direction(inner) {
-                    let before = s[cursor..abs].trim();
-                    if !before.is_empty() {
-                        pieces.push((before.to_string(), None));
-                    }
+                let inner_low = inner.to_ascii_lowercase();
+                if !inner_low.contains("<i>")
+                    && !inner_low.contains("<em>")
+                    && is_literary_parenthetical_stage_direction(inner)
+                {
+                    push_normal_piece(&mut pieces, &s[cursor..abs]);
                     pieces.push((inner.to_string(), Some(SegmentKind::Narration)));
                     cursor = close_end;
                     found_special = true;
@@ -770,18 +813,34 @@ fn split_embedded_italics_and_parens(s: &str) -> Option<Vec<(String, Option<Segm
                 }
             }
         }
-        // Not a stage direction -> advance past '('
+        // Not a stage direction -> advance past '(' keeping text contiguous
         let advance = abs + 1;
-        if let Some((last_txt, None)) = pieces.last_mut() {
-            last_txt.push_str(&s[cursor..advance]);
-        } else {
-            pieces.push((s[cursor..advance].to_string(), None));
-        }
+        push_normal_piece(&mut pieces, &s[cursor..advance]);
         cursor = advance;
     }
 
-    if found_special && pieces.len() > 1 {
-        Some(pieces)
+    if !found_special {
+        return None;
+    }
+
+    let cleaned: Vec<(String, Option<SegmentKind>)> = pieces
+        .into_iter()
+        .filter_map(|(txt, kind)| {
+            let t = txt.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some((t.to_string(), kind))
+            }
+        })
+        .collect();
+
+    if cleaned.len() > 1
+        || cleaned
+            .first()
+            .is_some_and(|(_, k)| *k == Some(SegmentKind::InternalMonologue))
+    {
+        Some(cleaned)
     } else {
         None
     }
@@ -872,8 +931,8 @@ fn parse_unit_atoms_raw(
         return out;
     }
 
-    // 2. Check closing French guillemet at start of unit (`» remarque Tecker.` or
-    //    `» Le vieux huskarl a l'air surpris.`): closes the preceding quote cleanly instead of
+    // 2. Check closing French guillemet at start of unit (`» remarque Valen.` or
+    //    `» Le vieux garde a l'air surpris.`): closes the preceding quote cleanly instead of
     //    spilling narration into `Dialogue`!
     if fr_trim.starts_with('»') || fr_trim.starts_with('”') {
         let sep_len = fr_trim.chars().next().map_or(1, char::len_utf8);
@@ -2230,8 +2289,8 @@ fn strip_quoted_spans(s: &str) -> String {
 
 /// Detect a vocative addressee inside a dialogue utterance:
 /// - Single-word exclamation (`"Henderson!"`, `"Ogilvy,"`)
-/// - Trailing vocative after a comma (`"Si ça te chante, tu peux aller voir, Tecker."`)
-/// - Leading vocative before a comma (`"Tecker, viens voir ceci."`)
+/// - Trailing vocative after a comma (`"Si ça te chante, tu peux aller voir, Valen."`)
+/// - Leading vocative before a comma (`"Valen, viens voir ceci."`)
 fn detect_vocative_addressee(utterance: &str) -> Option<String> {
     const NON_VOCATIVE_STARTERS: &[&str] = &[
         "finalement",
@@ -2287,7 +2346,7 @@ fn detect_vocative_addressee(utterance: &str) -> Option<String> {
         }
         return None;
     }
-    // 2. Trailing vocative after comma (`"Tu peux aller voir, Tecker."`)
+    // 2. Trailing vocative after comma (`"Tu peux aller voir, Valen."`)
     if let Some(comma_pos) = trimmed.rfind(',') {
         let after_comma = trimmed[comma_pos + 1..].trim();
         let after_words: Vec<&str> = after_comma.split_whitespace().collect();
@@ -2302,7 +2361,7 @@ fn detect_vocative_addressee(utterance: &str) -> Option<String> {
             }
         }
     }
-    // 3. Leading vocative before comma (`"Tecker, viens ici."`)
+    // 3. Leading vocative before comma (`"Valen, viens ici."`)
     if words[0].ends_with(',') || words[0].ends_with('!') {
         let clean = words[0].trim_matches(|c: char| !c.is_alphabetic() && c != '-');
         let low = clean.to_lowercase();
@@ -2741,5 +2800,61 @@ mod tests {
                      — Halte ! aboie le capitaine.";
         let noms = extract_incise_nominal_speakers(prose);
         assert_eq!(noms, vec!["Le capitaine".to_string()]);
+    }
+
+    #[test]
+    fn handles_em_before_i_short_italics_unshattered_and_trailing_punct_absorption() {
+        // HIGH-10: `<em>` before `<i>`, short italic emphasis must NOT shatter narration,
+        // and trailing punctuation `.` after `</i>` must not spawn an empty punctuation-only atom!
+        let a_em = parse_unit_atoms(
+            "<em>Quelle absurdité sans fin</em>, puis <i>encore une longue pensée interne</i>.",
+            "",
+            false,
+        );
+        assert!(
+            a_em.iter()
+                .any(|a| a.segment_kind == SegmentKind::InternalMonologue
+                    && a.fr_text.contains("Quelle absurdité sans fin")),
+            "<em> before <i> must be parsed cleanly: {a_em:?}"
+        );
+        assert!(
+            a_em.iter().all(|a| a.fr_text.trim() != "."),
+            "trailing period after </i> must be absorbed, not orphaned: {a_em:?}"
+        );
+
+        let a_short = parse_unit_atoms(
+            "Il dit <i>vraiment</i> la vérité (enfin) sans hésiter.",
+            "",
+            false,
+        );
+        assert_eq!(
+            a_short.len(),
+            1,
+            "short inline italic and short paren must not shatter one narration sentence: {a_short:?}"
+        );
+        assert_eq!(a_short[0].segment_kind, SegmentKind::Narration);
+        assert!(a_short[0].fr_text.contains("vraiment"));
+
+        // Regression (rust-perf-reviewer #2): full italic with trailing period / uppercase <EM> / ellipsis
+        for raw in [
+            "<i>Quelle étrange pensée ici</i>.",
+            "<EM>Quelle étrange pensée ici</EM>",
+        ] {
+            let a = parse_unit_atoms(raw, "", false);
+            assert_eq!(
+                a.len(),
+                1,
+                "expected single monologue atom for {raw}: {a:?}"
+            );
+            assert_eq!(a[0].segment_kind, SegmentKind::InternalMonologue);
+        }
+        let a_ell = parse_unit_atoms("Il rit. <i>Quelle étrange pensée</i>...", "", false);
+        assert_eq!(
+            a_ell.len(),
+            2,
+            "ellipsis after </i> must stay attached: {a_ell:?}"
+        );
+        assert_eq!(a_ell[1].segment_kind, SegmentKind::InternalMonologue);
+        assert!(a_ell[1].fr_text.ends_with("..."));
     }
 }

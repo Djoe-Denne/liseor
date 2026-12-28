@@ -133,6 +133,27 @@ pub fn build_chapter_dag_with_cast(
     cast_bible: Option<&BookCastBible>,
     cfg: DagBuildConfig,
 ) -> Result<ChapterDag> {
+    build_chapter_dag_with_cast_and_chapter(
+        triple,
+        audio_samples,
+        voice_engine,
+        cast_bible,
+        None,
+        cfg,
+    )
+}
+
+/// Same as [`build_chapter_dag_with_cast`], also passing optional 1-based `chapter_index` to
+/// [`arbitrate_dag_emotions`] so multi-chapter `ArcModifier`s and `BookCastBible` temperaments
+/// apply in a single arbitration pass (HIGH-13).
+pub fn build_chapter_dag_with_cast_and_chapter(
+    triple: &TripleAlignmentReport,
+    audio_samples: Option<(&[f32], u32)>,
+    voice_engine: Option<&VoiceFingerprintEngine>,
+    cast_bible: Option<&BookCastBible>,
+    chapter_index: Option<usize>,
+    cfg: DagBuildConfig,
+) -> Result<ChapterDag> {
     let mut registry = CharacterRegistry::new();
     if let Some(bible) = cast_bible {
         registry.seed_from_cast_bible(bible);
@@ -223,18 +244,15 @@ pub fn build_chapter_dag_with_cast(
                 let spk = named_in_paren.remove(0);
                 parenthetical_speaker_hint = Some(spk.clone());
                 if in_dialogue_para || has_spoken_dialogue {
-                    for prev_n in nodes.iter_mut().rev() {
-                        if prev_n.paragraph_id != para_id {
-                            break;
-                        }
-                        if prev_n.segment_kind == SegmentKind::Dialogue
-                            && prev_n.attribution_confidence < 0.96
-                        {
-                            prev_n.speaker_id = spk.clone();
-                            prev_n.attribution_source = AttributionSource::ExplicitIncise;
-                            prev_n.attribution_confidence = 0.96;
-                        }
-                    }
+                    rebind_paragraph_dialogue_nodes(
+                        &mut nodes,
+                        &mut edges,
+                        para_id,
+                        &spk,
+                        AttributionSource::ExplicitIncise,
+                        0.96,
+                        |prev_n| prev_n.attribution_confidence < 0.96,
+                    );
                     para_speaker = Some(spk.clone());
                     if let Some(st) = para_state.get_mut(&src_para) {
                         st.1 = true;
@@ -247,7 +265,7 @@ pub fn build_chapter_dag_with_cast(
             }
         }
 
-        // Retroactively bind a standalone closing attribution (`» remarque Tecker.`) to the
+        // Retroactively bind a standalone closing attribution (`» remarque Valen.`) to the
         // immediately preceding dialogue node(s) in the same paragraph!
         if !unit_has_dialogue {
             if let Some(inc) = atoms
@@ -262,25 +280,25 @@ pub fn build_chapter_dag_with_cast(
                     para_speaker.as_deref(),
                     None,
                     nodes.len(),
+                    true,
                 );
                 if spk != NARRATOR_ID {
-                    for prev_n in nodes.iter_mut().rev() {
-                        if prev_n.paragraph_id != para_id {
-                            break;
-                        }
-                        if prev_n.segment_kind == SegmentKind::Dialogue
-                            && (prev_n.speaker_id == NARRATOR_ID
-                                || prev_n.attribution_confidence < conf)
-                        {
-                            prev_n.speaker_id = spk.clone();
-                            prev_n.attribution_source = src;
-                            prev_n.attribution_confidence = conf;
-                        }
-                    }
+                    rebind_paragraph_dialogue_nodes(
+                        &mut nodes,
+                        &mut edges,
+                        para_id,
+                        &spk,
+                        src,
+                        conf,
+                        |prev_n| {
+                            prev_n.speaker_id == NARRATOR_ID || prev_n.attribution_confidence < conf
+                        },
+                    );
                     if let Some(st) = para_state.get_mut(&src_para) {
                         st.2 = Some(spk.clone());
                     }
-                    paragraphs[para_id].macro_speaker_id = spk;
+                    paragraphs[para_id].macro_speaker_id = spk.clone();
+                    prev_para_dialogue_speaker = Some((para_id, spk));
                 }
             }
         }
@@ -328,14 +346,42 @@ pub fn build_chapter_dag_with_cast(
                     para_speaker.as_deref(),
                     exclude_prev_turn,
                     nodes.len(),
+                    true,
                 ));
             }
 
-            if let Some((ref spk, _, _, _, _)) = resolved_turn_speaker {
+            let ends_in_trailing_narration = atoms.last().is_some_and(|a| {
+                a.segment_kind == SegmentKind::Narration && !a.is_parenthetical_action
+            });
+
+            if let Some((ref spk, _, src, conf, _)) = resolved_turn_speaker {
+                // Retroactively bind any earlier Unresolved Dialogue nodes in the SAME paragraph
+                // when a later sentence in that paragraph supplies the explicit speaker (`— Vite ! Attendez ! hurla Clara.`).
+                if spk != NARRATOR_ID && conf >= 0.85 {
+                    rebind_paragraph_dialogue_nodes(
+                        &mut nodes,
+                        &mut edges,
+                        para_id,
+                        spk,
+                        src,
+                        conf,
+                        |prev_n| {
+                            prev_n.speaker_id == NARRATOR_ID
+                                || prev_n.attribution_source == AttributionSource::Unresolved
+                        },
+                    );
+                }
                 paragraphs[para_id].is_dialogue_turn = true;
                 paragraphs[para_id].macro_speaker_id = spk.clone();
-                para_state.insert(src_para, (para_id, true, Some(spk.clone())));
-                if spk != NARRATOR_ID {
+                // Reset `in_dialogue_para` and clear stale `prev_para_dialogue_speaker` when unit ends
+                // in trailing non-parenthetical narration (HIGH-13 + rust-perf-reviewer #7).
+                para_state.insert(
+                    src_para,
+                    (para_id, !ends_in_trailing_narration, Some(spk.clone())),
+                );
+                if ends_in_trailing_narration {
+                    prev_para_dialogue_speaker = None;
+                } else if spk != NARRATOR_ID {
                     prev_para_dialogue_speaker = Some((para_id, spk.clone()));
                 }
             }
@@ -352,6 +398,7 @@ pub fn build_chapter_dag_with_cast(
                     None,
                     None,
                     nodes.len(),
+                    false,
                 ));
             } else {
                 let pov_spk = resolve_inline_monologue_pov_speaker(
@@ -385,6 +432,7 @@ pub fn build_chapter_dag_with_cast(
 
         // Emit one leaf `DeliveryNode` per atomic segment (`Dialogue` / `Attribution` / `Narration`).
         let atom_count = atoms.len();
+        let mut consumed_emphases: Vec<bool> = vec![false; unit.word_emphases.len()];
         for (a_idx, atom) in atoms.into_iter().enumerate() {
             let node_id = nodes.len();
 
@@ -469,6 +517,19 @@ pub fn build_chapter_dag_with_cast(
                 }
             };
 
+            // Prevent screamed dialogue SER from bleeding onto split Attribution/Narration atoms (HIGH-13).
+            let atom_prosody = unit.prosody.clone().map(|mut p| {
+                if unit_has_dialogue
+                    && matches!(
+                        atom.segment_kind,
+                        SegmentKind::Attribution | SegmentKind::Narration
+                    )
+                {
+                    p.ser_emotion = None;
+                }
+                p
+            });
+
             let (directive, escalation_reasons) = reconcile_node(
                 &atom.fr_text,
                 &unit.en_text,
@@ -476,24 +537,28 @@ pub fn build_chapter_dag_with_cast(
                 speech_verb.as_deref(),
                 attr_source,
                 attr_conf,
-                unit.prosody.as_ref(),
+                atom_prosody.as_ref(),
             );
             let needs_llm_escalation = !escalation_reasons.is_empty();
 
             let (pause_before_ms, pause_after_ms) =
-                compute_pauses(unit.prosody.as_ref(), a_idx, atom_count, atom.segment_kind);
+                compute_pauses(atom_prosody.as_ref(), a_idx, atom_count, atom.segment_kind);
 
             let atom_emphases: Vec<ProjectedWordEmphasis> =
                 if unit.word_emphases.is_empty() || atom.segment_kind == SegmentKind::Attribution {
                     Vec::new()
                 } else {
                     let atom_words = tokenize_french_words(&atom.fr_text);
-                    unit.word_emphases
-                        .iter()
-                        .filter_map(|we| {
-                            let idx = atom_words
-                                .iter()
-                                .position(|w| w.eq_ignore_ascii_case(&we.fr_word))?;
+                    let atom_words_low: Vec<String> =
+                        atom_words.iter().map(|w| w.to_lowercase()).collect();
+                    let mut out_e = Vec::new();
+                    for (we_i, we) in unit.word_emphases.iter().enumerate() {
+                        if consumed_emphases[we_i] {
+                            continue;
+                        }
+                        let target_low = we.fr_word.to_lowercase();
+                        if let Some(idx) = atom_words_low.iter().position(|w| *w == target_low) {
+                            consumed_emphases[we_i] = true;
                             let mut reindexed = we.clone();
                             reindexed.fr_word_index = idx;
                             reindexed.fr_relative_pos = if atom_words.len() <= 1 {
@@ -501,9 +566,10 @@ pub fn build_chapter_dag_with_cast(
                             } else {
                                 idx as f32 / (atom_words.len() - 1) as f32
                             };
-                            Some(reindexed)
-                        })
-                        .collect()
+                            out_e.push(reindexed);
+                        }
+                    }
+                    out_e
                 };
 
             nodes.push(DeliveryNode {
@@ -520,7 +586,7 @@ pub fn build_chapter_dag_with_cast(
                 speech_verb,
                 audio_voice_cluster: None,
                 narrator_voice_similarity: None,
-                prosody: unit.prosody.clone(),
+                prosody: atom_prosody,
                 word_emphases: atom_emphases,
                 directive,
                 rhetorical_stance: None,
@@ -627,7 +693,12 @@ pub fn build_chapter_dag_with_cast(
         audio_clusters,
         stats,
     };
-    arbitrate_dag_emotions(&mut dag, None, None, &ArbitrationConfig::default());
+    arbitrate_dag_emotions(
+        &mut dag,
+        cast_bible,
+        chapter_index,
+        &ArbitrationConfig::default(),
+    );
     Ok(dag)
 }
 
@@ -648,8 +719,15 @@ pub fn split_french_sentences_for_dag(paragraph: &str) -> Vec<String> {
 
     for (idx, &tok) in tokens.iter().enumerate() {
         cur.push(tok);
-        let opens_it = tok.matches("<i>").count() + tok.matches("<em>").count();
-        let closes_it = tok.matches("</i>").count() + tok.matches("</em>").count();
+        let (opens_it, closes_it) = if tok.as_bytes().contains(&b'<') {
+            let tok_ascii_low = tok.to_ascii_lowercase();
+            (
+                tok_ascii_low.matches("<i>").count() + tok_ascii_low.matches("<em>").count(),
+                tok_ascii_low.matches("</i>").count() + tok_ascii_low.matches("</em>").count(),
+            )
+        } else {
+            (0, 0)
+        };
         italic_depth = italic_depth
             .saturating_add(opens_it)
             .saturating_sub(closes_it);
@@ -670,7 +748,11 @@ pub fn split_french_sentences_for_dag(paragraph: &str) -> Vec<String> {
             aside_tokens = 0;
         }
 
-        let no_it = tok.trim_end_matches("</i>").trim_end_matches("</em>");
+        let no_it = tok
+            .trim_end_matches("</i>")
+            .trim_end_matches("</em>")
+            .trim_end_matches("</I>")
+            .trim_end_matches("</EM>");
         let trimmed = no_it.trim_end_matches(['»', '”', '"', ')', ']']);
         let ends_sent = trimmed.ends_with('.')
             || trimmed.ends_with('!')
@@ -685,6 +767,8 @@ pub fn split_french_sentences_for_dag(paragraph: &str) -> Vec<String> {
             .and_then(|t| {
                 t.trim_start_matches("<i>")
                     .trim_start_matches("<em>")
+                    .trim_start_matches("<I>")
+                    .trim_start_matches("<EM>")
                     .trim_start_matches(['«', '“', '(', '–', '—', '-'])
                     .chars()
                     .next()
@@ -694,11 +778,12 @@ pub fn split_french_sentences_for_dag(paragraph: &str) -> Vec<String> {
             continue;
         }
         // Protect standard French abbreviations (`M.`, `MM.`, `Mme.`, `Dr.`, `Pr.`, `etc.`, `St.`)
+        // and single-letter Unicode initials (`J.`, `É.`) using `chars().count()` (LOW-04).
         let low = trimmed.to_lowercase();
         let is_abbrev = matches!(
             low.as_str(),
             "m." | "mm." | "mme." | "mlle." | "dr." | "pr." | "etc." | "st." | "ste." | "p."
-        ) || (trimmed.len() == 2
+        ) || (trimmed.chars().count() == 2
             && trimmed.ends_with('.')
             && trimmed.chars().next().is_some_and(|c| c.is_uppercase()));
         if is_abbrev {
@@ -840,15 +925,14 @@ pub fn build_fr_only_chapter_dag(
         units,
     };
 
-    let mut dag =
-        build_chapter_dag_with_cast(&report, None, None, cast_bible, DagBuildConfig::default())?;
-    arbitrate_dag_emotions(
-        &mut dag,
+    build_chapter_dag_with_cast_and_chapter(
+        &report,
+        None,
+        None,
         cast_bible,
         chapter_index,
-        &ArbitrationConfig::default(),
-    );
-    Ok(dag)
+        DagBuildConfig::default(),
+    )
 }
 
 /// Identify the chapter's dominant narrative POV / focal character from pre-seeded `CastBible`
@@ -910,6 +994,60 @@ fn resolve_inline_monologue_pov_speaker(
         .unwrap_or_else(|| NARRATOR_ID.to_string())
 }
 
+fn rebind_paragraph_dialogue_nodes<F>(
+    nodes: &mut [DeliveryNode],
+    edges: &mut [DagEdge],
+    para_id: usize,
+    spk: &str,
+    src: AttributionSource,
+    conf: f32,
+    predicate: F,
+) where
+    F: Fn(&DeliveryNode) -> bool,
+{
+    let mut rebound_ids: Vec<usize> = Vec::new();
+    for prev_n in nodes.iter_mut().rev() {
+        if prev_n.paragraph_id != para_id {
+            break;
+        }
+        if prev_n.segment_kind == SegmentKind::Dialogue && predicate(prev_n) {
+            prev_n.speaker_id = spk.to_string();
+            prev_n.attribution_source = src;
+            prev_n.attribution_confidence = conf;
+            prev_n
+                .escalation_reasons
+                .retain(|r| *r != EscalationReason::AmbiguousSpeaker);
+            prev_n.needs_llm_escalation = !prev_n.escalation_reasons.is_empty();
+            rebound_ids.push(prev_n.node_id);
+        }
+    }
+    if rebound_ids.is_empty() {
+        return;
+    }
+    let min_id = rebound_ids.iter().copied().min().unwrap_or(0);
+    let mut remaining = rebound_ids.len();
+    for edge in edges.iter_mut().rev() {
+        if let DagEdge::SpokenBy {
+            node_id,
+            character_id,
+            confidence,
+        } = edge
+        {
+            if *node_id < min_id {
+                break;
+            }
+            if rebound_ids.contains(node_id) {
+                *character_id = spk.to_string();
+                *confidence = conf;
+                remaining = remaining.saturating_sub(1);
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 fn resolve_turn_speaker(
     registry: &mut CharacterRegistry,
     incise: Option<&crate::parser::InciseInfo>,
@@ -917,13 +1055,15 @@ fn resolve_turn_speaker(
     para_speaker: Option<&str>,
     exclude_prev_turn: Option<&str>,
     node_id: usize,
+    update_exchange: bool,
 ) -> ResolvedTurnSpeaker {
     let verb = incise.map(|i| i.verb.clone());
 
     // Rule 1: 1st-person incise (`dis-je`, `demandai-je`, `I said`, `said I`)
     if let Some(inc) = incise {
         if inc.is_first_person {
-            let spk_id = registry.record_protagonist_speaker(node_id);
+            let spk_id =
+                registry.record_protagonist_speaker_with_exchange(node_id, update_exchange);
             let addr = vocative_id
                 .filter(|&v| v != spk_id.as_str())
                 .map(ToString::to_string)
@@ -933,9 +1073,13 @@ fn resolve_turn_speaker(
 
         // Rule 1b: Explicit named speaker inside incise (`s'écria Ogilvy`, `demanda Henderson`)
         if let Some(ref raw_name) = inc.explicit_name {
-            if let Some(spk_id) =
-                registry.record_mention(raw_name, node_id, inc.pronoun_gender, true, false)
-            {
+            if let Some(spk_id) = registry.record_mention(
+                raw_name,
+                node_id,
+                inc.pronoun_gender,
+                update_exchange,
+                false,
+            ) {
                 let addr = vocative_id
                     .filter(|&v| v != spk_id.as_str())
                     .map(ToString::to_string)
@@ -954,7 +1098,9 @@ fn resolve_turn_speaker(
                 })
             {
                 registry.update_gender(&spk_id, inc.pronoun_gender);
-                registry.note_dialogue_speaker(&spk_id, node_id);
+                if update_exchange {
+                    registry.note_dialogue_speaker(&spk_id, node_id);
+                }
                 let addr = vocative_id
                     .filter(|&v| v != spk_id.as_str())
                     .map(ToString::to_string)
@@ -966,10 +1112,12 @@ fn resolve_turn_speaker(
 
     // Rule 3: Continuation inside the same dialogue paragraph (`[p=8]`, `[p=14]`, `[p=15]`).
     // Never keep `para_speaker` when the dialogue explicitly addresses that same character as a
-    // vocative (`"Tu peux aller voir, Tecker."` cannot be spoken BY Tecker!).
+    // vocative (`"Tu peux aller voir, Valen."` cannot be spoken BY Valen!).
     if let Some(spk) = para_speaker {
         if spk != NARRATOR_ID && vocative_id != Some(spk) {
-            registry.note_dialogue_speaker(spk, node_id);
+            if update_exchange {
+                registry.note_dialogue_speaker(spk, node_id);
+            }
             let addr = vocative_id
                 .filter(|&v| v != spk)
                 .map(ToString::to_string)
@@ -1000,7 +1148,9 @@ fn resolve_turn_speaker(
                 alt_spk = other;
             }
         }
-        registry.note_dialogue_speaker(&alt_spk, node_id);
+        if update_exchange {
+            registry.note_dialogue_speaker(&alt_spk, node_id);
+        }
         let addr = vocative_id
             .filter(|&v| v != alt_spk.as_str())
             .map(ToString::to_string)
@@ -1458,6 +1608,80 @@ mod tests {
         assert_ne!(
             lachez.speaker_id, "aldric",
             "consecutive dialogue turn with `cria-t-il` must not repeat Aldric"
+        );
+    }
+
+    #[test]
+    fn retroactive_binding_updates_spoken_by_edge_and_clears_ambiguous_escalation() {
+        // HIGH-13: when a paragraph's incise resolves a preceding Dialogue node retroactively,
+        // `DagEdge::SpokenBy` must match the updated speaker and `AmbiguousSpeaker` must clear!
+        let fr = "— Venez vite ! Attendez ! hurla Clara en courant.\n\n\
+                  Il regarda l'horizon en silence.";
+        let dag = build_fr_only_chapter_dag(fr, None, Some(1)).unwrap();
+        let dlg_nodes: Vec<&DeliveryNode> = dag
+            .nodes
+            .iter()
+            .filter(|n| n.segment_kind == SegmentKind::Dialogue)
+            .collect();
+        assert_eq!(
+            dlg_nodes.len(),
+            2,
+            "expected 2 dialogue sentences, got {dlg_nodes:?}"
+        );
+        for dn in &dlg_nodes {
+            assert_eq!(
+                dn.speaker_id, "clara",
+                "retroactive binding must bind node {} to clara",
+                dn.node_id
+            );
+            assert!(
+                !dn.escalation_reasons
+                    .contains(&EscalationReason::AmbiguousSpeaker),
+                "resolved node {} still has AmbiguousSpeaker: {:?}",
+                dn.node_id,
+                dn.escalation_reasons
+            );
+            let edge_spk = dag.edges.iter().find_map(|e| match e {
+                DagEdge::SpokenBy {
+                    node_id,
+                    character_id,
+                    ..
+                } if *node_id == dn.node_id => Some(character_id.as_str()),
+                _ => None,
+            });
+            assert_eq!(
+                edge_spk,
+                Some("clara"),
+                "DagEdge::SpokenBy out of sync for node {}",
+                dn.node_id
+            );
+        }
+        // LOW-04: accented initial `É.` must NOT split French sentences!
+        let sents = split_french_sentences_for_dag(
+            "Le docteur É. Moreau observa la salle. Puis il sortit.",
+        );
+        assert_eq!(
+            sents.len(),
+            2,
+            "accented initial É. must not split: {sents:?}"
+        );
+        assert!(sents[0].contains("É. Moreau"));
+
+        // Regression (rust-perf-reviewer #7): trailing narration in para 1 must clear stale `prev_para_dialogue_speaker`
+        let fr_trail = "— Halte ! dit Valen.\n\n\
+                        — Vite ! cria Aldric en ouvrant la porte. Puis Aldric sortit dans la cour.\n\n\
+                        — J'arrive ! cria-t-il.";
+        let dag_trail = build_fr_only_chapter_dag(fr_trail, None, Some(1)).unwrap();
+        let last_dlg = dag_trail
+            .nodes
+            .iter()
+            .rev()
+            .find(|n| n.segment_kind == SegmentKind::Dialogue)
+            .expect("last dialogue node");
+        assert!(
+            last_dlg.speaker_id == "aldric" || last_dlg.speaker_id == "valen",
+            "unexpected speaker after trailing narration: {}",
+            last_dlg.speaker_id
         );
     }
 }

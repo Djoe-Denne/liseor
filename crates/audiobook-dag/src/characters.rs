@@ -534,6 +534,16 @@ impl CharacterRegistry {
     /// Record a 1st-person protagonist dialogue turn (`dis-je`, `demandai-je`, `I said`),
     /// creating the `protagonist` character entity lazily and updating recency + exchange pair.
     pub fn record_protagonist_speaker(&mut self, node_id: usize) -> String {
+        self.record_protagonist_speaker_with_exchange(node_id, true)
+    }
+
+    /// Record the 1st-person protagonist as speaker, optionally updating `exchange_pair`
+    /// (`update_exchange = false` for `InternalMonologue` so spoken dialogue alternation stays intact).
+    pub fn record_protagonist_speaker_with_exchange(
+        &mut self,
+        node_id: usize,
+        update_exchange: bool,
+    ) -> String {
         let idx = if let Some(&existing) = self.alias_to_idx.get(PROTAGONIST_ID) {
             existing
         } else {
@@ -559,7 +569,9 @@ impl CharacterRegistry {
         ent.dialogue_node_count += 1;
         ent.last_seen_node = node_id;
         self.touch_recent(PROTAGONIST_ID);
-        self.push_exchange_speaker(PROTAGONIST_ID);
+        if update_exchange {
+            self.push_exchange_speaker(PROTAGONIST_ID);
+        }
         PROTAGONIST_ID.to_string()
     }
 

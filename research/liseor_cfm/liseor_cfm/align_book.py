@@ -62,11 +62,11 @@ _EMO_IDX = {name: i for i, name in enumerate(EMOTION_AXES)}
 _SEG_IDX = {name: i for i, name in enumerate(SEGMENT_KINDS)}
 
 _INCISE_RE = re.compile(
-    r"\b(dit|répondit|souffla|murmura|gronda|hurla|cria|chuchota|demanda|lança|grogna|reprit|ajouta|siffla|ricana|coupa|susurra|geignit|aboya|fit)[-\s]+(il|elle|on|ils|elles)\b",
+    r"\b(dit|répondit|souffla|murmura|gronda|hurla|cria|chuchota|demanda|lança|grogna|reprit|ajouta|siffla|ricana|coupa|susurra|geignit|aboya|fit)[-\s]+(?:t-)?(il|elle|on|ils|elles|je)\b",
     re.IGNORECASE,
 )
 _MONOLOGUE_RE = re.compile(
-    r"\b(pensa|songea|se dit|se demanda|se répéta)[-\s]+(il|elle|t-il|t-elle)\b",
+    r"\b(pensa|songea|se dit|se demanda|se répéta)[-\s]+(?:t-)?(il|elle|on|je)\b",
     re.IGNORECASE,
 )
 

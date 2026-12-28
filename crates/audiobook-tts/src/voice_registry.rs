@@ -1,6 +1,6 @@
 //! Voice casting registry and per-character emotional anchor bank.
 //!
-//! Decouples narrative speaker IDs (`"narrator"`, `"ogilvy"`, `"ai_yatima"`) from the
+//! Decouples narrative speaker IDs (`"narrator"`, `"ogilvy"`, `"ai_entity"`) from the
 //! underlying TTS engine (`VoiceDesign`, `CustomVoice`, or `Base` ICL voice cloning).
 
 use std::collections::HashMap;
@@ -231,7 +231,7 @@ impl VoiceLibrary {
         });
         lib.upsert(PersonaVoiceSpec {
             id: "ai_entity".into(),
-            display_name: "Entité IA / Polis".into(),
+            display_name: "Entité IA / Synthétique".into(),
             voice_description: "An androgynous native Metropolitan French voice from France, pure standard French accent with zero English accent, smooth crystal-clear timbre, precise diction, cool analytical detachment".into(),
             custom_speaker: Some(CustomSpeakerId::Vivian),
             default_seed: 505,

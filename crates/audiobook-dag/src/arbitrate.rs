@@ -327,6 +327,38 @@ pub fn classify_text_valence(
         };
     }
 
+    fn contains_cue_word_safe(haystack: &str, kw: &str) -> bool {
+        // Short bare stems MUST respect word boundaries so `"courage"`, `"orage"`, `"foule"`,
+        // `"fleet"`, `"fleeting"` are never misclassified as anger or fear (HIGH-12).
+        let needs_boundary = matches!(
+            kw,
+            "rage" | "fou" | "fool" | "mort" | "morts" | "dead" | "flee" | "fuir"
+        );
+        if !needs_boundary {
+            return haystack.contains(kw);
+        }
+        let mut start = 0usize;
+        while let Some(rel) = haystack[start..].find(kw) {
+            let abs = start + rel;
+            let end = abs + kw.len();
+            let left_ok = abs == 0
+                || !haystack[..abs]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_alphabetic);
+            let right_ok = end == haystack.len()
+                || !haystack[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_alphabetic);
+            if left_ok && right_ok {
+                return true;
+            }
+            start = end;
+        }
+        false
+    }
+
     // Explicit hostility / anger lexicon
     const HOSTILE_CUES: &[&str] = &[
         "tais-toi",
@@ -348,7 +380,7 @@ pub fn classify_text_valence(
     ];
     let hostile_hits = HOSTILE_CUES
         .iter()
-        .filter(|&&kw| combined.contains(kw))
+        .filter(|&&kw| contains_cue_word_safe(&combined, kw))
         .count();
     if hostile_hits >= 1 && (kind == SegmentKind::Dialogue || hostile_hits >= 2) {
         return TextValenceSignal {
@@ -419,7 +451,7 @@ pub fn classify_text_valence(
     ];
     let strong_fear_hits = STRONG_FEAR_CUES
         .iter()
-        .filter(|&&kw| combined.contains(kw))
+        .filter(|&&kw| contains_cue_word_safe(&combined, kw))
         .count();
 
     let alarming_verb = matches!(
@@ -533,7 +565,7 @@ pub fn classify_text_valence(
     ];
     let weak_eerie_hits = WEAK_EERIE_CUES
         .iter()
-        .filter(|&&kw| combined.contains(kw))
+        .filter(|&&kw| contains_cue_word_safe(&combined, kw))
         .count();
 
     // Dynamic suspense / urgent action lexicon (generic across novels, no story-specific nouns)
@@ -2019,5 +2051,39 @@ mod tests {
         let shout = classify_text_valence("Vite !", "Quick!", SegmentKind::Dialogue, Some("crie"));
         assert_eq!(shout.valence, TextValence::NegativeFear);
         assert_eq!(shout.suggested_bucket, EmotionBucket::Fear);
+    }
+
+    #[test]
+    fn word_boundary_cues_reject_courage_orage_foule_and_ecran_false_positives() {
+        // HIGH-12: substring collisions must NEVER trigger anger/fear/exertion!
+        let calm_courage = classify_text_valence(
+            "Le courage face à l'orage sur l'écran devant la foule.",
+            "Courage facing the storm on the screen before the crowd.",
+            SegmentKind::Narration,
+            None,
+        );
+        assert_eq!(
+            calm_courage.valence,
+            TextValence::Neutral,
+            "courage/orage/foule/écran must stay Neutral, got {calm_courage:?}"
+        );
+        assert!(
+            !has_exertion_cue(
+                "La pluie fouettait l'écran devant la foule.",
+                "Rain lashed the screen before the crowd."
+            ),
+            "foule/écran must not trigger physical exertion"
+        );
+        let calm_fleet = classify_text_valence(
+            "La flotte franchit la baie !",
+            "The fleet crossed the bay with fleeting light!",
+            SegmentKind::Narration,
+            None,
+        );
+        assert_eq!(
+            calm_fleet.valence,
+            TextValence::Neutral,
+            "fleet/fleeting must not match 'flee', got {calm_fleet:?}"
+        );
     }
 }

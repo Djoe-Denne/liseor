@@ -22,8 +22,10 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import time
 import wave
@@ -490,17 +492,17 @@ def main() -> None:
     ap.add_argument(
         "--ser-onnx",
         type=Path,
-        default=Path(r"H:\models\emotion2vec-plus-large-onnx\emotion2vec_plus_large.onnx"),
+        default=Path(os.environ.get("LISEOR_SER_ONNX", "models/emotion2vec-plus-large-onnx/emotion2vec_plus_large.onnx")),
     )
     ap.add_argument(
         "--ffmpeg-bin",
         type=str,
-        default=r"C:\Users\djden\tools\ffmpeg\ffmpeg-9.0.2-essentials_build\bin\ffmpeg.exe",
+        default=os.environ.get("LISEOR_FFMPEG", shutil.which("ffmpeg") or "ffmpeg"),
     )
     ap.add_argument(
         "--ffprobe-bin",
         type=str,
-        default=r"C:\Users\djden\tools\ffmpeg\ffmpeg-9.0.2-essentials_build\bin\ffprobe.exe",
+        default=os.environ.get("LISEOR_FFPROBE", shutil.which("ffprobe") or "ffprobe"),
     )
     args = ap.parse_args()
 

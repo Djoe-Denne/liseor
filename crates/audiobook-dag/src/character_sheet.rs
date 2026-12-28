@@ -6,7 +6,7 @@
 //! durable temperament, multi-chapter character arcs, or instantaneous rhetorical states:
 //!
 //! 1. [`PhysicalVocalAnatomy`] — Invariant organic vocal identity (gender, age band, accent or
-//!    sociolect, physical speech defects such as Glokta's toothless lisp, gravelly throat, or
+//!    sociolect, physical speech defects such as a toothless lisp, gravelly throat, or
 //!    partial deafness). Applies to spoken `Dialogue` and, by default, is **suppressed** during
 //!    `InternalMonologue` (the "Glokta Rule": internal thought stays crisp and unimpaired).
 //! 2. [`CoreTemperament`] — Durable character disposition across the novel (choleric, gruff,
@@ -1354,14 +1354,16 @@ fn build_acting_cue(
         .to_string(),
     );
 
-    if let Some(ref acc) = sheet.anatomy.accent_or_sociolect {
-        parts.push(format!("subtle {acc} inflection"));
-    }
-    if include_physical_traits && !sheet.anatomy.physical_speech_traits.is_empty() {
-        parts.push(format!(
-            "physical traits: {}",
-            sheet.anatomy.physical_speech_traits.join(", ")
-        ));
+    if include_physical_traits {
+        if let Some(ref acc) = sheet.anatomy.accent_or_sociolect {
+            parts.push(format!("subtle {acc} inflection"));
+        }
+        if !sheet.anatomy.physical_speech_traits.is_empty() {
+            parts.push(format!(
+                "physical traits: {}",
+                sheet.anatomy.physical_speech_traits.join(", ")
+            ));
+        }
     }
 
     parts.join(", ")
@@ -1603,10 +1605,11 @@ pub fn resolve_vocal_direction(
     local_emotion: EmotionBucket,
     local_stance: Option<RhetoricalStance>,
 ) -> ResolvedVocalDirection {
-    let apply_physical_traits = match segment_kind {
-        SegmentKind::InternalMonologue => sheet.anatomy.apply_to_internal_monologue,
-        _ => !sheet.anatomy.physical_speech_traits.is_empty(),
-    };
+    let has_phys_or_accent = !sheet.anatomy.physical_speech_traits.is_empty()
+        || sheet.anatomy.accent_or_sociolect.is_some();
+    let suppress_for_monologue = segment_kind == SegmentKind::InternalMonologue
+        && !sheet.anatomy.apply_to_internal_monologue;
+    let apply_physical_traits = !suppress_for_monologue && has_phys_or_accent;
 
     let active_arc = sheet.arc_modifiers.iter().rev().find(|arc| {
         chapter_index >= arc.start_chapter && arc.end_chapter.is_none_or(|end| chapter_index <= end)
@@ -1616,12 +1619,15 @@ pub fn resolve_vocal_direction(
         .and_then(|a| a.temperament_override)
         .unwrap_or(sheet.temperament.primary);
 
-    let effective_grain =
-        if !apply_physical_traits && vocal.grain == VocalGrain::ImpairedArticulation {
-            VocalGrain::DryClipped
-        } else {
-            vocal.grain
-        };
+    let effective_grain = if suppress_for_monologue {
+        match vocal.grain {
+            VocalGrain::ImpairedArticulation => VocalGrain::DryClipped,
+            VocalGrain::Gravelly => VocalGrain::Clean,
+            other => other,
+        }
+    } else {
+        vocal.grain
+    };
 
     let mut prompt = build_acting_cue(
         sheet,
@@ -1646,8 +1652,14 @@ pub fn resolve_vocal_direction(
         prompt.push_str(&format!(", rhetorical stance: {:?}", stance).to_lowercase());
     }
 
-    let tag = if !apply_physical_traits && vocal.lora_archetype_tag == "arch_impaired_gritty" {
-        "arch_sharp_biting".to_string()
+    let tag = if suppress_for_monologue {
+        match vocal.lora_archetype_tag.as_str() {
+            "arch_impaired_gritty" => "arch_sharp_biting".to_string(),
+            "arch_gruff_raspy" if segment_kind == SegmentKind::InternalMonologue => {
+                "arch_neutral_clean".to_string()
+            }
+            _ => vocal.lora_archetype_tag.clone(),
+        }
     } else {
         vocal.lora_archetype_tag.clone()
     };
@@ -1908,7 +1920,29 @@ pub fn mine_book_character_evidence(
                         .iter()
                         .filter_map(|a| {
                             let al = a.to_lowercase();
-                            s_low.find(&al).map(|pos| &s_low[pos + al.len()..])
+                            if al.is_empty() {
+                                return None;
+                            }
+                            let mut scan = 0usize;
+                            while let Some(rel) = s_low[scan..].find(&al) {
+                                let abs = scan + rel;
+                                let end = abs + al.len();
+                                let left_ok = abs == 0
+                                    || !s_low[..abs]
+                                        .chars()
+                                        .next_back()
+                                        .is_some_and(char::is_alphabetic);
+                                let right_ok = end == s_low.len()
+                                    || !s_low[end..]
+                                        .chars()
+                                        .next()
+                                        .is_some_and(char::is_alphabetic);
+                                if left_ok && right_ok {
+                                    return Some(&s_low[end..]);
+                                }
+                                scan = end;
+                            }
+                            None
                         })
                         .next()
                         .unwrap_or(&s_low);
@@ -2729,22 +2763,46 @@ fn merge_compound_name_aliases(chapters: &[&str], roster: &mut Vec<(String, Stri
         .collect();
     merges.sort_by_key(|&(keep, drop, _)| (keep, drop));
 
+    let mut parent: Vec<usize> = (0..roster.len()).collect();
+    let find_root = |parent: &mut [usize], mut x: usize| -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    };
+
     let mut dropped: HashSet<usize> = HashSet::new();
-    for (keep, drop, full_form) in merges {
-        if dropped.contains(&keep) || dropped.contains(&drop) {
+    for (keep_raw, drop_raw, full_form) in merges {
+        let r_keep = find_root(&mut parent, keep_raw);
+        let r_drop = find_root(&mut parent, drop_raw);
+        if r_keep == r_drop {
+            let keep_aliases = &mut roster[r_keep].2;
+            if !keep_aliases
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(&full_form))
+            {
+                keep_aliases.push(full_form);
+            }
             continue;
         }
-        let drop_aliases = roster[drop].2.clone();
-        let drop_name = roster[drop].1.clone();
+        let (keep, drop) = if r_keep < r_drop {
+            (r_keep, r_drop)
+        } else {
+            (r_drop, r_keep)
+        };
+        let drop_aliases = std::mem::take(&mut roster[drop].2);
+        let drop_name = std::mem::take(&mut roster[drop].1);
         let keep_aliases = &mut roster[keep].2;
         for a in std::iter::once(drop_name)
             .chain(drop_aliases)
             .chain(std::iter::once(full_form))
         {
-            if !keep_aliases.iter().any(|k| k.eq_ignore_ascii_case(&a)) {
+            if !a.is_empty() && !keep_aliases.iter().any(|k| k.eq_ignore_ascii_case(&a)) {
                 keep_aliases.push(a);
             }
         }
+        parent[drop] = keep;
         dropped.insert(drop);
     }
 
@@ -2924,18 +2982,18 @@ mod tests {
 
     #[test]
     fn glokta_rule_applies_physical_defect_in_dialogue_but_not_internal_monologue() {
-        let glokta = CharacterSheet {
-            character_id: "glokta".into(),
-            canonical_name: "Sand dan Glokta".into(),
-            aliases: vec!["Glokta".into()],
-            social_role: Some("Inquisitor".into()),
+        let inspector = CharacterSheet {
+            character_id: "inspector_alden".into(),
+            canonical_name: "Alden Varek".into(),
+            aliases: vec!["Alden".into()],
+            social_role: Some("Inspector".into()),
             social_posture: SocialPosture::Mocking,
             anatomy: PhysicalVocalAnatomy {
                 gender: CharacterGender::Male,
                 age_band: AgeBand::MiddleAged,
-                accent_or_sociolect: Some("aristocratic Union".into()),
+                accent_or_sociolect: Some("formal courtly".into()),
                 physical_speech_traits: vec!["toothless_lisp".into()],
-                evidence_quotes: vec!["half his teeth missing, wet lisp".into()],
+                evidence_quotes: vec!["broken jaw and dry lisp".into()],
                 apply_to_internal_monologue: false,
             },
             temperament: CoreTemperament {
@@ -2952,12 +3010,12 @@ mod tests {
             voice_design: None,
         };
 
-        let vocals = compile_vocal_sheets(std::slice::from_ref(&glokta));
+        let vocals = compile_vocal_sheets(std::slice::from_ref(&inspector));
         assert_eq!(vocals[0].grain, VocalGrain::ImpairedArticulation);
         assert_eq!(vocals[0].lora_archetype_tag, "arch_impaired_gritty");
 
         let dlg = resolve_vocal_direction(
-            &glokta,
+            &inspector,
             &vocals[0],
             13,
             SegmentKind::Dialogue,
@@ -2967,11 +3025,12 @@ mod tests {
         assert!(dlg.apply_physical_traits);
         assert_eq!(dlg.effective_temperament, TemperamentKind::BitingGruff);
         assert!(dlg.combined_acting_prompt.contains("toothless_lisp"));
+        assert!(dlg.combined_acting_prompt.contains("formal courtly"));
         assert!(dlg.combined_acting_prompt.contains("exhausted_pain_flare"));
         assert!(dlg.combined_acting_prompt.contains("sarcastic"));
 
         let mono = resolve_vocal_direction(
-            &glokta,
+            &inspector,
             &vocals[0],
             13,
             SegmentKind::InternalMonologue,
@@ -2980,6 +3039,7 @@ mod tests {
         );
         assert!(!mono.apply_physical_traits);
         assert!(!mono.combined_acting_prompt.contains("toothless_lisp"));
+        assert!(!mono.combined_acting_prompt.contains("formal courtly"));
         assert_eq!(mono.lora_archetype_tag, "arch_sharp_biting");
         assert!(mono.combined_acting_prompt.contains("interior monologue"));
     }
@@ -3256,5 +3316,131 @@ Lyra fit la moue puis reprit sa marche.";
             AgeBand::Elderly,
             "idiom `de vieux comptes` must not mark an adult as Elderly"
         );
+    }
+
+    #[test]
+    fn glokta_rule_suppresses_gravel_and_accent_on_internal_monologue_and_honors_arc_bounds() {
+        let sheet = CharacterSheet {
+            character_id: "garrick".into(),
+            canonical_name: "Garrick".into(),
+            aliases: Vec::new(),
+            social_role: None,
+            social_posture: SocialPosture::Commanding,
+            anatomy: PhysicalVocalAnatomy {
+                gender: CharacterGender::Male,
+                age_band: AgeBand::MiddleAged,
+                accent_or_sociolect: Some("accent nordique marqué".into()),
+                physical_speech_traits: vec!["gravelly_raspy".into()],
+                evidence_quotes: Vec::new(),
+                apply_to_internal_monologue: false,
+            },
+            temperament: CoreTemperament {
+                primary: TemperamentKind::BitingGruff,
+                secondary_traits: Vec::new(),
+            },
+            arc_modifiers: vec![ArcModifier {
+                start_chapter: 12,
+                end_chapter: Some(15),
+                temperament_override: Some(TemperamentKind::Docile),
+                condition: "injured".into(),
+                delivery_shift: "weakened breath".into(),
+            }],
+            voice_design: None,
+        };
+        let vocals = compile_vocal_sheets(std::slice::from_ref(&sheet));
+        let dlg = resolve_vocal_direction(
+            &sheet,
+            &vocals[0],
+            12,
+            SegmentKind::Dialogue,
+            EmotionBucket::Neutral,
+            None,
+        );
+        let mono = resolve_vocal_direction(
+            &sheet,
+            &vocals[0],
+            12,
+            SegmentKind::InternalMonologue,
+            EmotionBucket::Neutral,
+            None,
+        );
+        assert!(dlg.apply_physical_traits);
+        assert!(dlg.combined_acting_prompt.contains("gravelly"));
+        assert!(dlg.combined_acting_prompt.contains("accent nordique"));
+        assert!(
+            !mono.apply_physical_traits,
+            "MED-06: Glokta Rule must suppress physical/accent traits on InternalMonologue"
+        );
+        assert_ne!(mono.lora_archetype_tag, "arch_gruff_raspy");
+        assert!(
+            !mono.combined_acting_prompt.contains("gravelly")
+                && !mono.combined_acting_prompt.contains("accent nordique"),
+            "MED-06: Glokta Rule must suppress Gravelly and accent on InternalMonologue: {}",
+            mono.combined_acting_prompt
+        );
+
+        // Inclusive ArcModifier bounds: active on ch 12 and 15, inactive on ch 11 and 16
+        let ch11 = resolve_vocal_direction(
+            &sheet,
+            &vocals[0],
+            11,
+            SegmentKind::Dialogue,
+            EmotionBucket::Neutral,
+            None,
+        );
+        let ch15 = resolve_vocal_direction(
+            &sheet,
+            &vocals[0],
+            15,
+            SegmentKind::Dialogue,
+            EmotionBucket::Neutral,
+            None,
+        );
+        let ch16 = resolve_vocal_direction(
+            &sheet,
+            &vocals[0],
+            16,
+            SegmentKind::Dialogue,
+            EmotionBucket::Neutral,
+            None,
+        );
+        assert!(ch11.active_arc_condition.is_none());
+        assert_eq!(dlg.active_arc_condition.as_deref(), Some("injured"));
+        assert_eq!(ch15.active_arc_condition.as_deref(), Some("injured"));
+        assert!(ch16.active_arc_condition.is_none());
+
+        // Regression (rust-perf-reviewer #10): `apply_to_internal_monologue: true` keeps Gravelly
+        let mut opt_in = sheet.clone();
+        opt_in.anatomy.physical_speech_traits.clear();
+        opt_in.anatomy.accent_or_sociolect = None;
+        opt_in.anatomy.apply_to_internal_monologue = true;
+        let v_opt = compile_vocal_sheets(std::slice::from_ref(&opt_in));
+        let mono_opt = resolve_vocal_direction(
+            &opt_in,
+            &v_opt[0],
+            1,
+            SegmentKind::InternalMonologue,
+            EmotionBucket::Neutral,
+            None,
+        );
+        assert!(
+            mono_opt.combined_acting_prompt.contains("gravelly"),
+            "apply_to_internal_monologue=true must preserve Gravelly: {}",
+            mono_opt.combined_acting_prompt
+        );
+
+        // Regression (rust-perf-reviewer #1 CRITICAL): empty alias in roster must NOT hang!
+        let roster_empty = vec![(
+            "clara".to_string(),
+            "Clara".to_string(),
+            vec!["".to_string(), "Clara".to_string()],
+        )];
+        let mined = mine_book_character_evidence(
+            &["Clara observa la salle. Elle sourit."],
+            &roster_empty,
+            3,
+        );
+        assert_eq!(mined.len(), 1);
+        assert!(mined[0].female_votes >= 1);
     }
 }

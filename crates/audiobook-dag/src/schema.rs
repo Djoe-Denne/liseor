@@ -91,7 +91,7 @@ pub struct AudioVoiceCluster {
 
 /// Literary narratology perspective governing how narrator tempo and emotion interact
 /// with character dialogue (supports single-narrator, close 3rd-person, 1st-person past/present,
-/// and multi-narrator / multi-POV novels like *Cryptonomicon* or *Diaspora*).
+/// and multi-narrator / multi-POV novels).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NarrativePerspective {

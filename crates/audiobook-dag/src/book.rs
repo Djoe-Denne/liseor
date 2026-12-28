@@ -493,13 +493,34 @@ fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
     None
 }
 
+fn find_html_open_tag_pat(lower_ascii: &str, open_pat: &str, start_from: usize) -> Option<usize> {
+    let bytes = lower_ascii.as_bytes();
+    let mut pos = start_from;
+    while pos < lower_ascii.len() {
+        let rel = lower_ascii[pos..].find(open_pat)?;
+        let abs = pos + rel;
+        let after = abs + open_pat.len();
+        let boundary_ok = after >= bytes.len()
+            || matches!(bytes[after], b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r');
+        if boundary_ok {
+            return Some(abs);
+        }
+        pos = after;
+    }
+    None
+}
+
 fn extract_tag_inner_text(xml: &str, tag_names: &[&str]) -> Option<String> {
-    let lower = xml.to_lowercase();
+    // ASCII-only lowercasing guarantees 1:1 byte-offset parity with `xml` (prevents UTF-8 panics on `İ`/`ẞ`/`K`).
+    let lower = xml.to_ascii_lowercase();
     for name in tag_names {
         let open_pat = format!("<{name}");
         let close_pat = format!("</{name}>");
-        if let Some(start) = lower.find(&open_pat) {
+        if let Some(start) = find_html_open_tag_pat(&lower, &open_pat, 0) {
             if let Some(gt_rel) = lower[start..].find('>') {
+                if lower[start..start + gt_rel].trim_end().ends_with('/') {
+                    continue;
+                }
                 let content_start = start + gt_rel + 1;
                 if let Some(end_rel) = lower[content_start..].find(&close_pat) {
                     let raw = &xml[content_start..content_start + end_rel];
@@ -520,13 +541,22 @@ fn strip_tag_block(html: &str, tag_name: &str) -> String {
     let close_pat = format!("</{tag_name}>");
     let mut out = String::with_capacity(html.len());
     let mut cursor = 0usize;
-    let lower = html.to_lowercase();
+    let lower = html.to_ascii_lowercase();
     while cursor < html.len() {
-        if let Some(rel) = lower[cursor..].find(&open_pat) {
-            let start = cursor + rel;
+        if let Some(start) = find_html_open_tag_pat(&lower, &open_pat, cursor) {
             out.push_str(&html[cursor..start]);
-            if let Some(end_rel) = lower[start..].find(&close_pat) {
-                cursor = start + end_rel + close_pat.len();
+            if let Some(gt_rel) = lower[start..].find('>') {
+                // Self-closing `<script src="..."/>` / `<style/>` must NOT swallow body until a later closing tag!
+                if lower[start..start + gt_rel].trim_end().ends_with('/') {
+                    cursor = start + gt_rel + 1;
+                    continue;
+                }
+                if let Some(end_rel) = lower[start + gt_rel + 1..].find(&close_pat) {
+                    cursor = start + gt_rel + 1 + end_rel + close_pat.len();
+                } else {
+                    // Unclosed tag: skip opening tag only instead of truncating the remainder of the document.
+                    cursor = start + gt_rel + 1;
+                }
             } else {
                 break;
             }
@@ -677,18 +707,22 @@ pub fn xhtml_to_plain_paragraphs(xhtml: &str) -> (Option<String>, String) {
     s = strip_tag_block(&s, "script");
     s = strip_tag_block(&s, "style");
 
-    // Mark block-level boundaries and preserve semantic italics before stripping remaining tags
+    // Mark block-level boundaries and preserve semantic italics before stripping remaining tags.
+    // Container-level italics (`<div class="italic">`, `<blockquote class="italic">`) are tracked
+    // independently so multi-paragraph italic blocks reopen `<i>` on every inner `<p>` (rust-perf-reviewer #6).
     let mut with_breaks = String::with_capacity(s.len() + 256);
     let mut idx = 0usize;
     let mut italic_depth: usize = 0;
     let mut span_italic_stack: Vec<bool> = Vec::new();
+    let mut container_italic_stack: Vec<bool> = Vec::new();
+    let mut container_italic_count: usize = 0;
     while idx < s.len() {
         if s.as_bytes()[idx] == b'<' {
             if let Some(gt_rel) = s[idx..].find('>') {
                 let tag = &s[idx + 1..idx + gt_rel];
                 let tag_trim = tag.trim();
                 let is_self_closing = tag_trim.ends_with('/');
-                let tag_l = tag_trim.to_lowercase();
+                let tag_l = tag_trim.to_ascii_lowercase();
                 let tag_name = tag_l
                     .trim_start_matches('/')
                     .split(|c: char| c.is_whitespace() || c == '/')
@@ -696,26 +730,54 @@ pub fn xhtml_to_plain_paragraphs(xhtml: &str) -> (Option<String>, String) {
                     .unwrap_or("");
                 let is_closing = tag_l.starts_with('/');
 
-                let is_block = tag_l.starts_with("/p")
-                    || tag_l.starts_with("/div")
-                    || tag_l.starts_with("/h1")
-                    || tag_l.starts_with("/h2")
-                    || tag_l.starts_with("/h3")
-                    || tag_l.starts_with("/h4")
-                    || tag_l.starts_with("/li")
-                    || tag_l.starts_with("/dt")
-                    || tag_l.starts_with("/dd")
-                    || tag_l.starts_with("/blockquote")
-                    || tag_l.starts_with("br");
+                let is_block = matches!(
+                    (is_closing, tag_name),
+                    (
+                        true,
+                        "p" | "div" | "h1" | "h2" | "h3" | "h4" | "li" | "dt" | "dd" | "blockquote"
+                    ) | (false, "br")
+                );
                 if is_block {
+                    if is_closing && matches!(tag_name, "div" | "blockquote") {
+                        if let Some(was_it) = container_italic_stack.pop() {
+                            if was_it {
+                                container_italic_count = container_italic_count.saturating_sub(1);
+                            }
+                        }
+                    }
                     if italic_depth > 0 {
                         with_breaks.push_str("</i>");
                         italic_depth = 0;
                         span_italic_stack.clear();
                     }
                     with_breaks.push_str("\n\n");
+                    // Reopen `<i>` when still inside an italic `<div>` / `<blockquote>` container
+                    if container_italic_count > 0 {
+                        with_breaks.push_str("<i>");
+                        italic_depth = container_italic_count;
+                    }
                 } else if !is_self_closing {
                     match (is_closing, tag_name) {
+                        (false, "div" | "blockquote") => {
+                            let is_it = is_italic_span_tag(tag_trim);
+                            container_italic_stack.push(is_it);
+                            if is_it {
+                                container_italic_count += 1;
+                                if italic_depth == 0 {
+                                    with_breaks.push_str("<i>");
+                                }
+                                italic_depth += 1;
+                            }
+                        }
+                        (false, "p") => {
+                            // Preserve paragraph-level EPUB italics (`<p class="It">`, `<p style="font-style:italic">`)
+                            if is_italic_span_tag(tag_trim) {
+                                if italic_depth == 0 {
+                                    with_breaks.push_str("<i>");
+                                }
+                                italic_depth += 1;
+                            }
+                        }
                         (false, "i" | "em") => {
                             if italic_depth == 0 {
                                 with_breaks.push_str("<i>");
@@ -1264,5 +1326,36 @@ mod tests {
         );
         assert!(plain.contains("<i>Autre pensée en em.</i>"));
         assert!(!plain.contains("<span"));
+    }
+
+    #[test]
+    fn xhtml_extractor_preserves_header_paragraph_italics_and_turkish_unicode() {
+        // CRIT-09: `<header>` must NOT be stripped as `<head>`!
+        // HIGH-14: `<p class="It">` / `<div class="italic">` must preserve `<i>...</i>`!
+        // Also tests non-ASCII byte-expanding lowercase chars (`İ`, `ẞ`) without panicking.
+        let xhtml = r#"<html><head><title>Ignored</title></head><body>
+            <script src="a.js"/>
+            <header><h1>CHAPITRE I — İstanbul</h1></header>
+            <p class="It">Quelle étrange nuit dans la citadelle.</p>
+            <div class="italic"><p>Pensée un dans le bloc.</p><p>Pensée deux dans le bloc.</p></div>
+            <p>Texte normal avec ẞ.</p>
+            <script>ignored();</script>
+        </body></html>"#;
+        let (_title, plain) = xhtml_to_plain_paragraphs(xhtml);
+        assert!(
+            plain.contains("CHAPITRE I — İstanbul"),
+            "<header> content must survive self-closing <script/> and xhtml extraction: {plain}"
+        );
+        assert!(
+            plain.contains("<i>Quelle étrange nuit dans la citadelle.</i>"),
+            "<p class=\"It\"> must preserve italic tags: {plain}"
+        );
+        assert!(
+            plain.contains("<i>Pensée un dans le bloc.</i>")
+                && plain.contains("<i>Pensée deux dans le bloc.</i>"),
+            "multi-paragraph <div class=\"italic\"> must preserve italic tags on EVERY paragraph: {plain}"
+        );
+        assert!(plain.contains("Texte normal avec ẞ."));
+        assert!(!plain.contains("ignored"));
     }
 }

@@ -914,8 +914,8 @@ fn merge_french_thousands_tokens(tokens: Vec<String>) -> Vec<String> {
 
 /// Full Pure-Rust French literary & Hard Sci-Fi text normalizer for TTS synthesis.
 ///
-/// Safe to run on both 19th-century classics (H. G. Wells, Jules Verne) and modern Hard Sci-Fi
-/// (Greg Egan, Neal Stephenson) without mutating normal French words.
+/// Safe to run on both 19th-century classics (H. G. Wells, Jules Verne) and modern technical
+/// or science-fiction prose without mutating normal French words.
 pub fn normalize_fr_for_tts(raw: &str) -> String {
     let mut s = raw
         .replace(['\u{00A0}', '\u{202F}'], " ")
@@ -1091,7 +1091,7 @@ pub fn normalize_fr_for_tts(raw: &str) -> String {
                     "1°" => "primo,",
                     "2°" => "secundo,",
                     "3°" => "tertio,",
-                    _ => "quatro,",
+                    _ => "quarto,",
                 };
                 out.push(format!("{lead}{enum_w}{trail}"));
                 i += 1;
@@ -1589,8 +1589,8 @@ impl PronunciationGlossary {
     }
 
     /// Apply word-boundary-aware glossary replacements in a single left-to-right pass, preserving
-    /// sentence/title capitalization automatically (`"polis" -> "polisse"` turns `"Polis"` into
-    /// `"Polisse"` without matching inside `"politique"`).
+    /// sentence/title capitalization automatically (`"citadelle" -> "citadèle"` turns `"Citadelle"`
+    /// into `"Citadèle"` without matching inside longer words).
     pub fn apply(&self, text: &str) -> (String, usize) {
         if self.entries.is_empty() || text.is_empty() {
             return (text.to_string(), 0);
@@ -1637,7 +1637,11 @@ impl PronunciationGlossary {
                         let all_upper = orig.len() >= 2 && orig.iter().all(|c| !c.is_lowercase());
 
                         if all_upper {
-                            out.push_str(repl);
+                            if repl.chars().any(|c| c.is_lowercase()) {
+                                out.push_str(&repl.to_uppercase());
+                            } else {
+                                out.push_str(repl);
+                            }
                         } else if first_upper {
                             let mut rc = repl.chars();
                             if let Some(first) = rc.next() {
@@ -1795,6 +1799,47 @@ fn preprocess_epub_glues_and_clocks(s: &str) -> String {
                                         }
                                     }
                                 }
+                            }
+                            let has_space_around_colon = (q > p) || (r > q + 1);
+                            let prev_raw_low: String = out
+                                .split_whitespace()
+                                .next_back()
+                                .unwrap_or("")
+                                .trim_matches(|c: char| !c.is_alphabetic())
+                                .to_lowercase();
+                            let prev_word_low = prev_raw_low
+                                .strip_prefix("l'")
+                                .or_else(|| prev_raw_low.strip_prefix("l’"))
+                                .or_else(|| prev_raw_low.strip_prefix("d'"))
+                                .or_else(|| prev_raw_low.strip_prefix("d’"))
+                                .unwrap_or(&prev_raw_low);
+                            let ratio_or_section_ctx = matches!(
+                                prev_word_low,
+                                "chapitre"
+                                    | "tome"
+                                    | "livre"
+                                    | "partie"
+                                    | "article"
+                                    | "section"
+                                    | "numéro"
+                                    | "échelle"
+                                    | "rapport"
+                                    | "ratio"
+                                    | "proportion"
+                                    | "score"
+                            );
+                            // Fix HIGH-11: Only expand `HH : MM` with French spaces around `:` when
+                            // it has a 3rd seconds segment (`HH : MM : SS`) OR is a tight `HH:MM`
+                            // digital clock (not preceded by chapter/ratio context like `Chapitre 1 : 20 ans`
+                            // or `échelle 1:50`).
+                            let allow_clock = sec_part.is_some()
+                                || (!has_space_around_colon
+                                    && !ratio_or_section_ctx
+                                    && (hh_str.len() == 2 || hh >= 2 || mm == 0));
+                            if !allow_clock {
+                                out.push(c2[k]);
+                                k += 1;
+                                continue;
                             }
                             let h_txt = match hh {
                                 0 => "zéro heure".to_string(),
@@ -2348,19 +2393,41 @@ mod tests {
         let json = r#"{
             "_comment": "Book phonetic overrides",
             "Koshira": "Kochira",
-            "polis": "polisse",
-            "NoyauX": "Noyau iks",
-            "zétataus": "zéta-to"
+            "solis": "solisse",
+            "VecteurX": "Vecteur iks",
+            "zétavals": "zéta-val"
         }"#;
         let g = PronunciationGlossary::from_json_str(json).unwrap();
         assert_eq!(g.len(), 4);
         let (out, n) = g.apply(
-            "Polis de Koshira : la politique de la polis crée un noyaux et le NoyauX, tous les zétataus.",
+            "Solis de Koshira : la solitude de la solis crée un vecteurx et le VecteurX, tous les zétavals.",
         );
         assert_eq!(n, 6);
         assert_eq!(
             out,
-            "Polisse de Kochira : la politique de la polisse crée un noyau iks et le Noyau iks, tous les zéta-to."
+            "Solisse de Kochira : la solitude de la solisse crée un vecteur iks et le Vecteur iks, tous les zéta-val."
         );
+    }
+
+    #[test]
+    fn normalizer_gates_spaced_colon_prose_expands_quarto_and_glossary_all_upper() {
+        // HIGH-11 + rust-perf-reviewer #5: French spaced-colon prose & elided ratios must NOT turn into `heures`!
+        let ch_line = normalize_fr_for_tts(
+            "Chapitre 1 : 20 ans plus tard, à l'échelle 2:50 et à l’échelle 1:00, voir l'article 3:15.",
+        );
+        assert!(
+            !ch_line.contains("heure"),
+            "spaced colon / elided ratio must not become clock time: {ch_line}"
+        );
+
+        // `4°` editorial enumerator -> `quarto,`
+        let q = normalize_fr_for_tts("4° que le cap reste stable.");
+        assert!(q.contains("quarto,"), "expected quarto, got: {q}");
+
+        // LOW-03: ALL_UPPER acronym/name preserves uppercase in PronunciationGlossary
+        let g = PronunciationGlossary::from_json_str(r#"{"entries":{"Krel":"Krèle"}}"#).unwrap();
+        let (out, n) = g.apply("KREL avance.");
+        assert_eq!(n, 1);
+        assert_eq!(out, "KRÈLE avance.");
     }
 }

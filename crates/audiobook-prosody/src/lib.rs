@@ -101,60 +101,61 @@ pub fn tighten_aligned_words(
     for i in 0..refined.len() {
         let orig_start = refined[i].start_ms.min(total_ms);
         let orig_end = refined[i].end_ms.clamp(orig_start, total_ms);
-        if orig_end.saturating_sub(orig_start) <= 50 {
-            continue;
-        }
-        let s0 = ms_to_sample(orig_start, sample_rate).min(samples.len());
-        let s1 = ms_to_sample(orig_end, sample_rate).clamp(s0, samples.len());
-        if s1.saturating_sub(s0) < win_len {
-            continue;
-        }
+        let mut new_start = orig_start;
+        let mut new_end = orig_end;
 
-        let seg = &samples[s0..s1];
-        let mut first_active: Option<usize> = None;
-        let mut last_active: Option<usize> = None;
-        let mut frame_idx = 0usize;
-        let mut pos = 0usize;
-        while pos + win_len <= seg.len() {
-            let db = rms_db(&seg[pos..pos + win_len]);
-            if db > speech_floor_db {
-                if first_active.is_none() {
-                    first_active = Some(frame_idx);
+        if orig_end.saturating_sub(orig_start) > 50 {
+            let s0 = ms_to_sample(orig_start, sample_rate).min(samples.len());
+            let s1 = ms_to_sample(orig_end, sample_rate).clamp(s0, samples.len());
+            if s1.saturating_sub(s0) >= win_len {
+                let seg = &samples[s0..s1];
+                let mut first_active: Option<usize> = None;
+                let mut last_active: Option<usize> = None;
+                let mut frame_idx = 0usize;
+                let mut pos = 0usize;
+                while pos + win_len <= seg.len() {
+                    let db = rms_db(&seg[pos..pos + win_len]);
+                    if db > speech_floor_db {
+                        if first_active.is_none() {
+                            first_active = Some(frame_idx);
+                        }
+                        last_active = Some(frame_idx);
+                    }
+                    pos += hop_len;
+                    frame_idx += 1;
                 }
-                last_active = Some(frame_idx);
+
+                if let (Some(fa), Some(la)) = (first_active, last_active) {
+                    let n_frames = frame_idx.max(1);
+                    let lead_sil_ms = (fa as u64) * 10;
+                    let tail_sil_ms = ((n_frames - 1).saturating_sub(la) as u64) * 10;
+
+                    new_start = if lead_sil_ms >= 30 {
+                        orig_start + lead_sil_ms.saturating_sub(20)
+                    } else {
+                        orig_start
+                    };
+                    new_end = if tail_sil_ms >= 40 {
+                        orig_end.saturating_sub(tail_sil_ms.saturating_sub(30))
+                    } else {
+                        orig_end
+                    };
+
+                    if new_end < new_start + 40 {
+                        let mid = (new_start + new_end) / 2;
+                        new_start = mid.saturating_sub(20).max(orig_start);
+                        new_end = (new_start + 40).min(orig_end);
+                    }
+                }
             }
-            pos += hop_len;
-            frame_idx += 1;
         }
 
-        let (Some(fa), Some(la)) = (first_active, last_active) else {
-            continue;
-        };
-        let n_frames = frame_idx.max(1);
-        let lead_sil_ms = (fa as u64) * 10;
-        let tail_sil_ms = ((n_frames - 1).saturating_sub(la) as u64) * 10;
-
-        let mut new_start = if lead_sil_ms >= 30 {
-            orig_start + lead_sil_ms.saturating_sub(20)
-        } else {
-            orig_start
-        };
-        let mut new_end = if tail_sil_ms >= 40 {
-            orig_end.saturating_sub(tail_sil_ms.saturating_sub(30))
-        } else {
-            orig_end
-        };
-
-        // Keep at least 40 ms and preserve monotonic non-overlapping order.
-        if new_end < new_start + 40 {
-            let mid = (new_start + new_end) / 2;
-            new_start = mid.saturating_sub(20).max(orig_start);
-            new_end = (new_start + 40).min(orig_end);
-        }
+        // Preserve monotonic non-overlapping order for ALL words (including short/unvoiced ones)
+        // without collapsing overlapped spans to 0 ms (rust-perf-reviewer #11).
         if i > 0 && new_start < refined[i - 1].end_ms {
             new_start = refined[i - 1].end_ms;
-            if new_end < new_start {
-                new_end = new_start;
+            if new_end < new_start + 20 {
+                new_end = (new_start + 20).min(total_ms);
             }
         }
         refined[i].start_ms = new_start;
@@ -1269,6 +1270,39 @@ mod tests {
             !span.emphasized_words.iter().any(|e| e.word == "light"),
             "silence-bled 'light' must NOT trigger false elongation: {:?}",
             span.emphasized_words
+        );
+    }
+
+    #[test]
+    fn tighten_aligned_words_never_collapses_overlapping_words_to_zero() {
+        // MED-09: overlapping words (`prev.end_ms > cur.start_ms`) must keep positive active duration!
+        let sr = 16_000u32;
+        let mut audio = vec![0.0f32; sr as usize * 2];
+        for (k, slot) in audio[1600..12_800].iter_mut().enumerate() {
+            *slot = 0.2 * (2.0 * std::f32::consts::PI * 150.0 * k as f32 / sr as f32).sin();
+        }
+        let words = vec![
+            AlignedWord {
+                word: "premier".into(),
+                start_ms: 100,
+                end_ms: 500,
+                confidence: 0.9,
+                source_span: None,
+            },
+            AlignedWord {
+                word: "deuxième".into(),
+                start_ms: 420, // overlaps previous word by 80ms!
+                end_ms: 800,
+                confidence: 0.9,
+                source_span: None,
+            },
+        ];
+        let report = analyze_chapter(&audio, sr, &words, ProsodyConfig::default());
+        assert!(
+            report.words[1].active_duration_ms > 0
+                && report.words[1].end_ms > report.words[1].start_ms,
+            "overlapping word must not collapse to 0ms: {:?}",
+            report.words[1]
         );
     }
 }

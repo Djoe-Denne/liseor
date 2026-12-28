@@ -654,7 +654,7 @@ fn estimate_clip_word_bounds_ms(
     // Tokenize words identically to `audiobook_align::tokenize_french_words`, accumulating
     // relative speaking weight + post-word punctuation pause weight.
     let mut weights: Vec<(f32, f32)> = Vec::new();
-    for raw in block_text.split_whitespace() {
+    for raw in block_text.split(|c: char| c.is_whitespace() || matches!(c, '—' | '–' | '/')) {
         let trimmed = raw.trim_matches(|c: char| !c.is_alphabetic());
         if trimmed.is_empty() {
             continue;
@@ -874,5 +874,21 @@ mod tests {
         let (out, rep) = elongate_tonic_vowel_td_psola(&noise, sr, 0, 400, &tonic, 60);
         assert!(rep.is_none(), "unvoiced noise must be rejected cleanly");
         assert_eq!(out, noise);
+    }
+
+    #[test]
+    fn estimate_clip_word_bounds_splits_em_dash_and_slash_identically_to_align() {
+        let sr = 24_000u32;
+        let wav = vec![0.15f32; sr as usize];
+        let bounds = estimate_clip_word_bounds_ms(
+            &wav,
+            sr,
+            "Une ombre—vaste/lumière s’étendait devant eux.",
+        );
+        assert_eq!(
+            bounds.len(),
+            7,
+            "must split em-dash and slash tokens identically to audiobook_align::tokenize_french_words: {bounds:?}"
+        );
     }
 }

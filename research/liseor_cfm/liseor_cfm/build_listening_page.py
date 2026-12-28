@@ -1,25 +1,42 @@
-"""Auto-generate the clean latest-only listening UI (`index.html`) for Liseor-CFM v2.
+"""Auto-generate the clean latest-only listening UI (`index.html`) for Liseor (VoxCPM2 Mono & CFM v2).
 
 Enforces the user's strict UI contract:
-1. Keeps ONLY the latest generated audios (clears stale WAVs before copying).
-2. Shows ONE clean player per card.
-3. Displays VERBATIM what the engine sent to the checkpoint (Track A phonemes/timings +
-   Track B speaker/archetype/segment_kind/idiolect/emotions/vocal_modes + ODE hyperparams)
-   directly from `eval_wavs/compiled_prompts.json`.
+1. Keeps ONLY the latest generated audios (resolves the effective served WAV directory first,
+   fixes stale mounts/junctions safely, and clears ALL stale `*.wav` in the served directory
+   BEFORE copying the current run's WAVs).
+2. Uses content-hash cache-busting (`?v=<sha256_8>`) with `shutil.copyfile` so restored/copied
+   timestamps never serve stale cached audio in the browser (HIGH-09).
+3. Shows ONE clean `<audio>` player per card.
+4. Displays VERBATIM what the engine sent to the checkpoint (both `liseor_voxcpm2_mono` continuous
+   KV-cache traces and backward-compatible CFM Track A/B traces) directly from `compiled_prompts.json`.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
+import os
 from pathlib import Path
 import shutil
+import subprocess
 from typing import Any, Dict, List, Optional
 
 
 def _esc(val: Any) -> str:
     return html.escape(str(val), quote=True)
+
+
+def _sha256_short(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()[:10]
 
 
 def _fmt_dict(d: Dict[str, Any]) -> str:
@@ -34,22 +51,27 @@ def _fmt_dict(d: Dict[str, Any]) -> str:
     return ", ".join(parts)
 
 
+def _normalize_prompts_list(entry: Dict[str, Any]) -> List[Dict[str, Any]]:
+    if "compiled_prompts" in entry and isinstance(entry["compiled_prompts"], list):
+        return entry["compiled_prompts"]
+    if "compiled_prompt" in entry and isinstance(entry["compiled_prompt"], dict):
+        return [entry["compiled_prompt"]]
+    return []
+
+
 def _render_prompt_trace(entry: Dict[str, Any]) -> str:
+    is_mono_vox = entry.get("engine") == "liseor_voxcpm2_mono"
     inf = entry.get("inference") or {}
     inf_line = (
         f"solver={inf.get('solver', '?')} | nfe={inf.get('nfe', '?')} | "
         f"guidance={inf.get('guidance_mode', 'cfg')} (cfg={inf.get('cfg_scale', '?')}) | "
         f"temp={inf.get('temperature', '?')} | sway={inf.get('sway_coef', '?')} | seed={inf.get('seed', '?')} | "
         f"codec={entry.get('target_type', '?')} ({entry.get('sample_rate', '?')} Hz)"
+        + (f" | {entry['lora_summary']}" if entry.get("lora_summary") else "")
         + (" | purify_prefix=ON" if inf.get("purify_uncond_prefix") else "")
         + (" | streaming_vae=ON" if inf.get("streaming_vae") else "")
     )
-    prompts: List[Dict[str, Any]] = []
-    if "compiled_prompt" in entry and isinstance(entry["compiled_prompt"], dict):
-        prompts = [entry["compiled_prompt"]]
-    elif "compiled_prompts" in entry and isinstance(entry["compiled_prompts"], list):
-        prompts = entry["compiled_prompts"]
-
+    prompts = _normalize_prompts_list(entry)
     vmap = entry.get("voice_map") or {}
     kind_labels = {
         "dialogue": ("Dialogue", "kind-dlg"),
@@ -60,29 +82,43 @@ def _render_prompt_trace(entry: Dict[str, Any]) -> str:
 
     blocks_html: List[str] = []
     for p_idx, p in enumerate(prompts):
-        header = f"Fenêtre {p_idx + 1} (`{p.get('window_id', f'win_{p_idx}')}`) — {p.get('total_tokens', 0)} tokens (grille {p.get('subframe_ms', '?')} ms)"
+        unit_lbl = "patches" if is_mono_vox else "tokens"
+        header = (
+            f"Flux continu {p_idx + 1} (`{p.get('window_id', f'win_{p_idx}')}`) — "
+            f"{p.get('total_tokens', 0)} {unit_lbl} (grille {p.get('subframe_ms', '?')} ms)"
+            if is_mono_vox
+            else f"Fenêtre {p_idx + 1} (`{p.get('window_id', f'win_{p_idx}')}`) — "
+            f"{p.get('total_tokens', 0)} tokens (grille {p.get('subframe_ms', '?')} ms)"
+        )
         b_lines: List[str] = [f"<div class='trace-win'>{_esc(header)}</div>"]
         for bi, blk in enumerate(p.get("blocks") or []):
             spk = str(blk.get("speaker_id") or "")
-            vkey = str(blk.get("voice_key") or vmap.get(spk) or "")
+            vkey = str(blk.get("voice_key") or vmap.get(spk) or entry.get("single_anchor") or "")
             seg_k = str(blk.get("segment_kind") or "narration")
             k_lbl, k_cls = kind_labels.get(seg_k, (seg_k, "kind-nar"))
             nids = blk.get("node_ids") or []
             nid_str = f" | nodes={nids}" if nids else ""
             voice_str = f" -> {vkey}" if vkey else ""
+            unit_short = "p" if is_mono_vox else " tok"
             meta_line = (
-                f"Bloc #{bi + 1} | speaker={spk}{voice_str} | archetype={blk.get('archetype')} | "
-                f"lang={blk.get('lang')} ({blk.get('num_tokens')} tok){nid_str}"
+                f"{'Tour' if is_mono_vox else 'Bloc'} #{bi + 1} | speaker={spk}{voice_str} | archetype={blk.get('archetype')} | "
+                f"lang={blk.get('lang')} ({blk.get('num_tokens')}{unit_short}){nid_str}"
             )
             blk_text = str(blk.get("text") or "").strip()
+            disp_text = str(blk.get("display_text") or blk_text).strip()
+            respell_badge = (
+                f" <span class='respell-pill'>phonétisé → « {_esc(blk_text)} »</span>"
+                if (disp_text and blk_text and disp_text != blk_text)
+                else ""
+            )
             text_html = (
-                f"<div class='trace-text'><span class='kind-pill {k_cls}'>{_esc(k_lbl)}</span> « {_esc(blk_text)} »</div>"
-                if blk_text
+                f"<div class='trace-text'><span class='kind-pill {k_cls}'>{_esc(k_lbl)}</span> « {_esc(disp_text)} »{respell_badge}</div>"
+                if disp_text
                 else f"<div class='trace-text muted'><span class='kind-pill {k_cls}'>{_esc(k_lbl)}</span> <em>(silence / transition)</em></div>"
             )
-            idio_line = f"idiolect: {_fmt_dict(blk.get('idiolect') or {})}"
-            emo_line = f"emotions: {_fmt_dict(blk.get('emotions') or {})}"
-            mode_line = f"vocal_modes: {_fmt_dict(blk.get('vocal_modes') or {})}"
+            idio_line = f"{'telemetry' if is_mono_vox else 'idiolect'}: {_fmt_dict(blk.get('idiolect') or {})}"
+            emo_line = f"{'direction' if is_mono_vox else 'emotions'}: {_fmt_dict(blk.get('emotions') or {})}"
+            mode_line = f"{'controls' if is_mono_vox else 'vocal_modes'}: {_fmt_dict(blk.get('vocal_modes') or {})}"
             track_a = str(blk.get("track_a") or "")
             b_lines.append(
                 f"<div class='trace-block {k_cls}-border'>"
@@ -94,13 +130,70 @@ def _render_prompt_trace(entry: Dict[str, Any]) -> str:
             )
         blocks_html.append("".join(b_lines))
 
+    summary_txt = (
+        "Flux continu Mono-Lecteur VoxCPM2 (KV-Cache + AudioVAE v2 48 kHz — trace exacte envoyée au checkpoint)"
+        if is_mono_vox
+        else "Ce que le moteur envoie réellement au checkpoint (Track A + Track B + ODE)"
+    )
     return (
         "<details class='prompt-details' open>"
-        "<summary>Ce que le moteur envoie réellement au checkpoint (Track A + Track B + ODE)</summary>"
+        f"<summary>{_esc(summary_txt)}</summary>"
         f"<div class='trace-inf'>{_esc(inf_line)}</div>"
         + ("".join(blocks_html) if blocks_html else "<div class='trace-meta'>Aucun trace Track A/B (audio de validation brut)</div>")
         + "</details>"
     )
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    try:
+        st = os.lstat(path)
+        return bool(getattr(st, "st_reparse_tag", 0))
+    except OSError:
+        return False
+
+
+def _resolve_served_wavs_dir(web_root: Path, wavs_store_dir: Path, wavs_url_prefix: str) -> Path:
+    """Resolve and mount `web_root / wavs_url_prefix` cleanly so served WAVs ALWAYS match copied WAVs (CRIT-10)."""
+    web_root.mkdir(parents=True, exist_ok=True)
+    wavs_store_dir.mkdir(parents=True, exist_ok=True)
+    mount_path = web_root / wavs_url_prefix
+
+    if os.path.lexists(mount_path):
+        try:
+            same_target = mount_path.exists() and (mount_path.resolve() == wavs_store_dir.resolve())
+        except OSError:
+            same_target = False
+        if same_target:
+            return wavs_store_dir
+
+        # Stale or dangling junction/symlink pointing elsewhere -> remove link safely (never deletes target contents)
+        if _is_reparse_or_symlink(mount_path):
+            try:
+                mount_path.rmdir()
+            except OSError:
+                mount_path.unlink(missing_ok=True)
+        else:
+            # Pre-existing real directory inside web_root -> serve directly from it so no stale files remain!
+            mount_path.mkdir(parents=True, exist_ok=True)
+            return mount_path
+
+    if mount_path.resolve() != wavs_store_dir.resolve():
+        try:
+            if os.name == "nt":
+                subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(mount_path), str(wavs_store_dir)],
+                    check=True,
+                    capture_output=True,
+                )
+            else:
+                os.symlink(str(wavs_store_dir), str(mount_path), target_is_directory=True)
+            return wavs_store_dir
+        except Exception:
+            mount_path.mkdir(parents=True, exist_ok=True)
+            return mount_path
+    return wavs_store_dir
 
 
 def build_listening_page(
@@ -111,29 +204,21 @@ def build_listening_page(
     wavs_url_prefix: str = "latest_wavs",
     run_label: Optional[str] = None,
 ) -> Path:
-    """Copy ONLY the latest run's WAVs into `wavs_store_dir` and write a clean `index.html`."""
+    """Copy ONLY the latest run's WAVs into the served directory and write a clean `index.html`."""
     run_dir = Path(run_dir)
     web_root = Path(web_root)
     wavs_store_dir = Path(wavs_store_dir)
     eval_dir = run_dir / "eval_wavs"
     diag_dir = run_dir / "diag_wavs"
 
-    # 1. Clear ALL stale WAVs in wavs_store_dir so ONLY the latest run exists!
-    wavs_store_dir.mkdir(parents=True, exist_ok=True)
-    for old_wav in wavs_store_dir.glob("*.wav"):
+    # 1. Resolve final served directory FIRST, then clear ALL stale WAVs in it (CRIT-10 fix!)
+    effective_wavs_dir = _resolve_served_wavs_dir(web_root, wavs_store_dir, wavs_url_prefix)
+    for old_wav in effective_wavs_dir.glob("*.wav"):
         old_wav.unlink(missing_ok=True)
-
-    # Ensure `web_root / wavs_url_prefix` points to `wavs_store_dir` (clean directory or NTFS junction)
-    mount_path = web_root / wavs_url_prefix
-    if mount_path.resolve() != wavs_store_dir.resolve():
-        if not mount_path.exists():
-            try:
-                import subprocess
-
-                subprocess.run(["cmd", "/c", "mklink", "/J", str(mount_path), str(wavs_store_dir)], check=True, capture_output=True)
-            except Exception:
-                mount_path.mkdir(parents=True, exist_ok=True)
-                wavs_store_dir = mount_path
+    # Also clean wavs_store_dir if fallback targeted mount_path
+    if effective_wavs_dir.resolve() != wavs_store_dir.resolve() and wavs_store_dir.is_dir():
+        for old_wav in wavs_store_dir.glob("*.wav"):
+            old_wav.unlink(missing_ok=True)
 
     # 2. Load metadata reports
     model_cfg: Dict[str, Any] = {}
@@ -145,6 +230,11 @@ def build_listening_page(
     wer_rep: Dict[str, Any] = {}
     if (run_dir / "wer_report.json").is_file():
         wer_rep = json.loads((run_dir / "wer_report.json").read_text(encoding="utf-8"))
+    telemetry_rep: List[Dict[str, Any]] = []
+    if (run_dir / "telemetry_report.json").is_file():
+        raw_tel = json.loads((run_dir / "telemetry_report.json").read_text(encoding="utf-8"))
+        if isinstance(raw_tel, list):
+            telemetry_rep = raw_tel
     prompts_map: Dict[str, Dict[str, Any]] = {}
     if (eval_dir / "compiled_prompts.json").is_file():
         prompts_map = json.loads((eval_dir / "compiled_prompts.json").read_text(encoding="utf-8"))
@@ -153,7 +243,7 @@ def build_listening_page(
         str(f.get("file")): f for f in (wer_rep.get("files") or [])
     }
 
-    # 3. Copy latest diag WAVs (D0/D1/D2) + eval WAVs (00..10)
+    # 3. Copy latest diag WAVs + eval WAVs using `copyfile` + SHA-256 cache-busting (HIGH-09)
     diag_cards: List[str] = []
     if diag_dir.is_dir():
         diag_titles = {
@@ -163,29 +253,31 @@ def build_listening_page(
             "D2_val_model_pred_dur.wav": ("D2 — Liseor-CFM v2 sur passage validation (durées prédites 100 % autonomes)", "Notre checkpoint V2 prédisant lui-même durées + prosodie sur le passage unseen."),
         }
         for wf in sorted(diag_dir.glob("*.wav")):
-            dst = wavs_store_dir / wf.name
-            shutil.copy2(wf, dst)
+            dst = effective_wavs_dir / wf.name
+            shutil.copyfile(wf, dst)
             title, desc = diag_titles.get(wf.name, (wf.name, "Sonde de validation"))
             spec = wer_rep.get("spectral_sharpness") or {}
             extra = (
                 f"Val speaker: {spec.get('val_speaker_id', '?')} | z_std_ratio={spec.get('z_std_ratio', '?')} | "
                 f"z_tgrad_ratio={spec.get('z_tgrad_ratio', '?')}"
             ) if spec else ""
-            ts = int(dst.stat().st_mtime)
+            ver = _sha256_short(dst)
             diag_cards.append(
                 "<div class='card'>"
                 f"<h3>{_esc(title)}</h3>"
                 f"<p class='desc'>{_esc(desc)}</p>"
                 + (f"<div class='meta-pill'>{_esc(extra)}</div>" if extra else "")
-                + f"<audio controls preload='metadata' src='{_esc(wavs_url_prefix)}/{_esc(wf.name)}?v={ts}'></audio>"
+                + f"<audio controls preload='metadata' src='{_esc(wavs_url_prefix)}/{_esc(wf.name)}?v={ver}'></audio>"
                 "</div>"
             )
 
     eval_cards: List[str] = []
+    existing_eval_files: List[str] = []
     if eval_dir.is_dir():
         for wf in sorted(eval_dir.glob("*.wav")):
-            dst = wavs_store_dir / wf.name
-            shutil.copy2(wf, dst)
+            existing_eval_files.append(wf.name)
+            dst = effective_wavs_dir / wf.name
+            shutil.copyfile(wf, dst)
             p_entry = prompts_map.get(wf.name) or {"file": wf.name, "title": wf.name}
             w_entry = wer_by_file.get(wf.name)
             wer_badge = ""
@@ -200,39 +292,62 @@ def build_listening_page(
             src_txt = p_entry.get("source_text", "")
             mode_val = p_entry.get("mode")
             vmap = p_entry.get("voice_map") or {}
+            prompts_list = _normalize_prompts_list(p_entry)
+
+            # Fix MED-01 & mono-reader pill: always show single_anchor / reader / matching voices
             cast_pill = ""
-            if mode_val or vmap:
-                # Keep voice pill concise: only show voices actually used in compiled_prompts if present
-                used_spks = set()
-                for tr in (p_entry.get("compiled_prompts") or []):
-                    for blk in (tr.get("blocks") or []):
-                        if blk.get("speaker_id"):
-                            used_spks.add(str(blk["speaker_id"]))
-                v_items = [(k, v) for k, v in vmap.items() if (not used_spks or k in used_spks)]
+            is_mono_vox = p_entry.get("engine") == "liseor_voxcpm2_mono"
+            if is_mono_vox:
+                pill_parts = [
+                    f"Ancre unique : {p_entry.get('single_anchor', '?')}",
+                    f"{p_entry.get('vae_passes', 1)} passe AudioVAE v2 48 kHz ({p_entry.get('hard_breaks', 0)} coupures)",
+                ]
+                if p_entry.get("lora_summary"):
+                    pill_parts.append(str(p_entry["lora_summary"]))
+                if p_entry.get("kv_evictions") is not None:
+                    pill_parts.append(f"KV evictions: {p_entry['kv_evictions']}")
+                cast_pill = f"<div class='meta-pill'>{_esc(' | '.join(pill_parts))}</div>"
+            elif mode_val or vmap:
+                used_spks = {
+                    str(blk["speaker_id"])
+                    for tr in prompts_list
+                    for blk in (tr.get("blocks") or [])
+                    if blk.get("speaker_id")
+                }
+                v_items = [(k, v) for k, v in vmap.items() if (not used_spks or k in used_spks or k in ("reader", "single_anchor"))]
+                if not v_items and vmap:
+                    v_items = list(vmap.items())
                 v_str = ", ".join(f"{k}={v}" for k, v in v_items) if v_items else ""
                 pill_txt = (f"mode={mode_val}" if mode_val else "") + (f" | {v_str}" if v_str else "")
                 if pill_txt:
                     cast_pill = f"<div class='meta-pill'>{_esc(pill_txt)}</div>"
+
             has_block_texts = any(
                 bool(str(blk.get("text") or "").strip())
-                for tr in (p_entry.get("compiled_prompts") or ([p_entry["compiled_prompt"]] if isinstance(p_entry.get("compiled_prompt"), dict) else []))
+                for tr in prompts_list
                 for blk in (tr.get("blocks") or [])
             )
-            n_wins = len(p_entry.get("compiled_prompts") or [])
-            n_blks = sum(len(tr.get("blocks") or []) for tr in (p_entry.get("compiled_prompts") or []))
+            n_wins = len(prompts_list)
+            n_blks = sum(len(tr.get("blocks") or []) for tr in prompts_list)
             if has_block_texts:
-                src_html = f"<p class='source-txt'><span class='dur'>Durée : <strong>{dur_s} s</strong> · {n_wins} fenêtres · {n_blks} blocs (texte exact affiché ci-dessous par fenêtre et par bloc)</span></p>"
+                blk_lbl = "tours continus" if is_mono_vox else "blocs"
+                src_html = (
+                    f"<p class='source-txt'><span class='dur'>Durée : <strong>{dur_s} s</strong> · "
+                    f"{n_wins} {'flux' if is_mono_vox else 'fenêtres'} · {n_blks} {blk_lbl} "
+                    "(texte exact affiché ci-dessous)</span></p>"
+                )
             elif src_txt:
                 src_html = f"<p class='source-txt'><strong>Texte cible :</strong> « {_esc(src_txt)} » <span class='dur'>({dur_s} s)</span></p>"
             else:
                 src_html = ""
-            ts = int(dst.stat().st_mtime)
+
+            ver = _sha256_short(dst)
             eval_cards.append(
                 "<div class='card'>"
                 f"<div class='card-head'><h3>{_esc(p_entry.get('title', wf.name))}</h3>{wer_badge}</div>"
                 + cast_pill
                 + src_html
-                + f"<audio controls preload='metadata' src='{_esc(wavs_url_prefix)}/{_esc(wf.name)}?v={ts}'></audio>"
+                + f"<audio controls preload='metadata' src='{_esc(wavs_url_prefix)}/{_esc(wf.name)}?v={ver}'></audio>"
                 + hyp_html
                 + _render_prompt_trace(p_entry)
                 + "</div>"
@@ -241,7 +356,13 @@ def build_listening_page(
     audio_meta = model_cfg.get("audio") or {}
     codec_str = f"{audio_meta.get('target_type', 'audiovae_48k')} ({audio_meta.get('sample_rate', 48000)} Hz)"
     spec_s = wer_rep.get("spectral_sharpness") or {}
-    title_str = run_label or f"Liseor-CFM v2 — {run_dir.name}"
+    title_str = run_label or f"Liseor — {run_dir.name}"
+    existing_set = set(existing_eval_files)
+    is_mono_run = any(
+        isinstance(prompts_map.get(fn), dict) and prompts_map[fn].get("engine") == "liseor_voxcpm2_mono"
+        for fn in existing_eval_files
+    )
+
     if wer_rep or verify_rep:
         kpi_items = [
             ("Run actif", title_str),
@@ -253,9 +374,35 @@ def build_listening_page(
             ("Étirement vaste", f"{verify_rep.get('stretch_ratio', '?')}x"),
             ("Whisper vs Shout", f"{verify_rep.get('whisper_vs_shout_rms_db', '?')} dB"),
         ]
+    elif is_mono_run:
+        tot_dur = sum(
+            float((prompts_map.get(fn) or {}).get("duration_s") or 0.0)
+            for fn in existing_eval_files
+        )
+        max_dyn = max((float(t.get("dyn_range_db") or 0.0) for t in telemetry_rep if t.get("file") in existing_set), default=0.0)
+        max_p_err = max((int(t.get("max_pause_err_ms") or 0) for t in telemetry_rep if t.get("file") in existing_set), default=0)
+        total_breaks = sum(int(t.get("hard_breaks") or 0) for t in telemetry_rep if t.get("file") in existing_set)
+        kpi_items = [
+            ("Run actif", title_str),
+            ("Architecture", "Mono-Lecteur Continu (1 ancre / 1 passe AudioVAE)"),
+            ("Codec / Sortie", codec_str),
+            ("Scènes générées", str(len(eval_cards))),
+            ("Durée audio totale", f"{int(tot_dur // 60)} min {tot_dur % 60:.1f} s"),
+            ("Dynamique max", f"{max_dyn:.1f} dB"),
+            ("Erreur horloge max", f"{max_p_err} ms (coupures: {total_breaks})"),
+        ]
     else:
-        tot_dur = sum(float(v.get("duration_s") or 0.0) for v in prompts_map.values() if isinstance(v, dict))
-        modes = sorted({str(v.get("mode")) for v in prompts_map.values() if isinstance(v, dict) and v.get("mode")})
+        tot_dur = sum(
+            float((prompts_map.get(fn) or {}).get("duration_s") or 0.0)
+            for fn in existing_eval_files
+        )
+        modes = sorted(
+            {
+                str((prompts_map.get(fn) or {}).get("mode"))
+                for fn in existing_eval_files
+                if (prompts_map.get(fn) or {}).get("mode")
+            }
+        )
         kpi_items = [
             ("Run actif", title_str),
             ("Codec / Sortie", codec_str),
@@ -298,6 +445,7 @@ def build_listening_page(
   .badge.bad {{ background:rgba(248,81,73,0.18); color:var(--bad); border:1px solid rgba(248,81,73,0.4); }}
   .whisper-hyp {{ font-size:0.86rem; color:var(--muted); background:#0b0f14; border:1px solid #21262d; border-radius:8px; padding:7px 10px; margin-bottom:10px; }}
   .meta-pill {{ display:inline-block; font-size:0.8rem; color:var(--accent); background:rgba(88,166,255,0.1); border:1px solid rgba(88,166,255,0.28); padding:3px 9px; border-radius:8px; margin-bottom:8px; }}
+  .respell-pill {{ display:inline-block; font-size:0.74rem; color:#e3b341; background:rgba(210,153,34,0.14); border:1px solid rgba(210,153,34,0.38); padding:1px 7px; border-radius:6px; margin-left:6px; }}
   .prompt-details {{ background:#0b0f14; border:1px solid #262c36; border-radius:9px; padding:10px 12px; margin-top:6px; }}
   .prompt-details summary {{ cursor:pointer; font-weight:600; font-size:0.86rem; color:#79c0ff; }}
   .trace-inf {{ font-family:ui-monospace,Consolas,monospace; font-size:0.78rem; color:#a5d6ff; margin:8px 0; padding:5px 8px; background:#121821; border-radius:6px; }}
@@ -321,7 +469,7 @@ def build_listening_page(
 </head>
 <body>
   <h1>{_esc(title_str)}</h1>
-  <p class="sub">Uniquement les derniers audios générés (1 lecteur par carte) + trace exacte Track A / Track B / ODE envoyée au checkpoint.</p>
+  <p class="sub">Uniquement les derniers audios générés (1 lecteur par carte) + trace exacte envoyée au checkpoint.</p>
   <div class="kpis">{kpi_html}</div>
   {(f"<h2>Sondes de validation (D0 Plafond Codec vs D1 / D2 Modèle)</h2>{''.join(diag_cards)}" if diag_cards else "")}
   <h2>Scènes dramatiques &amp; tests (avec prompts compilés exacts)</h2>
@@ -337,7 +485,7 @@ def build_listening_page(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Build clean latest-only Liseor-CFM v2 listening UI.")
+    ap = argparse.ArgumentParser(description="Build clean latest-only Liseor listening UI.")
     ap.add_argument("--run-dir", type=Path, required=True)
     ap.add_argument("--web-root", type=Path, required=True)
     ap.add_argument("--wavs-store-dir", type=Path, required=True)
