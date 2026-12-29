@@ -630,7 +630,7 @@ item [2]:
         vocab = PhonemeVocab()
         ac = AudioConfig()
         comp = DagToScoreCompiler(vocab=vocab, g2p=FrenchG2P("rules"), audio_cfg=ac, emit_punct_tokens=True)
-        cast = {"lead": CharacterProfile("lead", archetype="female_young_bright", base_pace_ratio=1.08)}
+        cast = {"lead": CharacterProfile("lead", archetype="female_young_bright", base_pace_ratio=1.18, f0_rel_median_st=1.8)}
         ood_plan = comp.compile_nodes(
             [
                 {"node_id": 1, "fr_text": "Reculez vite, c'est dangereux.", "segment_kind": "dialogue", "speaker_id": "lead", "directive": {"emotion": "fear"}},

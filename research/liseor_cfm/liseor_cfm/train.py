@@ -158,12 +158,14 @@ def save_checkpoint(
     optimizer: torch.optim.Optimizer,
     model_cfg: ModelConfig,
     best_val_loss: float = float("inf"),
+    no_improve_evals: int = 0,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
         {
             "step": step,
             "best_val_loss": float(best_val_loss),
+            "no_improve_evals": int(no_improve_evals),
             "model": model.state_dict(),
             "ema_model": ema_model.state_dict(),
             "optimizer": optimizer.state_dict(),
@@ -192,6 +194,28 @@ def _attach_latent_stats_if_needed(model_cfg: ModelConfig, train_manifest: str |
     return replace(model_cfg, audio=new_audio)
 
 
+def save_ema_inference_checkpoint(
+    path: Path,
+    step: int,
+    ema_model: LiseorCFM,
+    model_cfg: ModelConfig,
+    best_val_loss: float = float("inf"),
+) -> None:
+    """Save compact EMA-only inference weights (~440 MB fp32 for 110M) for fast sync & local Studio UI."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(".pt.tmp")
+    torch.save(
+        {
+            "step": step,
+            "best_val_loss": float(best_val_loss),
+            "ema_model": ema_model.state_dict(),
+            "model_config": model_cfg.to_dict(),
+        },
+        tmp_path,
+    )
+    tmp_path.replace(path)
+
+
 def train(
     train_manifest: str | Path,
     out_dir: str | Path,
@@ -203,6 +227,8 @@ def train(
     preload_ram: bool = False,
     compile_model: bool = False,
     use_mas: bool = False,
+    early_stop_patience: int = 0,
+    early_stop_min_step: int = 0,
 ) -> Path:
     torch.manual_seed(train_cfg.seed)
     np.random.seed(train_cfg.seed)
@@ -296,6 +322,7 @@ def train(
 
     start_step = 0
     best_val_loss = float("inf")
+    no_improve_evals = 0
     if resume_ckpt is not None:
         raw_model.load_state_dict(resume_ckpt["model"])  # type: ignore[arg-type]
         ema_model.load_state_dict(resume_ckpt["ema_model"])  # type: ignore[arg-type]
@@ -303,6 +330,7 @@ def train(
         optimizer.load_state_dict(resume_ckpt["optimizer"])  # type: ignore[arg-type]
         start_step = int(resume_ckpt["step"])  # type: ignore[arg-type]
         best_val_loss = float(resume_ckpt.get("best_val_loss", float("inf")))  # type: ignore[arg-type]
+        no_improve_evals = int(resume_ckpt.get("no_improve_evals", 0))  # type: ignore[arg-type]
 
     model = raw_model
     if compile_model and device.type == "cuda":
@@ -407,6 +435,7 @@ def train(
             )
             if val_score < best_val_loss:
                 best_val_loss = val_score
+                no_improve_evals = 0
                 save_checkpoint(
                     out_path / "ckpt_best.pt",
                     step,
@@ -415,7 +444,26 @@ def train(
                     optimizer,
                     model_cfg,
                     best_val_loss=best_val_loss,
+                    no_improve_evals=no_improve_evals,
                 )
+                save_ema_inference_checkpoint(
+                    out_path / "ckpt_best_ema.pt",
+                    step,
+                    ema_model,
+                    model_cfg,
+                    best_val_loss=best_val_loss,
+                )
+                print(f"  [BEST step {step}] val_score={val_score:.4f} (saved ckpt_best.pt + ckpt_best_ema.pt)", flush=True)
+            else:
+                if step >= early_stop_min_step:
+                    no_improve_evals += 1
+                if early_stop_patience > 0 and step >= early_stop_min_step and no_improve_evals >= early_stop_patience:
+                    print(
+                        f"  [EARLY_STOP step {step}] val_score={val_score:.4f} did not beat best={best_val_loss:.4f} "
+                        f"for {no_improve_evals} consecutive evals (patience={early_stop_patience}). Stopping cleanly.",
+                        flush=True,
+                    )
+                    break
 
         if step % train_cfg.save_every == 0 or step == train_cfg.max_steps:
             save_checkpoint(
@@ -426,6 +474,7 @@ def train(
                 optimizer,
                 model_cfg,
                 best_val_loss=best_val_loss,
+                no_improve_evals=no_improve_evals,
             )
 
     final_ckpt = out_path / "ckpt_final.pt"
@@ -437,6 +486,7 @@ def train(
         optimizer,
         model_cfg,
         best_val_loss=best_val_loss,
+        no_improve_evals=no_improve_evals,
     )
     return final_ckpt
 
@@ -466,6 +516,8 @@ def main() -> None:
     parser.add_argument("--preload-ram", action="store_true")
     parser.add_argument("--compile", action="store_true")
     parser.add_argument("--use-mas", action="store_true")
+    parser.add_argument("--early-stop-patience", type=int, default=0)
+    parser.add_argument("--early-stop-min-step", type=int, default=0)
     parser.add_argument("--resume", default=None)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--precision", choices=("bf16", "fp32"), default="bf16")
@@ -512,6 +564,8 @@ def main() -> None:
         preload_ram=args.preload_ram,
         compile_model=args.compile,
         use_mas=args.use_mas,
+        early_stop_patience=args.early_stop_patience,
+        early_stop_min_step=args.early_stop_min_step,
     )
 
 
