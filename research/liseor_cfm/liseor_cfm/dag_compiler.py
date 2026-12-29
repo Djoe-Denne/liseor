@@ -145,6 +145,7 @@ class UtterancePlan:
     def to_debug_summary(self) -> Dict[str, Any]:
         """Return exact human-readable Track A + Track B trace actually sent to the checkpoint."""
         blocks: List[Dict[str, Any]] = []
+        emitted_texts: set = set()
         cur_key = None
         buf: List[PhonemeStep] = []
 
@@ -175,7 +176,9 @@ class UtterancePlan:
                         seen_nodes.add(nk)
                         if t.node_id is not None:
                             node_ids_blk.append(int(t.node_id))
-                        texts_blk.append(t.source_text)
+                        if nk not in emitted_texts:
+                            emitted_texts.add(nk)
+                            texts_blk.append(t.source_text)
             blocks.append({
                 "speaker_id": spk,
                 "archetype": ARCHETYPE_NAMES[arch] if 0 <= arch < len(ARCHETYPE_NAMES) else str(arch),
@@ -424,6 +427,7 @@ class DagToScoreCompiler:
             idiolect: np.ndarray,
             emotion: np.ndarray,
             vocal_mode: np.ndarray,
+            node_id: Optional[int] = None,
         ) -> None:
             """Append `<sil>` while coalescing adjacent `<sil>` tokens (M-3 fix).
 
@@ -449,6 +453,7 @@ class DagToScoreCompiler:
                     emotion=emotion,
                     vocal_mode=vocal_mode,
                     duration_override_frames=u,
+                    node_id=node_id,
                 )
             )
 
@@ -492,6 +497,7 @@ class DagToScoreCompiler:
                     idiolect=idiolect,
                     emotion=emo,
                     vocal_mode=mode,
+                    node_id=node_id,
                 )
 
             patch = patch_map.get(node_id)
@@ -533,6 +539,7 @@ class DagToScoreCompiler:
                         idiolect=idiolect,
                         emotion=emo,
                         vocal_mode=mode,
+                        node_id=node_id,
                     )
             if breath_ms > 0:
                 b_units = _ms_to_units(breath_ms, min_u=2)
@@ -554,6 +561,7 @@ class DagToScoreCompiler:
                         emotion=emo,
                         vocal_mode=mode,
                         duration_override_frames=b_units,
+                        node_id=node_id,
                     )
                 )
 
@@ -605,6 +613,7 @@ class DagToScoreCompiler:
                             idiolect=idiolect,
                             emotion=emo,
                             vocal_mode=mode,
+                            node_id=node_id,
                         )
                     elif prev_low in _NASAL_HIATUS_WORDS and _starts_with_liaison_vowel(wp.surface):
                         _append_sil(
@@ -616,6 +625,7 @@ class DagToScoreCompiler:
                             idiolect=idiolect,
                             emotion=emo,
                             vocal_mode=mode,
+                            node_id=node_id,
                         )
 
                 # If DAG projected a word-level emphasis without explicit phoneme index,
@@ -708,6 +718,7 @@ class DagToScoreCompiler:
                             idiolect=idiolect,
                             emotion=emo,
                             vocal_mode=mode,
+                            node_id=node_id,
                         )
 
             if pause_after > 0:
@@ -720,6 +731,7 @@ class DagToScoreCompiler:
                     idiolect=idiolect,
                     emotion=emo,
                     vocal_mode=mode,
+                    node_id=node_id,
                 )
 
         # Trailing `<sil>` pad (240 ms = 6 AudioVAE frames in v2, 100 ms legacy Mel) so
@@ -736,6 +748,7 @@ class DagToScoreCompiler:
                 idiolect=last.idiolect,
                 emotion=last.emotion,
                 vocal_mode=last.vocal_mode,
+                node_id=last.node_id,
             )
 
         return UtterancePlan(

@@ -898,6 +898,50 @@ class TestProsodyTranslatorAndStudioCPU(unittest.TestCase):
             phs = g.phonemize_words(w)[0].phonemes
             self.assertFalse(phs[:2] == ("e", "n") and phs[-2:] == ("f", "ʁ"))
 
+    def test_narrator_attribution_f0_locked_and_trace_never_duplicates_sentences(self) -> None:
+        from liseor_cfm.config import AudioConfig
+        from liseor_cfm.dag_compiler import CharacterProfile, DagToScoreCompiler
+        from liseor_cfm.phonemes import FrenchG2P, PhonemeVocab
+        from liseor_cfm.prosody_translator import ProsodyNodeInput, decode_prosody_to_tags, extract_text_cues
+
+        # Attribution & narration must never get baritone F0 shifts from ML z_f0
+        nd_att = ProsodyNodeInput(node_id=1, fr_text="a expliqué le capitaine.", segment_kind="attribution", speaker_id="narrator")
+        dec_att = decode_prosody_to_tags(nd_att, {"fr_z_rms": 0.0, "fr_z_f0": -1.8, "fr_z_rate": 0.0, "fr_log_pause_after_ms": 5.5, "fr_z_a": 0.0, "fr_z_d": 0.0, "fr_z_v": 0.0}, extract_text_cues(nd_att)[1])
+        self.assertEqual(dec_att["f0_shift_st"], 0.0)
+        nd_nar = ProsodyNodeInput(node_id=2, fr_text="La pluie tombait.", segment_kind="narration", speaker_id="narrator")
+        dec_nar = decode_prosody_to_tags(nd_nar, {"fr_z_rms": 0.0, "fr_z_f0": -1.5, "fr_z_rate": 0.0, "fr_log_pause_after_ms": 5.5, "fr_z_a": 0.0, "fr_z_d": 0.0, "fr_z_v": 0.0}, extract_text_cues(nd_nar)[1])
+        self.assertEqual(dec_nar["f0_shift_st"], 0.0)
+
+        # Every <sil> inside compile_nodes must carry its owning node_id -> 0 duplicate sentences in trace!
+        comp = DagToScoreCompiler(
+            vocab=PhonemeVocab(),
+            g2p=FrenchG2P(backend="rules"),
+            audio_cfg=AudioConfig.audiovae_48k(),
+            emit_punct_tokens=True,
+            natural_punct_pauses=True,
+        )
+        cast = {
+            "narrator": CharacterProfile("narrator", archetype="narrator_deep_gravel"),
+            "alice": CharacterProfile("alice", archetype="narrator_deep_gravel"),
+        }
+        plan = comp.compile_nodes(
+            [
+                {"node_id": 10, "fr_text": "Boum, boum, boum.", "segment_kind": "narration", "speaker_id": "narrator", "pause_after_ms": 400},
+                {"node_id": 11, "fr_text": "Allez, recrue, ouvre.", "segment_kind": "dialogue", "speaker_id": "alice", "pause_after_ms": 400},
+            ],
+            cast=cast,
+        )
+        # All steps must have a non-None node_id
+        self.assertTrue(all(st.node_id is not None for st in plan.steps))
+        # Post-modify per node_id (simulating full-chapter renderer): trace must show each sentence ONCE!
+        for st in plan.steps:
+            st.idiolect = st.idiolect.copy()
+            st.idiolect[0] = 0.90 if st.node_id == 10 else 1.02
+        dbg = plan.to_debug_summary()
+        texts = [b["text"] for b in dbg["blocks"] if b.get("text")]
+        self.assertEqual(texts, ["Boum, boum, boum.", "Allez, recrue, ouvre."])
+        self.assertEqual(dbg["blocks"][1]["speaker_id"], "alice")
+
 
 if __name__ == "__main__":
     unittest.main()

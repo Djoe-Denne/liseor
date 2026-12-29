@@ -420,7 +420,13 @@ def decode_prosody_to_tags(
         mode_intensity = 0.45
 
     pace_scale = float(np.clip(1.0 + 0.08 * z_rate, 0.82, 1.25))
-    f0_shift_st = 0.0 if is_mono else float(np.clip(z_f0 * 1.4, -3.5, 3.5))
+    # Keep narrator narration/attribution pitch neutral (plus Glokta Rule on internal_monologue)
+    # so short incises (`a expliqué X.`) never receive sudden baritone F0 overrides!
+    f0_shift_st = (
+        0.0
+        if (is_mono or kind in ("narration", "attribution"))
+        else float(np.clip(z_f0 * 1.4, -3.5, 3.5))
+    )
     energy_z = float(np.clip(z_rms, -2.0, 2.0))
     breath_before_ms = 160 if (vocal_mode in ("shout", "tremor") or (emotion in ("fear", "anger") and intensity >= 0.72)) else 0
 
