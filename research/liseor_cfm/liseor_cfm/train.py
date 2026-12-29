@@ -223,6 +223,7 @@ def train(
     train_cfg: TrainConfig,
     val_manifest: Optional[str | Path] = None,
     resume_from: Optional[str | Path] = None,
+    init_weights_from: Optional[str | Path] = None,
     device_str: str = "auto",
     preload_ram: bool = False,
     compile_model: bool = False,
@@ -246,17 +247,25 @@ def train(
         torch.backends.cudnn.benchmark = True
 
     # H-7 fix: load & validate checkpoint config BEFORE writing model_config.json or building model!
+    if resume_from and init_weights_from:
+        raise ValueError("Cannot pass both resume_from and init_weights_from")
     resume_ckpt: Optional[Dict[str, object]] = None
-    if resume_from:
-        resume_ckpt = torch.load(resume_from, map_location=device, weights_only=False)
-        if "model_config" in resume_ckpt and isinstance(resume_ckpt["model_config"], dict):
-            ckpt_cfg = ModelConfig.from_dict(resume_ckpt["model_config"])
+    init_ckpt: Optional[Dict[str, object]] = None
+    src_ckpt_path = resume_from or init_weights_from
+    if src_ckpt_path:
+        loaded_ckpt = torch.load(src_ckpt_path, map_location=device, weights_only=False)
+        if "model_config" in loaded_ckpt and isinstance(loaded_ckpt["model_config"], dict):
+            ckpt_cfg = ModelConfig.from_dict(loaded_ckpt["model_config"])
             if ckpt_cfg.audio.target_type != model_cfg.audio.target_type:
                 raise ValueError(
-                    f"Resume checkpoint target_type={ckpt_cfg.audio.target_type!r} mismatches requested "
+                    f"Checkpoint target_type={ckpt_cfg.audio.target_type!r} mismatches requested "
                     f"model_cfg.audio.target_type={model_cfg.audio.target_type!r}"
                 )
             model_cfg = ckpt_cfg
+        if resume_from:
+            resume_ckpt = loaded_ckpt
+        else:
+            init_ckpt = loaded_ckpt
 
     model_cfg = _attach_latent_stats_if_needed(model_cfg, train_manifest)
 
@@ -331,6 +340,12 @@ def train(
         start_step = int(resume_ckpt["step"])  # type: ignore[arg-type]
         best_val_loss = float(resume_ckpt.get("best_val_loss", float("inf")))  # type: ignore[arg-type]
         no_improve_evals = int(resume_ckpt.get("no_improve_evals", 0))  # type: ignore[arg-type]
+    elif init_ckpt is not None:
+        init_sd = init_ckpt.get("ema_model") or init_ckpt.get("model") or init_ckpt
+        raw_model.load_state_dict(init_sd)  # type: ignore[arg-type]
+        ema_model.load_state_dict(init_sd)  # type: ignore[arg-type]
+        ema_model.eval()
+        print(f"[liseor-cfm] Warm-start initialized weights from {init_weights_from} (fresh step=0 & optimizer)", flush=True)
 
     model = raw_model
     if compile_model and device.type == "cuda":
@@ -519,6 +534,7 @@ def main() -> None:
     parser.add_argument("--early-stop-patience", type=int, default=0)
     parser.add_argument("--early-stop-min-step", type=int, default=0)
     parser.add_argument("--resume", default=None)
+    parser.add_argument("--init-weights", default=None, help="Warm-start weights from EMA/model ckpt with fresh optimizer & step=0")
     parser.add_argument("--device", default="auto")
     parser.add_argument("--precision", choices=("bf16", "fp32"), default="bf16")
     args = parser.parse_args()
@@ -560,6 +576,7 @@ def main() -> None:
         model_cfg=m_cfg,
         train_cfg=t_cfg,
         resume_from=args.resume,
+        init_weights_from=args.init_weights,
         device_str=args.device,
         preload_ram=args.preload_ram,
         compile_model=args.compile,
