@@ -103,10 +103,14 @@ class SceneTurnSpec:
     is_paragraph_start: bool = False
     display_text: Optional[str] = None
     source_node_id: Optional[int] = None
+    anchor_key: Optional[str] = None  # optional same-mic derived anchor key ("narr"|"char_low"|...)
+    lora_scale_override: Optional[float] = None  # optional per-turn LoRA scale (applied on clean KV prefill)
+    instruction_en: Optional[str] = None  # optional English acting cue (used on lora=0.0 shouts/whispers & CosyVoice 3)
 
-    def formatted_prompt(self) -> str:
+    def formatted_prompt(self, *, use_english: bool = False) -> str:
         """Build `({inst}) {spoken_text}` with strict single-leading-parenthesis guarantee."""
-        inst = sanitize_instruction_text(self.instruction)
+        raw_inst = self.instruction_en if (use_english and self.instruction_en) else self.instruction
+        inst = sanitize_instruction_text(raw_inst)
         txt = sanitize_spoken_text(self.text)
         return f"({inst}) {txt}" if inst else txt
 
@@ -252,6 +256,7 @@ def compile_turn_instruction(
     ears_clip_stem: Optional[str] = None,
     seed: int = 0,
     allow_empty_neutral_prob: float = 0.0,
+    max_instruction_chars: int = 120,
 ) -> str:
     """Synthesize a rich French acting instruction string (without outer parentheses).
 
@@ -417,10 +422,11 @@ def compile_turn_instruction(
             parts.append(_pick(rng, stretch_templates))
 
     # 4. Vocal texture / age register (Glokta Rule: suppressed on InternalMonologue)
+    cue_low_str = (character_cue or "").lower()
     if not suppress_physical:
-        if is_elderly_cracked:
+        if is_elderly_cracked and "âgée" not in cue_low_str:
             parts.append(_pick(rng, _ELDERLY_CRACKED_SYNONYMS))
-        elif gravel >= 0.58 and not is_true_whisper:
+        elif gravel >= 0.58 and not is_true_whisper and not any(w in cue_low_str for w in ("rocailleu", "râpeu", "rugueu")):
             parts.append(_pick(rng, _GRAVEL_AGED_SYNONYMS))
 
     # 5. Speaker-calibrated pace & pitch deviations (Bugs #1 & #2)
@@ -442,9 +448,11 @@ def compile_turn_instruction(
                 eff_f0_reg = "low"
             elif f0_shift_st >= 2.0:
                 eff_f0_reg = "high"
-        if eff_f0_reg == "low":
+        # Avoid stacking redundant pitch tags when character_cue already states pitch register
+        cue_low_str = (character_cue or "").lower()
+        if eff_f0_reg == "low" and "grave" not in cue_low_str:
             parts.append(_pick(rng, ["registre plus grave", "timbre posé plus bas"]))
-        elif eff_f0_reg == "high":
+        elif eff_f0_reg == "high" and not any(w in cue_low_str for w in ("claire", "aigu", "haute", "pincée")):
             parts.append(_pick(rng, ["registre plus aigu", "timbre plus clair et haut"]))
 
     # 6. Final melodic cadence (true semitones; fixes unintentional rising French threat pitch)
@@ -464,4 +472,16 @@ def compile_turn_instruction(
     if is_pure_calm and allow_empty_neutral_prob > 0.0 and rng.random() < allow_empty_neutral_prob:
         return ""
 
-    return sanitize_instruction_text(", ".join(parts))
+    # Anti-OOD cap: keep concise natural instructions so short turns never trigger runaway babbling
+    joined = sanitize_instruction_text(", ".join(parts))
+    if max_instruction_chars > 0 and len(joined) > max_instruction_chars:
+        kept: List[str] = []
+        for piece in parts:
+            cp = sanitize_instruction_text(piece)
+            if not cp:
+                continue
+            cand = ", ".join(kept + [cp]) if kept else cp
+            if len(cand) <= max_instruction_chars or not kept:
+                kept.append(cp)
+        joined = sanitize_instruction_text(", ".join(kept))
+    return joined

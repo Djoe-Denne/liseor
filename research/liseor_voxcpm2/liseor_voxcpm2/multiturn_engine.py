@@ -30,12 +30,13 @@ Locked product invariants (Mono-Lecteur Théâtral Pur Continu):
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 
-from .tag_grammar import SceneTurnSpec
+from .tag_grammar import SceneTurnSpec, sanitize_spoken_text
 
 AUDIO_START_ID = 101
 AUDIO_END_ID = 102
@@ -716,6 +717,27 @@ def _prefill_turns_into_kv_cache(
     return lm_hidden, residual_hidden
 
 
+def compute_safe_max_patches(
+    text: str,
+    spoken_tok_len: int,
+    *,
+    max_patches_per_turn: int = 500,
+    ratio_cap: float = 6.5,
+    stretched_word: Optional[str] = None,
+) -> int:
+    """Anti-gibberish upper bound on AudioVAE patches (`160 ms/patch`) for one spoken turn.
+
+    Prevents `stop_head` misses on short 5-10 char turns from babbling for 6-15 seconds while
+    preserving ample headroom for slow dramatic French delivery (`>= 4.8 chars/s` + `1.3 s` margin,
+    or `+2.2 s` when `stretched_word` is active).
+    """
+    clean_len = max(1, len(sanitize_spoken_text(text)))
+    margin_s = 2.2 if stretched_word else 1.3
+    char_max_p = max(8, int(math.ceil(((clean_len / 4.8) + margin_s) / 0.160)))
+    tok_max_p = max(8, int(spoken_tok_len * ratio_cap + 12))
+    return min(int(max_patches_per_turn), tok_max_p, char_max_p)
+
+
 @torch.inference_mode()
 def generate_multiturn_scene(
     tts_model: Any,
@@ -723,7 +745,9 @@ def generate_multiturn_scene(
     *,
     reference_wav_path: Optional[str] = None,
     ref_patches_override: Optional[torch.Tensor] = None,
+    anchor_patches_pool: Optional[Dict[str, torch.Tensor]] = None,
     default_lora_scale: Optional[float] = None,
+    hybrid_lora_scales: Optional[Dict[str, float]] = None,
     cfg_value: float = 2.0,
     inference_timesteps: int = 12,
     min_patches_per_turn: int = 2,
@@ -733,13 +757,17 @@ def generate_multiturn_scene(
     apply_dynamic_envelope: bool = True,
     max_kv_turns: int = 14,
     kv_overlap_turns: int = 4,
+    retry_on_runaway: bool = True,
     teacher_force_patches: Optional[Sequence[torch.Tensor]] = None,
     teacher_force_cond_overrides: Optional[Sequence[Optional[torch.Tensor]]] = None,
 ) -> Dict[str, Any]:
     """Generate a continuous Mono-Reader 48 kHz scene in ONE unbroken AudioVAE v2 pass.
 
-    - Preserves current LoRA scaling when `default_lora_scale is None` (fixes CRIT-02).
-    - Never performs mid-scene voice switches or `hard_break` waveform splices.
+    - Preserves current LoRA scaling when `default_lora_scale is None` and `hybrid_lora_scales is None`.
+    - Supports optional same-mic derived character/dynamic anchors (`anchor_patches_pool`) and
+      optional per-dynamic `hybrid_lora_scales` (switching cleanly ONLY on a fresh KV prefill,
+      while STILL assembling all turns + 40 ms room-tone frames into ONE AudioVAE v2 48 kHz decode pass!).
+    - Enforces `compute_safe_max_patches` + optional 1-shot fresh-KV runaway retry to eliminate gibberish.
     - Uses 40 ms causal AudioVAE latent-frame insertion/trimming for `< 100 ms` pause accuracy.
     - Enforces `StaticKVCache.max_length` safety + calm-narration rolling eviction + anti-repetition.
     """
@@ -757,152 +785,120 @@ def generate_multiturn_scene(
     eff_overlap = max(1, min(int(kv_overlap_turns), max(1, int(max_kv_turns) - 1))) if max_kv_turns > 1 else 1
 
     saved_lora_scales = _get_lora_scales(tts_model)
-    if default_lora_scale is not None:
-        set_lora_scale(tts_model, float(default_lora_scale))
+    lora_was_modified = False
+
+    def _resolve_turn_lora_scale(tr: SceneTurnSpec) -> Optional[float]:
+        if tr.lora_scale_override is not None:
+            return float(tr.lora_scale_override)
+        if hybrid_lora_scales is not None:
+            if tr.dynamic_level in hybrid_lora_scales:
+                return float(hybrid_lora_scales[tr.dynamic_level])
+            if "default" in hybrid_lora_scales:
+                return float(hybrid_lora_scales["default"])
+        if default_lora_scale is not None:
+            return float(default_lora_scale)
+        return None
+
+    # Normalize optional same-mic derived anchor pool on target device/dtype
+    norm_pool: Dict[str, torch.Tensor] = {}
+    if anchor_patches_pool:
+        for ak, ap in anchor_patches_pool.items():
+            norm_pool[str(ak)] = ap.to(device=dev, dtype=dtype)
 
     try:
-        # 1. Encode or accept single speaker reference anchor `[R, P, D]`
-        ref_feat: Optional[torch.Tensor] = None
+        # 1. Encode or accept base speaker reference anchor `[R, P, D]`
+        base_ref_feat: Optional[torch.Tensor] = None
         if ref_patches_override is not None:
-            ref_feat = ref_patches_override.to(device=dev, dtype=dtype)
+            base_ref_feat = ref_patches_override.to(device=dev, dtype=dtype)
         elif reference_wav_path:
-            ref_feat = tts_model._encode_wav(reference_wav_path, padding_mode="right", trim_silence_vad=False).to(
+            base_ref_feat = tts_model._encode_wav(reference_wav_path, padding_mode="right", trim_silence_vad=False).to(
                 device=dev, dtype=dtype
             )
-        ref_prefix_len = (int(ref_feat.size(0)) + 2) if (ref_feat is not None and ref_feat.size(0) > 0) else 0
+        elif "narr" in norm_pool:
+            base_ref_feat = norm_pool["narr"]
+
+        def _resolve_turn_anchor(tr: SceneTurnSpec) -> Tuple[str, Optional[torch.Tensor]]:
+            if norm_pool and tr.anchor_key and tr.anchor_key in norm_pool:
+                return str(tr.anchor_key), norm_pool[tr.anchor_key]
+            if norm_pool and "narr" in norm_pool and base_ref_feat is None:
+                return "narr", norm_pool["narr"]
+            return str(tr.anchor_key or "base"), base_ref_feat
 
         # Build verified true-silence studio latent patch ONLY when needed for live pause clock / decoupling
         sil_patch: Optional[torch.Tensor] = None
-        if teacher_force_patches is None and any((t.exact_pause_before_ms or 0) > 0 for t in turns[1:]):
-            sil_patch = build_verified_silence_patch(tts_model, ref_feat, patch_size, feat_dim, dev, dtype)
+        need_sil = teacher_force_patches is None and (
+            any((t.exact_pause_before_ms or 0) > 0 for t in turns[1:])
+            or bool(norm_pool)
+            or bool(hybrid_lora_scales)
+        )
+        if need_sil:
+            sil_patch = build_verified_silence_patch(tts_model, base_ref_feat, patch_size, feat_dim, dev, dtype)
 
         # 2. Initial prefill for Turn 0
+        active_anchor_key, active_ref_feat = _resolve_turn_anchor(turns[0])
+        active_lora_scale = _resolve_turn_lora_scale(turns[0])
+        if active_lora_scale is not None:
+            set_lora_scale(tts_model, active_lora_scale)
+            lora_was_modified = True
+
         t0_ids = list(tts_model.text_tokenizer(turns[0].formatted_prompt()))
         lm_hidden, residual_hidden = _prefill_turns_into_kv_cache(
-            tts_model, ref_feat, [], t0_ids, scale_emb=scale_emb, dtype=dtype
+            tts_model, active_ref_feat, [], t0_ids, scale_emb=scale_emb, dtype=dtype
         )
 
         prefix_feat_cond = torch.zeros((1, patch_size, feat_dim), device=dev, dtype=dtype)
         completed_turns_history: List[Tuple[List[int], torch.Tensor]] = []
         active_kv_turns = 0
         kv_evictions: List[Dict[str, Any]] = []
+        runaway_retries = 0
 
         per_turn_patches: List[torch.Tensor] = []  # each [M_k, P, D] on dev/dtype
         dit_hiddens_per_turn: List[torch.Tensor] = []
         stop_logits_per_turn: List[torch.Tensor] = []
         turn_cfgs: List[float] = []
+        turn_anchors_used: List[str] = []
+        turn_lora_scales_used: List[Optional[float]] = []
 
-        for k, turn in enumerate(turns):
-            turn_cfg = float(turn.cfg_override if turn.cfg_override is not None else cfg_value)
-            turn_cfgs.append(turn_cfg)
-            tk_ids = list(tts_model.text_tokenizer(turn.formatted_prompt()))
-            spoken_tok_len = max(4, len(tts_model.text_tokenizer(turn.text)))
-            turn_max_p = min(max_patches_per_turn, int(spoken_tok_len * ratio_cap + 12))
-            if teacher_force_patches is not None:
-                tf_k = teacher_force_patches[k].to(device=dev, dtype=dtype)
-                turn_max_p = int(tf_k.size(0))
-
-            if k > 0:
-                cur_kv_len = max(
-                    int(tts_model.base_lm.kv_cache.current_length),
-                    int(tts_model.residual_lm.kv_cache.current_length),
-                )
-                needed_steps = 1 + len(tk_ids) + 1 + turn_max_p
-                prev_turn = turns[k - 1]
-                prev_was_short_shout = (
-                    prev_turn.dynamic_level in ("shout", "intense")
-                    and len(prev_turn.text.split()) <= 3
-                )
-                is_calm_narration = turn.segment_kind == "narration" and turn.dynamic_level in ("soft", "normal")
-
-                evict_reason: Optional[str] = None
-                if teacher_force_patches is None:
-                    if cur_kv_len + needed_steps >= kv_max - 16:
-                        evict_reason = "kv_budget_guard"
-                    elif max_kv_turns > 0:
-                        if active_kv_turns >= max_kv_turns + 6:
-                            evict_reason = "hard_turn_cap"
-                        elif (
-                            active_kv_turns >= max_kv_turns
-                            and is_calm_narration
-                            and not prev_was_short_shout
-                        ):
-                            evict_reason = "calm_narration_boundary"
-                        elif (
-                            active_kv_turns >= max(4, max_kv_turns - 2)
-                            and is_calm_narration
-                            and turn.is_paragraph_start
-                            and not prev_was_short_shout
-                        ):
-                            evict_reason = "calm_paragraph_boundary"
-
-                if evict_reason is not None:
-                    # Trim history from oldest until `[ref] + keep_hist + [tk_ids, 101] + turn_max_p` fits safely!
-                    keep_hist = list(completed_turns_history[-eff_overlap:])
-                    while keep_hist:
-                        hist_len = sum(len(h_t) + 2 + int(h_a.size(0)) for h_t, h_a in keep_hist)
-                        if ref_prefix_len + hist_len + len(tk_ids) + 1 + turn_max_p < kv_max - 16:
-                            break
-                        keep_hist.pop(0)
-
-                    # Final clamp on turn_max_p if single turn itself is huge relative to kv_max
-                    prefill_len = ref_prefix_len + sum(len(h_t) + 2 + int(h_a.size(0)) for h_t, h_a in keep_hist) + len(tk_ids) + 1
-                    avail_for_turn = max(min_patches_per_turn, kv_max - prefill_len - 4)
-                    turn_max_p = min(turn_max_p, avail_for_turn)
-
-                    lm_hidden, residual_hidden = _prefill_turns_into_kv_cache(
-                        tts_model, ref_feat, keep_hist, tk_ids, scale_emb=scale_emb, dtype=dtype
-                    )
-                    active_kv_turns = len(keep_hist)
-                    kv_evictions.append(
-                        {
-                            "before_turn": k,
-                            "reason": evict_reason,
-                            "prev_kv_len": cur_kv_len,
-                            "kept_turns": len(keep_hist),
-                        }
-                    )
-                else:
-                    # Step `[102] + T_k + [101]` into live KV-caches (bit-exact with training!)
-                    for tid in [AUDIO_END_ID] + tk_ids + [AUDIO_START_ID]:
-                        lm_hidden, residual_hidden = _step_text_token(tts_model, int(tid), scale_emb, dtype)
-
-                # Local DiT boundary conditioning at Turn k patch 0:
-                # - Under teacher forcing, honor `teacher_force_cond_overrides` if provided.
-                # - Under live inference, decouple calm `A_{k-1}[-1]` via verified `sil_patch`
-                #   whenever a real pause (`>= 200 ms`) separates Turn k-1 and Turn k (matches training!).
-                if teacher_force_patches is not None:
-                    if teacher_force_cond_overrides is not None and teacher_force_cond_overrides[k] is not None:
-                        cp = teacher_force_cond_overrides[k].to(device=dev, dtype=dtype)
-                        prefix_feat_cond = cp.unsqueeze(0) if cp.ndim == 2 else cp
-                elif sil_patch is not None and (turn.exact_pause_before_ms or 0) >= 200:
-                    prefix_feat_cond = sil_patch
-
-            turn_dit_h: List[torch.Tensor] = []
-            turn_stop_l: List[torch.Tensor] = []
-            turn_patches_list: List[torch.Tensor] = []
+        def _decode_single_turn_loop(
+            *,
+            k_idx: int,
+            turn_max_p_val: int,
+            spoken_tok_len_val: int,
+            turn_cfg_val: float,
+            lm_h_in: torch.Tensor,
+            res_h_in: torch.Tensor,
+            prefix_cond_in: torch.Tensor,
+            is_last_turn: bool,
+        ) -> Tuple[torch.Tensor, List[torch.Tensor], List[torch.Tensor], torch.Tensor, torch.Tensor, torch.Tensor, bool]:
+            t_dit_h: List[torch.Tensor] = []
+            t_stop_l: List[torch.Tensor] = []
+            t_patches: List[torch.Tensor] = []
             stagnant_streak = 0
             prev_patch_flat: Optional[torch.Tensor] = None
+            lm_h_cur = lm_h_in
+            res_h_cur = res_h_in
+            pref_cur = prefix_cond_in
+            stopped_cleanly = False
 
-            for i in range(turn_max_p):
-                dit_h = torch.cat((tts_model.lm_to_dit_proj(lm_hidden), tts_model.res_to_dit_proj(residual_hidden)), dim=-1)
-                stop_logit = tts_model.stop_head(tts_model.stop_actn(tts_model.stop_proj(lm_hidden)))
+            for i in range(turn_max_p_val):
+                dit_h = torch.cat((tts_model.lm_to_dit_proj(lm_h_cur), tts_model.res_to_dit_proj(res_h_cur)), dim=-1)
+                stop_logit = tts_model.stop_head(tts_model.stop_actn(tts_model.stop_proj(lm_h_cur)))
 
                 if teacher_force_patches is not None:
-                    turn_dit_h.append(dit_h.detach().float().cpu())
-                    turn_stop_l.append(stop_logit.detach().float().cpu())
-                    pred_feat = teacher_force_patches[k][i : i + 1].to(device=dev, dtype=dtype)
+                    t_dit_h.append(dit_h.detach().float().cpu())
+                    t_stop_l.append(stop_logit.detach().float().cpu())
+                    pred_feat = teacher_force_patches[k_idx][i : i + 1].to(device=dev, dtype=dtype)
                 else:
                     pred_feat = tts_model.feat_decoder(
                         mu=dit_h,
                         patch_size=patch_size,
-                        cond=prefix_feat_cond.transpose(1, 2).contiguous(),
+                        cond=pref_cur.transpose(1, 2).contiguous(),
                         n_timesteps=inference_timesteps,
-                        cfg_value=turn_cfg,
+                        cfg_value=turn_cfg_val,
                     ).transpose(1, 2)  # [1, P, D]
 
-                turn_patches_list.append(pred_feat)
-                prefix_feat_cond = pred_feat
+                t_patches.append(pred_feat)
+                pref_cur = pred_feat
 
                 stop_flag = int(stop_logit.argmax(dim=-1)[0].item())
 
@@ -922,25 +918,191 @@ def generate_multiturn_scene(
                 if teacher_force_patches is None:
                     if (i + 1) >= min_patches_per_turn and stop_flag == 1:
                         should_stop = True
-                    elif stagnant_streak >= 6 and (i + 1) >= max(min_patches_per_turn + 2, spoken_tok_len):
+                        stopped_cleanly = True
+                    elif stagnant_streak >= 6 and (i + 1) >= max(min_patches_per_turn + 2, spoken_tok_len_val):
                         should_stop = True
 
                 # CRITICAL PARITY: ALWAYS step `pred_feat` into KV-cache whenever another turn follows
                 # (or under teacher forcing), unless KV cache is strictly at capacity guard.
-                is_very_last_step = (teacher_force_patches is None) and (k == len(turns) - 1) and (should_stop or i == turn_max_p - 1)
+                is_very_last_step = (teacher_force_patches is None) and is_last_turn and (should_stop or i == turn_max_p_val - 1)
                 kv_cur_now = max(
                     int(tts_model.base_lm.kv_cache.current_length),
                     int(tts_model.residual_lm.kv_cache.current_length),
                 )
                 if not is_very_last_step and kv_cur_now < kv_max - 1:
-                    lm_hidden, residual_hidden = _step_audio_patch(tts_model, pred_feat, dtype)
+                    lm_h_cur, res_h_cur = _step_audio_patch(tts_model, pred_feat, dtype)
                 elif kv_cur_now >= kv_max - 1:
                     should_stop = True
 
                 if should_stop:
                     break
 
-            t_cat = torch.cat(turn_patches_list, dim=0)  # [M_k, P, D]
+            return torch.cat(t_patches, dim=0), t_dit_h, t_stop_l, lm_h_cur, res_h_cur, pref_cur, stopped_cleanly
+
+        for k, turn in enumerate(turns):
+            turn_cfg = float(turn.cfg_override if turn.cfg_override is not None else cfg_value)
+            turn_cfgs.append(turn_cfg)
+            tk_ids = list(tts_model.text_tokenizer(turn.formatted_prompt()))
+            spoken_tok_len = max(4, len(tts_model.text_tokenizer(turn.text)))
+            turn_max_p = compute_safe_max_patches(
+                turn.text,
+                spoken_tok_len,
+                max_patches_per_turn=max_patches_per_turn,
+                ratio_cap=ratio_cap,
+                stretched_word=turn.stretched_word,
+            )
+            if teacher_force_patches is not None:
+                tf_k = teacher_force_patches[k].to(device=dev, dtype=dtype)
+                turn_max_p = int(tf_k.size(0))
+
+            want_anchor_key, want_ref_feat = _resolve_turn_anchor(turn)
+            want_lora_scale = _resolve_turn_lora_scale(turn)
+            ref_prefix_len = (int(want_ref_feat.size(0)) + 2) if (want_ref_feat is not None and want_ref_feat.size(0) > 0) else 0
+
+            if k > 0:
+                cur_kv_len = max(
+                    int(tts_model.base_lm.kv_cache.current_length),
+                    int(tts_model.residual_lm.kv_cache.current_length),
+                )
+                needed_steps = 1 + len(tk_ids) + 1 + turn_max_p
+                prev_turn = turns[k - 1]
+                prev_was_short_shout = (
+                    prev_turn.dynamic_level in ("shout", "intense")
+                    and len(prev_turn.text.split()) <= 3
+                )
+                is_calm_narration = turn.segment_kind == "narration" and turn.dynamic_level in ("soft", "normal")
+
+                evict_reason: Optional[str] = None
+                fresh_kv_only = False
+                if teacher_force_patches is None:
+                    if norm_pool and want_anchor_key != active_anchor_key:
+                        evict_reason = f"derived_anchor_switch({active_anchor_key}->{want_anchor_key})"
+                        fresh_kv_only = True
+                    elif want_lora_scale != active_lora_scale:
+                        evict_reason = f"hybrid_lora_switch({active_lora_scale}->{want_lora_scale})"
+                        fresh_kv_only = True
+                    elif cur_kv_len + needed_steps >= kv_max - 16:
+                        evict_reason = "kv_budget_guard"
+                    elif max_kv_turns > 0:
+                        if active_kv_turns >= max_kv_turns + 6:
+                            evict_reason = "hard_turn_cap"
+                        elif (
+                            active_kv_turns >= max_kv_turns
+                            and is_calm_narration
+                            and not prev_was_short_shout
+                        ):
+                            evict_reason = "calm_narration_boundary"
+                        elif (
+                            active_kv_turns >= max(4, max_kv_turns - 2)
+                            and is_calm_narration
+                            and turn.is_paragraph_start
+                            and not prev_was_short_shout
+                        ):
+                            evict_reason = "calm_paragraph_boundary"
+
+                if evict_reason is not None:
+                    if want_lora_scale is not None and want_lora_scale != active_lora_scale:
+                        set_lora_scale(tts_model, want_lora_scale)
+                        active_lora_scale = want_lora_scale
+                        lora_was_modified = True
+                    active_anchor_key = want_anchor_key
+                    active_ref_feat = want_ref_feat
+
+                    keep_hist = [] if fresh_kv_only else list(completed_turns_history[-eff_overlap:])
+                    while keep_hist:
+                        hist_len = sum(len(h_t) + 2 + int(h_a.size(0)) for h_t, h_a in keep_hist)
+                        if ref_prefix_len + hist_len + len(tk_ids) + 1 + turn_max_p < kv_max - 16:
+                            break
+                        keep_hist.pop(0)
+
+                    prefill_len = ref_prefix_len + sum(len(h_t) + 2 + int(h_a.size(0)) for h_t, h_a in keep_hist) + len(tk_ids) + 1
+                    avail_for_turn = max(min_patches_per_turn, kv_max - prefill_len - 4)
+                    turn_max_p = min(turn_max_p, avail_for_turn)
+
+                    lm_hidden, residual_hidden = _prefill_turns_into_kv_cache(
+                        tts_model, active_ref_feat, keep_hist, tk_ids, scale_emb=scale_emb, dtype=dtype
+                    )
+                    if fresh_kv_only:
+                        completed_turns_history = []
+                        prefix_feat_cond = sil_patch if sil_patch is not None else torch.zeros((1, patch_size, feat_dim), device=dev, dtype=dtype)
+                    active_kv_turns = len(keep_hist)
+                    kv_evictions.append(
+                        {
+                            "before_turn": k,
+                            "reason": evict_reason,
+                            "prev_kv_len": cur_kv_len,
+                            "kept_turns": len(keep_hist),
+                        }
+                    )
+                else:
+                    # Step `[102] + T_k + [101]` into live KV-caches (bit-exact with training!)
+                    for tid in [AUDIO_END_ID] + tk_ids + [AUDIO_START_ID]:
+                        lm_hidden, residual_hidden = _step_text_token(tts_model, int(tid), scale_emb, dtype)
+
+                if teacher_force_patches is not None:
+                    if teacher_force_cond_overrides is not None and teacher_force_cond_overrides[k] is not None:
+                        cp = teacher_force_cond_overrides[k].to(device=dev, dtype=dtype)
+                        prefix_feat_cond = cp.unsqueeze(0) if cp.ndim == 2 else cp
+                elif sil_patch is not None and (turn.exact_pause_before_ms or 0) >= 200:
+                    prefix_feat_cond = sil_patch
+
+            turn_anchors_used.append(active_anchor_key)
+            turn_lora_scales_used.append(active_lora_scale)
+
+            t_cat, turn_dit_h, turn_stop_l, lm_hidden, residual_hidden, prefix_feat_cond, stopped_cleanly = _decode_single_turn_loop(
+                k_idx=k,
+                turn_max_p_val=turn_max_p,
+                spoken_tok_len_val=spoken_tok_len,
+                turn_cfg_val=turn_cfg,
+                lm_h_in=lm_hidden,
+                res_h_in=residual_hidden,
+                prefix_cond_in=prefix_feat_cond,
+                is_last_turn=(k == len(turns) - 1),
+            )
+
+            # Anti-gibberish 1-shot clean-KV retry when a real live turn (>= 12 patches = 1.92s)
+            # hit turn_max_p without stop_flag==1
+            if (
+                teacher_force_patches is None
+                and retry_on_runaway
+                and turn_max_p >= 12
+                and (not stopped_cleanly)
+                and int(t_cat.size(0)) >= turn_max_p
+            ):
+                retry_cfg = min(3.0, turn_cfg + 0.25)
+                lm_r, res_r = _prefill_turns_into_kv_cache(
+                    tts_model, active_ref_feat, [], tk_ids, scale_emb=scale_emb, dtype=dtype
+                )
+                pref_r = sil_patch if sil_patch is not None else torch.zeros((1, patch_size, feat_dim), device=dev, dtype=dtype)
+                t_cat_r, _, _, lm_r, res_r, pref_r, stopped_r = _decode_single_turn_loop(
+                    k_idx=k,
+                    turn_max_p_val=turn_max_p,
+                    spoken_tok_len_val=spoken_tok_len,
+                    turn_cfg_val=retry_cfg,
+                    lm_h_in=lm_r,
+                    res_h_in=res_r,
+                    prefix_cond_in=pref_r,
+                    is_last_turn=(k == len(turns) - 1),
+                )
+                runaway_retries += 1
+                kv_evictions.append(
+                    {
+                        "before_turn": k,
+                        "reason": "runaway_retry_reset",
+                        "prev_kv_len": max(
+                            int(tts_model.base_lm.kv_cache.current_length),
+                            int(tts_model.residual_lm.kv_cache.current_length),
+                        ),
+                        "kept_turns": 0,
+                    }
+                )
+                if stopped_r or int(t_cat_r.size(0)) < int(t_cat.size(0)):
+                    t_cat = t_cat_r
+                    turn_cfgs[-1] = retry_cfg
+                lm_hidden, residual_hidden, prefix_feat_cond = lm_r, res_r, pref_r
+                completed_turns_history = []
+                active_kv_turns = 0
+
             per_turn_patches.append(t_cat)
 
             # Keep bounded O(1) GPU history (`eff_overlap` turns max)
@@ -1095,6 +1257,8 @@ def generate_multiturn_scene(
                     "exact_pause_before_ms": tr.exact_pause_before_ms,
                     "pause_clock": pt_info,
                     "stretched_word": tr.stretched_word,
+                    "anchor_key": turn_anchors_used[k],
+                    "lora_scale": turn_lora_scales_used[k],
                     "cfg_value": turn_cfgs[k],
                     "kv_evicted_before": k in evict_turns,
                     "patches": int(tp.size(0)),
@@ -1133,9 +1297,10 @@ def generate_multiturn_scene(
             "vae_scene_decode_passes": 1,
             "hard_breaks": 0,
             "kv_evictions": kv_evictions,
+            "runaway_retries": runaway_retries,
             "pause_clock_telemetry": pause_clock_telemetry,
             "turn_spans": turn_spans_s,
         }
     finally:
-        if default_lora_scale is not None:
+        if lora_was_modified:
             _restore_lora_scales(tts_model, saved_lora_scales)

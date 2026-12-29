@@ -49,6 +49,11 @@ from liseor_voxcpm2.dataset_builder import (  # noqa: E402
     compute_speaker_calibration_stats,
     split_words_into_raw_subturns,
 )
+from liseor_voxcpm2.derived_anchors import (  # noqa: E402
+    DEFAULT_ANCHOR_PRESETS,
+    build_derived_anchor_bank,
+    select_anchor_key_for_turn,
+)
 from liseor_voxcpm2.eval_debridled import (  # noqa: E402
     analyze_studio_anchor_acoustics,
     build_studio_voicedesign_anchor,
@@ -62,9 +67,20 @@ from liseor_voxcpm2.multiturn_engine import (  # noqa: E402
     build_verified_silence_patch,
     cast_model_for_inference_preserving_vae_fp32,
     collate_multiturn_batch,
+    compute_safe_max_patches,
     generate_multiturn_scene,
     pack_multiturn_sequence,
     set_lora_scale,
+)
+from liseor_voxcpm2.synthesis_port import (  # noqa: E402
+    CosyVoice3SeedVCAdapter,
+    HybridRoutedSynthesisAdapter,
+    SceneSynthesisRequest,
+    SeedVC44kAdapter,
+    SynthesisBackendPort,
+    VoiceConversionPort,
+    VoxCPM2HybridDerivedAdapter,
+    build_english_acting_prompt,
 )
 from liseor_voxcpm2.tag_grammar import (  # noqa: E402
     SceneTurnSpec,
@@ -1047,20 +1063,23 @@ class TestLiseorVoxCPM2CPU(unittest.TestCase):
         t1a, t1b = plan.turns[1], plan.turns[2]
         self.assertEqual(t1a.exact_pause_before_ms, 520)
         self.assertIsNotNone(t1b.exact_pause_before_ms)
-        self.assertIn("incarnant le personnage", t1a.instruction)
-        self.assertIn("grave", t1a.instruction)
+        self.assertIn("voix plus grave", t1a.instruction)
+        self.assertIn("bourrue", t1a.instruction)
+        self.assertLessEqual(len(t1a.instruction), 120)
         self.assertEqual(t1a.dynamic_level, "shout")
+        self.assertEqual(t1a.anchor_key, "shout")
 
-        # Node 2: Corvis InternalMonologue obeys Glokta Rule (NO lisp/gravel/incarnant!)
+        # Node 2: Corvis InternalMonologue obeys Glokta Rule (NO lisp/gravel, anchor_key=="narr"!)
         t2 = plan.turns[3]
         self.assertEqual(t2.segment_kind, "internal_monologue")
         self.assertNotIn("sifflante", t2.instruction)
-        self.assertNotIn("incarnant", t2.instruction)
+        self.assertEqual(t2.anchor_key, "narr")
 
-        # Node 3: Corvis spoken Dialogue receives raspy/sifflante + ironic vocal incarnation!
+        # Node 3: Corvis spoken Dialogue receives raspy/sifflante + ironic vocal incarnation + char_raspy anchor!
         t3 = plan.turns[4]
         self.assertEqual(t3.segment_kind, "dialogue")
         self.assertIn("sifflante", t3.instruction)
+        self.assertEqual(t3.anchor_key, "char_raspy")
         self.assertTrue(any(k in t3.instruction for k in ("ironique", "sarcastique", "sarcasme", "narquoise")))
 
     # ------------------------------------------------------------------
@@ -1250,6 +1269,279 @@ class TestLiseorVoxCPM2CPU(unittest.TestCase):
             txt = fp.read_text(encoding="utf-8")
             for pat in forbidden_patterns:
                 self.assertNotIn(pat, txt, f"Hardcoded local path '{pat}' found in {fp.name}")
+
+    # ------------------------------------------------------------------
+    # 13. Same-Mic Derived Anchor Bank + Glokta Rule Routing
+    # ------------------------------------------------------------------
+    def test_derived_anchor_bank_and_glokta_routing(self) -> None:
+        # Glokta Rule: internal_monologue ALWAYS routes to base "narr" unless explicitly overridden
+        self.assertEqual(
+            select_anchor_key_for_turn(segment_kind="internal_monologue", dynamic_level="soft", f0_shift_st=-2.8, gravel=0.8),
+            "narr",
+        )
+        self.assertEqual(
+            select_anchor_key_for_turn(
+                segment_kind="internal_monologue",
+                dynamic_level="soft",
+                f0_shift_st=-2.8,
+                gravel=0.8,
+                apply_physical_on_monologue=True,
+            ),
+            "char_low",
+        )
+        self.assertEqual(select_anchor_key_for_turn(segment_kind="dialogue", dynamic_level="shout", f0_shift_st=-2.5), "shout")
+        self.assertEqual(select_anchor_key_for_turn(segment_kind="dialogue", dynamic_level="whisper", f0_shift_st=2.5), "whisper")
+        self.assertEqual(select_anchor_key_for_turn(segment_kind="dialogue", dynamic_level="normal", f0_shift_st=-2.5), "char_low")
+        self.assertEqual(select_anchor_key_for_turn(segment_kind="dialogue", dynamic_level="normal", f0_shift_st=2.5), "char_high")
+        self.assertEqual(select_anchor_key_for_turn(segment_kind="dialogue", dynamic_level="normal", f0_shift_st=-1.2, gravel=0.7), "char_raspy")
+
+        # Synthesize a clean harmonic 110 Hz test anchor (1.5s @ 48 kHz) and verify derived F0 & RMS separation
+        sr = 48000
+        t = np.arange(int(1.5 * sr), dtype=np.float64) / float(sr)
+        base_wav = sum((0.20 / k) * np.sin(2.0 * np.pi * (110.0 * k) * t) for k in range(1, 8)).astype(np.float32)
+        td = Path(tempfile.mkdtemp(prefix="voxcpm2_derived_anc_"))
+        try:
+            src_p = td / "base_48k.wav"
+            sf.write(str(src_p), base_wav, sr, subtype="PCM_16")
+            manifest = build_derived_anchor_bank(src_p, td / "bank", prefix="synth", also_export_16k=True)
+            self.assertEqual(set(manifest["anchors"].keys()), set(DEFAULT_ANCHOR_PRESETS.keys()))
+            f0_low = manifest["anchors"]["char_low"]["median_f0_hz"]
+            f0_narr = manifest["anchors"]["narr"]["median_f0_hz"]
+            f0_high = manifest["anchors"]["char_high"]["median_f0_hz"]
+            self.assertGreater(f0_narr, f0_low + 8.0)
+            self.assertGreater(f0_high, f0_narr + 10.0)
+            self.assertGreater(
+                manifest["anchors"]["shout"]["active_rms_dbfs"],
+                manifest["anchors"]["whisper"]["active_rms_dbfs"] + 8.0,
+            )
+            for key, info in manifest["anchors"].items():
+                self.assertTrue((td / "bank" / info["wav_48k"]).is_file())
+                self.assertTrue((td / "bank" / info["wav_16k"]).is_file())
+                y48, sr48 = sf.read(str(td / "bank" / info["wav_48k"]), dtype="float32")
+                self.assertEqual(sr48, 48000)
+                self.assertLessEqual(float(np.max(np.abs(y48))), 0.95)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    # ------------------------------------------------------------------
+    # 14. Anti-Gibberish Patch Clamp + Derived Anchor Pool + Hybrid LoRA + Runaway Retry
+    # ------------------------------------------------------------------
+    def test_anti_gibberish_clamp_derived_pool_and_hybrid_lora(self) -> None:
+        # 6-char short utterance must be strictly bounded (~16 patches = 2.56s max, never 6-14s!)
+        cap_short = compute_safe_max_patches("Mmm...", spoken_tok_len=6, max_patches_per_turn=500, ratio_cap=6.5)
+        self.assertLessEqual(cap_short, 18)
+        cap_stretch = compute_safe_max_patches("vaste", spoken_tok_len=5, stretched_word="vaste")
+        self.assertGreater(cap_stretch, cap_short)
+
+        # Derived anchor pool + hybrid LoRA scale switches cleanly on fresh KV while keeping 1 AudioVAE decode pass!
+        model = _make_tiny_voxcpm2(lora=True, use_mup=True, scale_emb=12.0, max_length=256).eval()
+        orig_scales = [float(m.scaling.item()) for m in model._iter_lora_modules()]
+        pool = {
+            "narr": torch.zeros((4, 4, 16), dtype=torch.float32),
+            "char_low": torch.full((4, 4, 16), 0.1, dtype=torch.float32),
+            "shout": torch.full((4, 4, 16), 0.2, dtype=torch.float32),
+        }
+        turns = [
+            SceneTurnSpec(text="Le couloir était sombre.", instruction="narration calme", segment_kind="narration", dynamic_level="normal", anchor_key="narr"),
+            SceneTurnSpec(text="Courez vite !", instruction="screaming in terror", segment_kind="dialogue", dynamic_level="shout", anchor_key="shout", exact_pause_before_ms=320),
+            SceneTurnSpec(text="Recule maintenant.", instruction="voix grave", segment_kind="dialogue", dynamic_level="firm", anchor_key="char_low", exact_pause_before_ms=280),
+        ]
+        res = generate_multiturn_scene(
+            model,
+            turns,
+            anchor_patches_pool=pool,
+            hybrid_lora_scales={"shout": 0.0, "default": 0.45},
+            inference_timesteps=2,
+            min_patches_per_turn=2,
+            max_patches_per_turn=6,
+            enforce_exact_pause_clock=False,
+        )
+        self.assertEqual(res["vae_scene_decode_passes"], 1)
+        self.assertEqual(res["hard_breaks"], 0)
+        self.assertEqual([sp["anchor_key"] for sp in res["turn_spans"]], ["narr", "shout", "char_low"])
+        self.assertEqual([sp["lora_scale"] for sp in res["turn_spans"]], [0.45, 0.0, 0.45])
+        self.assertTrue(any("derived_anchor_switch" in ev["reason"] for ev in res["kv_evictions"]))
+        # Original LoRA scales restored cleanly in `finally:`!
+        restored = [float(m.scaling.item()) for m in model._iter_lora_modules()]
+        self.assertEqual(orig_scales, restored)
+
+        # Runaway retry fires once when a real turn (>= 12 patches) never emits stop_flag == 1
+        model_r = _make_tiny_voxcpm2(lora=False, max_length=256).eval()
+        rng_np = np.random.default_rng(7)
+        step_counter = {"n": 0}
+
+        def _non_stagnant_patch(mu, patch_size, cond, n_timesteps, cfg_value):
+            step_counter["n"] += 1
+            v = rng_np.standard_normal((1, 16, 4)).astype(np.float32) * 0.2
+            return torch.from_numpy(v).to(mu.device)
+
+        model_r.feat_decoder = _CallableModule(_non_stagnant_patch)
+        model_r.stop_head = _CallableModule(lambda x: torch.tensor([[5.0, 0.0]], dtype=x.dtype, device=x.device))
+        res_r = generate_multiturn_scene(
+            model_r,
+            [SceneTurnSpec(text="Attends ici un instant.", instruction="calme", segment_kind="dialogue")],
+            ref_patches_override=pool["narr"],
+            min_patches_per_turn=2,
+            max_patches_per_turn=14,
+            retry_on_runaway=True,
+            enforce_exact_pause_clock=False,
+        )
+        self.assertEqual(res_r["runaway_retries"], 1)
+        self.assertTrue(any(ev["reason"] == "runaway_retry_reset" for ev in res_r["kv_evictions"]))
+
+    # ------------------------------------------------------------------
+    # 15. Hexagonal Synthesis & Voice-Conversion Adapter Ports (CPU)
+    # ------------------------------------------------------------------
+    def test_hexagonal_synthesis_ports_and_adapters(self) -> None:
+        # 15a. VoxCPM2HybridDerivedAdapter (default winner): EN on lora=0.0 shouts, FR on lora=0.45 calm
+        model = _make_tiny_voxcpm2(lora=True, use_mup=True, scale_emb=12.0, max_length=256).eval()
+        pool = {
+            "narr": torch.zeros((4, 4, 16), dtype=torch.float32),
+            "char_low": torch.full((4, 4, 16), 0.1, dtype=torch.float32),
+            "shout": torch.full((4, 4, 16), 0.2, dtype=torch.float32),
+        }
+        vox_adapter = VoxCPM2HybridDerivedAdapter(model, anchor_patches_pool=pool)
+        self.assertIsInstance(vox_adapter, SynthesisBackendPort)
+
+        turns = (
+            SceneTurnSpec(
+                text="Le vent soufflait sur la lande.",
+                instruction="narration calme et posée",
+                instruction_en="speaking in French, calm steady audiobook narrator",
+                segment_kind="narration",
+                dynamic_level="normal",
+                anchor_key="narr",
+            ),
+            SceneTurnSpec(
+                text="Courez, vite !",
+                instruction="hurle de terreur",
+                instruction_en="speaking in French, screaming in sheer terror",
+                segment_kind="dialogue",
+                dynamic_level="shout",
+                anchor_key="shout",
+                exact_pause_before_ms=340,
+            ),
+            SceneTurnSpec(
+                text="Reste derrière moi.",
+                instruction="voix plus grave, bourrue",
+                instruction_en="speaking in French, deep gravelly baritone voice",
+                segment_kind="dialogue",
+                dynamic_level="firm",
+                anchor_key="char_low",
+                exact_pause_before_ms=280,
+            ),
+        )
+        req = SceneSynthesisRequest(
+            scene_id="synth_port_test",
+            turns=turns,
+            inference_timesteps=2,
+            enforce_exact_pause_clock=False,
+        )
+        res = vox_adapter.synthesize_scene(req)
+        self.assertEqual(res.backend_id, "voxcpm2_hybrid_derived")
+        self.assertEqual(res.metadata["vae_scene_decode_passes"], 1)
+        self.assertEqual(res.metadata["hard_breaks"], 0)
+        # Shout turn (lora=0.0) used English acting prompt; narration & firm dialogue (lora=0.45) used French!
+        self.assertIn("narration calme", res.turn_spans[0]["instruction"])
+        self.assertIn("screaming in sheer terror", res.turn_spans[1]["instruction"])
+        self.assertIn("voix plus grave", res.turn_spans[2]["instruction"])
+        self.assertEqual([sp["lora_scale"] for sp in res.turn_spans], [0.45, 0.0, 0.45])
+
+        # 15b. SeedVC44kAdapter handles Python generator `return` (StopIteration.value) cleanly + CosyVoice3SeedVCAdapter
+        captured_calls = []
+
+        class _FakeSeedVCWrapper:
+            def convert_voice(
+                self,
+                source,
+                target,
+                diffusion_steps=30,
+                length_adjust=1.0,
+                inference_cfg_rate=0.7,
+                f0_condition=True,
+                auto_f0_adjust=False,
+                semi_tone_shift=0,
+                stream_output=False,
+            ):
+                captured_calls.append({"f0": f0_condition, "auto": auto_f0_adjust, "shift": semi_tone_shift})
+                if False:
+                    yield None  # forces Python generator whose `return` lives in StopIteration.value!
+                t_arr = np.linspace(0.0, 0.35, int(44100 * 0.35), dtype=np.float32)
+                return (44100, 0.15 * np.sin(2.0 * np.pi * 120.0 * t_arr).astype(np.float32))
+
+        vc_adapter = SeedVC44kAdapter(wrapper=_FakeSeedVCWrapper())
+        self.assertIsInstance(vc_adapter, VoiceConversionPort)
+
+        class _FakeCosyVoice3:
+            sample_rate = 24000
+
+            def inference_instruct2(self, text, instruct, ref_wav, stream=False):
+                assert "<|endofprompt|>" in instruct
+                amp = 0.35 if "screaming" in instruct else 0.10
+                t_arr = np.linspace(0.0, 0.40, int(24000 * 0.40), dtype=np.float32)
+                yield {"tts_speech": torch.from_numpy((amp * np.sin(2.0 * np.pi * 140.0 * t_arr)).astype(np.float32)).unsqueeze(0)}
+
+        td = Path(tempfile.mkdtemp(prefix="liseor_port_test_"))
+        try:
+            ref_p = td / "v09_narr.wav"
+            sf.write(str(ref_p), np.zeros((24000,), dtype=np.float32), 24000, subtype="PCM_16")
+            cosy_vc_adapter = CosyVoice3SeedVCAdapter(cosyvoice_model=_FakeCosyVoice3(), voice_converter=vc_adapter)
+            self.assertIsInstance(cosy_vc_adapter, SynthesisBackendPort)
+            req_vc = SceneSynthesisRequest(scene_id="vc_test", turns=turns, base_reference_wav=ref_p)
+            res_vc = cosy_vc_adapter.synthesize_scene(req_vc)
+            self.assertEqual(res_vc.backend_id, "cosyvoice3_seedvc_44k")
+            self.assertEqual(res_vc.sample_rate, 44100)
+            self.assertEqual(len(res_vc.turn_spans), 3)
+            self.assertEqual(len(captured_calls), 3)
+            self.assertTrue(all(c["f0"] is True and c["auto"] is False for c in captured_calls))
+            # Shout turn preserved louder RMS than calm narration!
+            self.assertGreater(res_vc.turn_spans[1]["active_rms_dbfs"], res_vc.turn_spans[0]["active_rms_dbfs"] + 1.5)
+
+            # 15c. HybridRoutedSynthesisAdapter routes ONLY `shout` to secondary port and matches primary SR!
+            routed = HybridRoutedSynthesisAdapter(primary=vox_adapter, high_arousal=cosy_vc_adapter)
+            res_rt = routed.synthesize_scene(
+                SceneSynthesisRequest(
+                    scene_id="routed_test",
+                    turns=turns,
+                    base_reference_wav=ref_p,
+                    inference_timesteps=2,
+                    enforce_exact_pause_clock=False,
+                )
+            )
+            self.assertEqual(res_rt.sample_rate, vox_adapter.native_sample_rate)
+            self.assertEqual(
+                [sp["routed_backend"] for sp in res_rt.turn_spans],
+                ["voxcpm2_hybrid_derived", "cosyvoice3_seedvc_44k", "voxcpm2_hybrid_derived"],
+            )
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    # ------------------------------------------------------------------
+    # 16. English Acting Prompt Builder + Glokta Rule Invariant
+    # ------------------------------------------------------------------
+    def test_english_acting_prompt_glokta_rule(self) -> None:
+        p_mono = build_english_acting_prompt(
+            segment_kind="internal_monologue",
+            dynamic_level="soft",
+            f0_shift_st=-2.8,
+            gravel=0.8,
+            is_elderly_cracked=True,
+            apply_physical_on_monologue=False,
+        )
+        self.assertIn("internal thought", p_mono)
+        self.assertNotIn("gravelly", p_mono)
+        self.assertNotIn("elderly", p_mono)
+
+        p_shout = build_english_acting_prompt(
+            segment_kind="dialogue",
+            dynamic_level="shout",
+            emotions={"fear": 0.9},
+            f0_shift_st=-2.4,
+            gravel=0.7,
+        )
+        self.assertIn("screaming", p_shout)
+        self.assertIn("terror", p_shout)
+
 
 
 if __name__ == "__main__":

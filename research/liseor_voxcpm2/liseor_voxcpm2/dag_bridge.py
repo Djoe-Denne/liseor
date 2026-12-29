@@ -25,6 +25,8 @@ from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+from .derived_anchors import select_anchor_key_for_turn
+from .synthesis_port import build_english_acting_prompt
 from .tag_grammar import (
     SceneTurnSpec,
     compile_turn_instruction,
@@ -481,9 +483,9 @@ def _resolve_character_mono_incarnation(
         out["fallback_emotion"] = out["fallback_emotion"] or "warm"
 
     if cue_adjs:
-        # Keep concise (top 3 traits) so prompt remains crisp and natural
-        deduped = list(dict.fromkeys(cue_adjs))[:3]
-        out["character_cue"] = f"en incarnant le personnage d'une voix {', '.join(deduped)}"
+        # Keep concise (top 2 traits) so prompt stays natural and strictly in-distribution
+        deduped = list(dict.fromkeys(cue_adjs))[:2]
+        out["character_cue"] = f"voix {', '.join(deduped)}"
     return out
 
 
@@ -940,10 +942,31 @@ def compile_chapter_dag_to_mono_turns(
             else:
                 eff_pause_ms = internal_pause_ms if internal_pause_ms >= 120 else None
 
+            inst_en = build_english_acting_prompt(
+                segment_kind=sk,
+                dynamic_level=dyn,
+                emotions=emo,
+                vocal_modes=modes,
+                f0_shift_st=float(char_mod["f0_shift_st"]),
+                gravel=float(char_mod["gravel"]),
+                pace_ratio=cl_pace,
+                is_elderly_cracked=bool(char_mod["is_elderly_cracked"]),
+                apply_physical_on_monologue=bool(char_mod["apply_physical_on_monologue"]),
+                stretched_word=stretched_w,
+                narrator_contamination=contam,
+            )
+            anc_key = select_anchor_key_for_turn(
+                segment_kind=sk,
+                dynamic_level=dyn,
+                f0_shift_st=float(char_mod["f0_shift_st"]),
+                gravel=float(char_mod["gravel"]),
+                apply_physical_on_monologue=bool(char_mod["apply_physical_on_monologue"]),
+            )
             turns.append(
                 SceneTurnSpec(
                     text=spoken_cl,
                     instruction=inst,
+                    instruction_en=inst_en,
                     segment_kind=sk,
                     exact_pause_before_ms=eff_pause_ms,
                     stretched_word=stretched_w,
@@ -953,6 +976,7 @@ def compile_chapter_dag_to_mono_turns(
                     is_paragraph_start=(is_para_start and cl_i == 0),
                     display_text=cl_display if cl_display != spoken_cl else None,
                     source_node_id=node_id,
+                    anchor_key=anc_key,
                 )
             )
         prev_node_kept = nd

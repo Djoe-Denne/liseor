@@ -28,11 +28,13 @@ import torch
 from voxcpm.model.voxcpm2 import LoRAConfig, VoxCPM2Model
 
 from .dag_bridge import MonoReaderCompileOptions, compile_chapter_dag_to_mono_turns
+from .derived_anchors import DEFAULT_ANCHOR_PRESETS, build_derived_anchor_bank
 from .multiturn_engine import (
     apply_c1_soft_knee_limiter,
     cast_model_for_inference_preserving_vae_fp32,
     generate_multiturn_scene,
 )
+from .synthesis_port import DEFAULT_HYBRID_LORA_SCALES, SceneSynthesisRequest, VoxCPM2HybridDerivedAdapter
 from .tag_grammar import SceneTurnSpec
 from .train_lora import (
     default_liseor_lora_config,
@@ -369,6 +371,7 @@ def run_mono_eval_suite(
                 SceneTurnSpec(
                     text=str(t["text"]),
                     instruction=str(t.get("instruction", "")),
+                    instruction_en=t.get("instruction_en"),
                     segment_kind=str(t.get("segment_kind", "narration")),
                     exact_pause_before_ms=t.get("exact_pause_before_ms"),
                     stretched_word=t.get("stretched_word"),
@@ -376,25 +379,72 @@ def run_mono_eval_suite(
                     dynamic_level=str(t.get("dynamic_level", "normal")),
                     cfg_override=t.get("cfg_override"),
                     is_paragraph_start=bool(t.get("is_paragraph_start", False)),
+                    anchor_key=t.get("anchor_key"),
+                    lora_scale_override=t.get("lora_scale_override"),
                 )
                 for t in sc["turns"]
             ]
 
+        hybrid_scales = sc.get("hybrid_lora_scales")
+        if hybrid_scales is None and bool(sc.get("use_hybrid_derived", False)):
+            hybrid_scales = dict(DEFAULT_HYBRID_LORA_SCALES)
+
+        derived_pool: Optional[Dict[str, torch.Tensor]] = None
+        if sc.get("derived_anchors_dir") or (bool(sc.get("use_hybrid_derived", False)) and ref_wav_p):
+            d_dir = Path(sc["derived_anchors_dir"]) if sc.get("derived_anchors_dir") else (anchors_dir / f"derived_{idx_s}")
+            if not d_dir.is_dir() and ref_wav_p:
+                build_derived_anchor_bank(Path(str(ref_wav_p)), d_dir, prefix=f"sc{idx_s}", also_export_16k=False)
+            derived_pool = {}
+            for dk in DEFAULT_ANCHOR_PRESETS:
+                hits = list(d_dir.glob(f"*_{dk}.wav"))
+                if hits:
+                    derived_pool[dk] = model._encode_wav(str(hits[0]), padding_mode="right", trim_silence_vad=False).detach().cpu()
+
         torch.manual_seed(int(sc.get("seed", 50 + idx_s)))
         t0 = time.time()
-        res = generate_multiturn_scene(
-            model,
-            turns,
-            reference_wav_path=str(ref_wav_p) if (ref_wav_p and ref_patches_ov is None) else None,
-            ref_patches_override=ref_patches_ov,
-            default_lora_scale=1.0,
-            cfg_value=float(sc.get("cfg", 2.0)),
-            inference_timesteps=int(sc.get("nfe", 14)),
-            enforce_exact_pause_clock=True,
-            apply_dynamic_envelope=bool(sc.get("apply_dynamic_envelope", True)),
-            max_kv_turns=int(sc.get("max_kv_turns", 14)),
-            kv_overlap_turns=int(sc.get("kv_overlap_turns", 4)),
-        )
+        if derived_pool is not None or hybrid_scales is not None:
+            adapter = VoxCPM2HybridDerivedAdapter(
+                model,
+                hybrid_lora_scales=hybrid_scales or dict(DEFAULT_HYBRID_LORA_SCALES),
+                anchor_patches_pool=derived_pool,
+            )
+            syn = adapter.synthesize_scene(
+                SceneSynthesisRequest(
+                    scene_id=sc["file"],
+                    turns=tuple(turns),
+                    base_reference_wav=Path(str(ref_wav_p)) if ref_wav_p else None,
+                    seed=int(sc.get("seed", 50 + idx_s)),
+                    cfg_value=float(sc.get("cfg", 2.1)),
+                    inference_timesteps=int(sc.get("nfe", 14)),
+                    max_kv_turns=int(sc.get("max_kv_turns", 4)),
+                    kv_overlap_turns=int(sc.get("kv_overlap_turns", 1)),
+                    apply_dynamic_envelope=bool(sc.get("apply_dynamic_envelope", True)),
+                    enforce_exact_pause_clock=True,
+                )
+            )
+            res = {
+                "wav": syn.wav,
+                "turn_spans": syn.turn_spans,
+                "pause_clock_telemetry": [sp["pause_clock"] for sp in syn.turn_spans if sp.get("pause_clock")],
+                "vae_scene_decode_passes": syn.metadata.get("vae_scene_decode_passes", 1),
+                "hard_breaks": syn.metadata.get("hard_breaks", 0),
+                "kv_evictions": [None] * int(syn.metadata.get("kv_evictions", 0)),
+                "total_patches": sum(int(sp.get("patches", 0)) for sp in syn.turn_spans),
+            }
+        else:
+            res = generate_multiturn_scene(
+                model,
+                turns,
+                reference_wav_path=str(ref_wav_p) if (ref_wav_p and ref_patches_ov is None) else None,
+                ref_patches_override=ref_patches_ov,
+                default_lora_scale=1.0,
+                cfg_value=float(sc.get("cfg", 2.0)),
+                inference_timesteps=int(sc.get("nfe", 14)),
+                enforce_exact_pause_clock=True,
+                apply_dynamic_envelope=bool(sc.get("apply_dynamic_envelope", True)),
+                max_kv_turns=int(sc.get("max_kv_turns", 14)),
+                kv_overlap_turns=int(sc.get("kv_overlap_turns", 4)),
+            )
         wav = res["wav"]
         dur_s = round(float(wav.size) / float(sr), 2)
         sf.write(str(eval_dir / sc["file"]), wav, sr, subtype="PCM_16")
