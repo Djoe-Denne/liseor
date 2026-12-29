@@ -469,6 +469,7 @@ class StudioProjectStore:
         project_path: Path,
         cache_dir: Path,
         backend: SynthesizerBackend,
+        reconcile_client: Optional[Any] = None,
     ) -> None:
         self.project_path = Path(project_path)
         self.cache_dir = Path(cache_dir)
@@ -476,7 +477,10 @@ class StudioProjectStore:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.export_dir.mkdir(parents=True, exist_ok=True)
         self.backend = backend
+        self.reconcile_client = reconcile_client
         self._lock = threading.Lock()
+        self._reconcile_lock = threading.Lock()
+        self._block_revs: Dict[str, int] = {}
         self.project: Dict[str, Any] = json.loads(self.project_path.read_text(encoding="utf-8"))
 
     def _save_locked(self) -> None:
@@ -493,7 +497,7 @@ class StudioProjectStore:
     def get_snapshot(self) -> Dict[str, Any]:
         with self._lock:
             blocks = self.project.get("blocks") or []
-            counts = {"green": 0, "orange": 0, "red": 0, "reviewed": 0}
+            counts = {"green": 0, "orange": 0, "red": 0, "reviewed": 0, "attr_issues": 0}
             out_blocks = []
             for blk in blocks:
                 band = str(blk.get("confidence_band", "green"))
@@ -501,6 +505,8 @@ class StudioProjectStore:
                     counts[band] += 1
                 if blk.get("reviewed"):
                     counts["reviewed"] += 1
+                if str(blk.get("attribution_band", "green")) != "green":
+                    counts["attr_issues"] += 1
                 b_copy = dict(blk)
                 key = compute_block_cache_key(blk, self.backend.backend_name)
                 wav_p = self.cache_dir / f"{key}.wav"
@@ -512,6 +518,7 @@ class StudioProjectStore:
                 "backend": self.backend.backend_name,
                 "device": self.backend.device_name,
                 "sample_rate": self.backend.sample_rate,
+                "characters": list(self.project.get("characters") or []),
                 "summary": {"total": len(blocks), **counts},
                 "blocks": out_blocks,
             }
@@ -521,13 +528,70 @@ class StudioProjectStore:
             blk = self._find_block_locked(block_id)
             if blk is None:
                 raise KeyError(f"Block not found: {block_id}")
+
+            prev_kind = str(blk.get("segment_kind") or "narration").strip().lower()
+            prev_spk = str(blk.get("speaker_id") or "narrator").strip().lower()
+
             if "text" in patch and isinstance(patch["text"], str):
                 blk["text"] = patch["text"].strip()
+
+            kind_changed = False
             if "segment_kind" in patch:
                 sk = str(patch["segment_kind"]).strip().lower()
+                if sk == "free_indirect":
+                    sk = "narration"
                 if sk not in _VALID_SEG_KINDS:
                     raise ValueError(f"Invalid segment_kind: {sk!r}")
+                kind_changed = (sk != prev_kind)
                 blk["segment_kind"] = sk
+
+            cur_kind = str(blk.get("segment_kind") or "narration").strip().lower()
+            spk_changed = False
+            confirm_spk = bool(patch.get("confirm_speaker", False))
+            if "speaker_id" in patch:
+                from .llm_reconcile import _slugify
+
+                raw_in = str(patch["speaker_id"] or "").strip()
+                if not raw_in or any(c in raw_in for c in "<>\"'&/\\"):
+                    raise ValueError(f"Invalid speaker_id: {raw_in!r}")
+                raw_spk = raw_in.lower() if re.fullmatch(r"[a-z0-9_.-]{1,64}", raw_in.lower()) else _slugify(raw_in)
+                if not raw_spk:
+                    raise ValueError(f"Invalid speaker_id: {raw_in!r}")
+                spk_changed = (raw_spk != prev_spk)
+                blk["speaker_id"] = raw_spk
+
+            cur_spk = str(blk.get("speaker_id") or "narrator").strip().lower()
+            # Re-evaluate attribution confidence ONLY when speaker/kind actually changed or confirmed;
+            # never false-promote RED dialogue blocks on an unrelated Play/slider save!
+            if spk_changed or kind_changed or confirm_spk:
+                invalid_dlg = (cur_kind == "dialogue" and cur_spk in ("", "unknown", "narrator", "none"))
+                invalid_mono = (cur_kind == "internal_monologue" and cur_spk in ("", "unknown", "none"))
+                if invalid_dlg:
+                    blk["attribution_confidence"] = 0.34
+                    blk["attribution_band"] = "red"
+                    reasons = [r for r in (blk.get("confidence_reasons") or []) if not str(r).startswith("[Personnage]")]
+                    reasons.insert(0, "[Personnage] Dialogue sans personnage attribué (speaker_id manquant ou 'narrator')")
+                    blk["confidence_reasons"] = reasons
+                elif invalid_mono:
+                    blk["attribution_confidence"] = 0.45
+                    blk["attribution_band"] = "red"
+                    reasons = [r for r in (blk.get("confidence_reasons") or []) if not str(r).startswith("[Personnage]")]
+                    reasons.insert(0, "[Personnage] Monologue interne sans personnage attribué")
+                    blk["confidence_reasons"] = reasons
+                else:
+                    blk["attribution_confidence"] = 0.98
+                    blk["attribution_band"] = "green"
+                    reasons = [r for r in (blk.get("confidence_reasons") or []) if not str(r).startswith("[Personnage]")]
+                    blk["confidence_reasons"] = reasons or ["Attribution validée manuellement"]
+                    blk["provenance"] = "human_reviewed"
+
+                raw_p = blk.get("prosody_confidence")
+                p_conf = float(raw_p) if (raw_p is not None and math.isfinite(float(raw_p))) else float(blk.get("confidence", 0.9))
+                a_conf = float(blk["attribution_confidence"])
+                blk["confidence"] = round(min(a_conf, p_conf), 4)
+                blk["confidence_pct"] = int(round(blk["confidence"] * 100.0))
+                blk["confidence_band"] = "green" if blk["confidence"] >= 0.75 else ("orange" if blk["confidence"] >= 0.55 else "red")
+
             if "reviewed" in patch:
                 blk["reviewed"] = bool(patch["reviewed"])
             if "seed" in patch:
@@ -538,12 +602,114 @@ class StudioProjectStore:
                 merged = dict(blk.get("tags") or {})
                 merged.update(patch["tags"])
                 blk["tags"] = sanitize_studio_tags(merged)
+
+            # Enforce Glokta Rule whenever block is internal_monologue (including kind switch!)
+            if cur_kind == "internal_monologue":
+                t_clean = sanitize_studio_tags(blk.get("tags"))
+                if t_clean["vocal_mode"] in ("shout", "gravel"):
+                    t_clean["vocal_mode"] = "normal"
+                    t_clean["vocal_mode_intensity"] = 0.0
+                t_clean["f0_shift_st"] = 0.0
+                blk["tags"] = t_clean
+
+            self._block_revs[block_id] = self._block_revs.get(block_id, 0) + 1
             self._save_locked()
             key = compute_block_cache_key(blk, self.backend.backend_name)
             wav_p = self.cache_dir / f"{key}.wav"
             out = dict(blk)
             out["cached_wav_url"] = f"/api/audio/{key}.wav" if wav_p.is_file() else None
             return out
+
+    def reconcile_low_confidence(
+        self,
+        *,
+        target_bands: Sequence[str] = ("red",),
+        only_attribution_issues: bool = False,
+    ) -> Dict[str, Any]:
+        """Escalate ONLY low-confidence non-reviewed blocks to configured LLM reconciler without clobbering concurrent edits."""
+        from .llm_reconcile import reconcile_studio_blocks, resolve_default_reconcile_client
+
+        valid_bands = [str(b).strip().lower() for b in target_bands if str(b).strip().lower() in ("red", "orange")]
+        if not valid_bands:
+            raise ValueError("target_bands must include 'red' and/or 'orange'")
+        with self._reconcile_lock:
+            client = self.reconcile_client if self.reconcile_client is not None else resolve_default_reconcile_client()
+            with self._lock:
+                blocks_copy = json.loads(json.dumps(self.project.get("blocks") or []))
+                chars_copy = json.loads(json.dumps(self.project.get("characters") or []))
+                rev_snap = {str(b["block_id"]): self._block_revs.get(str(b["block_id"]), 0) for b in blocks_copy}
+            report = reconcile_studio_blocks(
+                blocks_copy,
+                chars_copy,
+                client,
+                target_bands=valid_bands,
+                only_attribution_issues=bool(only_attribution_issues),
+            )
+            this_run_ids = set(report.get("reconciled_block_ids") or [])
+            rec_by_id = {str(b["block_id"]): b for b in blocks_copy if str(b["block_id"]) in this_run_ids}
+
+            applied_count = 0
+            skipped_concurrent = 0
+            merged_spk_changed = 0
+            merged_emo_changed = 0
+            merged_mode_changed = 0
+            with self._lock:
+                for blk in self.project.get("blocks") or []:
+                    bid = str(blk.get("block_id"))
+                    if bid not in rec_by_id:
+                        continue
+                    # Never overwrite blocks edited or reviewed while LLM call was in flight!
+                    if (
+                        blk.get("reviewed")
+                        or self._block_revs.get(bid, 0) != rev_snap.get(bid, 0)
+                        or blk.get("provenance") == "human_reviewed"
+                    ):
+                        skipped_concurrent += 1
+                        continue
+                    src = rec_by_id[bid]
+                    live_tags = sanitize_studio_tags(blk.get("tags"))
+                    src_tags = sanitize_studio_tags(src.get("tags"))
+                    if src.get("speaker_id") != blk.get("speaker_id"):
+                        merged_spk_changed += 1
+                    if src_tags["emotion"] != live_tags["emotion"]:
+                        merged_emo_changed += 1
+                    if src_tags["vocal_mode"] != live_tags["vocal_mode"]:
+                        merged_mode_changed += 1
+
+                    # Patch ONLY LLM-owned fields; preserve text, seed, pause, pace, stretch, pronunciation, render cache
+                    blk["speaker_id"] = src["speaker_id"]
+                    blk["segment_kind"] = src["segment_kind"]
+                    live_tags["emotion"] = src_tags["emotion"]
+                    live_tags["emotion_intensity"] = src_tags["emotion_intensity"]
+                    live_tags["vocal_mode"] = src_tags["vocal_mode"]
+                    live_tags["vocal_mode_intensity"] = src_tags["vocal_mode_intensity"]
+                    if blk["segment_kind"] == "internal_monologue":
+                        live_tags["f0_shift_st"] = 0.0
+                    blk["tags"] = live_tags
+                    for cf in (
+                        "attribution_confidence",
+                        "attribution_band",
+                        "prosody_confidence",
+                        "prosody_band",
+                        "confidence",
+                        "confidence_pct",
+                        "confidence_band",
+                        "confidence_reasons",
+                        "provenance",
+                        "llm_audit",
+                    ):
+                        if cf in src:
+                            blk[cf] = src[cf]
+                    self._block_revs[bid] = self._block_revs.get(bid, 0) + 1
+                    applied_count += 1
+                self._save_locked()
+
+            report["reconciled_blocks"] = applied_count
+            report["speakers_changed"] = merged_spk_changed
+            report["emotions_changed"] = merged_emo_changed
+            report["modes_changed"] = merged_mode_changed
+            report["skipped_concurrent_edits"] = skipped_concurrent
+            return report
 
     def render_block(self, block_id: str, force: bool = False) -> Dict[str, Any]:
         with self._lock:
@@ -706,10 +872,13 @@ STUDIO_HTML = r"""<!DOCTYPE html>
     <button class="filter-btn active" data-filter="all">Tous</button>
     <button class="filter-btn" data-filter="check">À vérifier (Orange + Rouge)</button>
     <button class="filter-btn" data-filter="red">Rouge uniquement</button>
+    <button class="filter-btn" data-filter="attr">Personnage à vérifier</button>
     <button class="filter-btn" data-filter="unreviewed">Non validés</button>
-    <input id="search-box" type="search" placeholder="Filtrer par texte..." />
+    <input id="search-box" type="search" placeholder="Filtrer par texte ou personnage..." />
+    <button id="reconcile-btn" title="Escalader uniquement les blocs Rouges au LLM avec la CastBible">🤖 Réconcilier Rouges (LLM)</button>
     <button id="export-btn" class="primary" style="margin-left:auto">Assembler &amp; Exporter le chapitre (48 kHz)</button>
   </div>
+  <div id="reconcile-bar" style="display:none;margin-top:8px;padding:7px 12px;background:#1e1b33;border:1px solid #5b4b99;border-radius:8px;font-size:12px;color:#d6ccff"></div>
   <div id="export-bar">
     <span id="export-info"></span>
     <audio id="export-audio" controls></audio>
@@ -720,12 +889,14 @@ STUDIO_HTML = r"""<!DOCTYPE html>
 <script>
 const EMOTIONS = ["neutral","anger","fear","sad","tense","ironic","warm"];
 const MODES = ["normal","shout","whisper","gravel","tremor","breathy"];
-let state = { blocks: [], filter: "all", query: "" };
+const KINDS = ["narration","dialogue","attribution","internal_monologue"];
+let state = { blocks: [], characters: [], filter: "all", query: "" };
 
 async function loadProject() {
   const res = await fetch("/api/project");
   const data = await res.json();
   state.blocks = data.blocks || [];
+  state.characters = data.characters || [];
   document.getElementById("proj-title").textContent = `${data.title} (${data.backend} · ${data.device})`;
   const s = data.summary || {};
   document.getElementById("kpi-pills").innerHTML = `
@@ -733,6 +904,7 @@ async function loadProject() {
     <span class="pill green">Vert: ${s.green || 0}</span>
     <span class="pill orange">Orange: ${s.orange || 0}</span>
     <span class="pill red">Rouge: ${s.red || 0}</span>
+    <span class="pill">Perso à vérifier: ${s.attr_issues || 0}</span>
     <span class="pill">Validés: ${s.reviewed || 0}/${s.total || 0}</span>
   `;
   renderBlocks();
@@ -741,10 +913,11 @@ async function loadProject() {
 function passesFilter(b) {
   if (state.filter === "check" && b.confidence_band === "green") return false;
   if (state.filter === "red" && b.confidence_band !== "red") return false;
+  if (state.filter === "attr" && (b.attribution_band || "green") === "green") return false;
   if (state.filter === "unreviewed" && b.reviewed) return false;
   if (state.query) {
     const q = state.query.toLowerCase();
-    const hay = `${b.text || ""} ${b.en_text || ""} ${(b.confidence_reasons || []).join(" ")}`.toLowerCase();
+    const hay = `${b.text || ""} ${b.en_text || ""} ${b.speaker_id || ""} ${(b.confidence_reasons || []).join(" ")}`.toLowerCase();
     if (!hay.includes(q)) return false;
   }
   return true;
@@ -772,6 +945,8 @@ function strToPron(s) {
 function collectCardPayload(card) {
   return {
     text: card.querySelector(".blk-text").value,
+    segment_kind: card.querySelector(".f-kind").value,
+    speaker_id: card.querySelector(".f-spk").value,
     tags: {
       emotion: card.querySelector(".f-emo").value,
       emotion_intensity: parseFloat(card.querySelector(".f-emo-int").value),
@@ -827,6 +1002,19 @@ function renderBlocks() {
     card.dataset.blockId = String(b.block_id || "");
     const emoOpts = EMOTIONS.map(e => `<option value="${e}" ${t.emotion === e ? "selected" : ""}>${e}</option>`).join("");
     const modeOpts = MODES.map(m => `<option value="${m}" ${t.vocal_mode === m ? "selected" : ""}>${m}</option>`).join("");
+    const kindOpts = KINDS.map(k => `<option value="${k}" ${(b.segment_kind || "narration") === k ? "selected" : ""}>${k}</option>`).join("");
+    const curSpk = String(b.speaker_id || "narrator").toLowerCase();
+    const spkSeen = new Set();
+    const spkPool = [];
+    for (const c of [{ id: "narrator", canonical_name: "Narrateur" }, { id: "unknown", canonical_name: "Inconnu (?)" }, ...(state.characters || []), { id: curSpk, canonical_name: curSpk }]) {
+      const cid = String(c.id || "").toLowerCase();
+      if (cid && !spkSeen.has(cid)) { spkSeen.add(cid); spkPool.push({ id: cid, canonical_name: c.canonical_name || cid }); }
+    }
+    const spkOpts = spkPool.map(c => `<option value="${escHtml(c.id)}" ${c.id === curSpk ? "selected" : ""}>${escHtml(c.canonical_name)} (${escHtml(c.id)})</option>`).join("");
+    const attrBand = ["green","orange","red"].includes(b.attribution_band) ? b.attribution_band : "green";
+    const prosBand = ["green","orange","red"].includes(b.prosody_band) ? b.prosody_band : band;
+    const attrPct = Math.round(numVal(b.attribution_confidence, 0.95) * 100);
+    const prosPct = Math.round(numVal(b.prosody_confidence, numVal(b.confidence, 0.9)) * 100);
     const reasons = (b.confidence_reasons || []).join(" · ");
     const enHtml = b.en_text ? `<div class="en-ref">EN : « ${escHtml(b.en_text)} »</div>` : "";
     const emoInt = numVal(t.emotion_intensity, 0.35);
@@ -844,8 +1032,11 @@ function renderBlocks() {
       <div class="card-head">
         <div class="card-left">
           <span class="blk-id">#${escHtml(b.index)} (${escHtml(b.block_id)})</span>
-          <span class="kind-tag">${escHtml(b.segment_kind || "narration")}</span>
-          <span class="conf-badge conf-${band}">${escHtml(b.confidence_pct ?? 90)}% · ${band.toUpperCase()}</span>
+          <select class="f-kind" title="Type de segment">${kindOpts}</select>
+          <select class="f-spk" title="Personnage attribué (CastBible)">${spkOpts}</select>
+          <span class="conf-badge conf-${band}">Global ${escHtml(b.confidence_pct ?? 90)}%</span>
+          <span class="conf-badge conf-${attrBand}" title="Confiance attribution personnage">Perso ${attrPct}%</span>
+          <span class="conf-badge conf-${prosBand}" title="Confiance tags/émotions">Tags ${prosPct}%</span>
         </div>
         <button class="rev-btn">${b.reviewed ? "✓ Validé" : "Valider"}</button>
       </div>
@@ -886,9 +1077,20 @@ function renderBlocks() {
     syncLbl(".f-energy", ".v-en", v => v.toFixed(1));
     syncLbl(".f-f0", ".v-f0", v => `${v.toFixed(1)} st`);
 
-    // Auto-save on edit
+    // Auto-save on edit (refresh KPI/badges if confidence band changed)
     for (const inp of card.querySelectorAll("input, select, textarea")) {
-      inp.addEventListener("change", () => saveBlock(b.block_id, collectCardPayload(card)).catch(() => {}));
+      inp.addEventListener("change", async () => {
+        try {
+          const prevBand = b.confidence_band;
+          const prevAttr = b.attribution_band;
+          const upd = await saveBlock(b.block_id, collectCardPayload(card));
+          if (upd.confidence_band !== prevBand || upd.attribution_band !== prevAttr) {
+            await loadProject();
+          }
+        } catch (err) {
+          card.querySelector(".status-txt").textContent = `Erreur sauvegarde : ${err.message}`;
+        }
+      });
     }
 
     // Review toggle
@@ -948,6 +1150,30 @@ for (const btn of document.querySelectorAll(".filter-btn")) {
 document.getElementById("search-box").addEventListener("input", e => {
   state.query = e.target.value;
   renderBlocks();
+});
+document.getElementById("reconcile-btn").addEventListener("click", async () => {
+  const btn = document.getElementById("reconcile-btn");
+  const bar = document.getElementById("reconcile-bar");
+  btn.disabled = true;
+  btn.textContent = "⏳ Réconciliation LLM...";
+  try {
+    const r = await fetch("/api/reconcile_low_confidence", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target_bands: ["red"] }),
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || "Erreur réconciliation");
+    bar.style.display = "block";
+    bar.textContent = `LLM (${d.model}) : ${d.reconciled_blocks} blocs réconciliés · ${d.speakers_changed} personnages corrigés · ${d.emotions_changed} émotions · ${d.modes_changed} modes vocaux (${d.input_tokens + d.output_tokens} tokens).`;
+    await loadProject();
+  } catch (err) {
+    bar.style.display = "block";
+    bar.textContent = `Erreur réconciliation LLM : ${err.message}`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "🤖 Réconcilier Rouges (LLM)";
+  }
 });
 document.getElementById("export-btn").addEventListener("click", async () => {
   const btn = document.getElementById("export-btn");
@@ -1072,6 +1298,17 @@ def make_studio_handler(store: StudioProjectStore):
                     res = store.export_chapter()
                     self._send_json(HTTPStatus.OK, res)
                     return
+                if path == "/api/reconcile_low_confidence":
+                    body = self._read_json_body()
+                    bands = body.get("target_bands") or ["red"]
+                    if not isinstance(bands, list):
+                        raise ValueError("target_bands must be a list")
+                    res = store.reconcile_low_confidence(
+                        target_bands=bands,
+                        only_attribution_issues=bool(body.get("only_attribution_issues", False)),
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                    return
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
             except KeyError as exc:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
@@ -1090,9 +1327,15 @@ def create_studio_server(
     *,
     host: str = "127.0.0.1",
     port: int = 8776,
+    reconcile_client: Optional[Any] = None,
 ) -> Tuple[ThreadingHTTPServer, StudioProjectStore]:
     """Create a bound `ThreadingHTTPServer` for the Interactive Local Studio UI."""
-    store = StudioProjectStore(project_path=project_path, cache_dir=cache_dir, backend=backend)
+    store = StudioProjectStore(
+        project_path=project_path,
+        cache_dir=cache_dir,
+        backend=backend,
+        reconcile_client=reconcile_client,
+    )
     server = ThreadingHTTPServer((host, port), make_studio_handler(store))
     return server, store
 
@@ -1102,18 +1345,26 @@ def build_studio_project_from_nodes(
     nodes: Sequence[Any],
     *,
     translator: Optional[Any] = None,
+    characters: Optional[Sequence[Dict[str, Any]]] = None,
     narrator: str = "dedicated_narrator",
     out_json_path: Optional[Path] = None,
     force_fr_only: bool = False,
 ) -> Dict[str, Any]:
     """Build a ready-to-edit Studio project JSON from `ProsodyNodeInput`s (or chapter dicts)."""
-    from .prosody_translator import ProsodyNodeInput, decode_prosody_to_tags, extract_text_cues
+    from .llm_reconcile import normalize_cast_bible_characters
+    from .prosody_translator import (
+        ProsodyNodeInput,
+        compute_attribution_confidence,
+        decode_prosody_to_tags,
+        extract_text_cues,
+    )
 
     norm_nodes: List[ProsodyNodeInput] = []
     for idx, item in enumerate(nodes):
         if isinstance(item, ProsodyNodeInput):
             norm_nodes.append(item)
         else:
+            esc = tuple(str(x) for x in (item.get("escalation_reasons") or ()))
             norm_nodes.append(
                 ProsodyNodeInput(
                     node_id=int(item.get("node_id", idx)),
@@ -1122,7 +1373,15 @@ def build_studio_project_from_nodes(
                     speaker_id=str(item.get("speaker_id", "narrator")),
                     chapter_id=item.get("chapter_id"),
                     rust_emotion=str((item.get("directive") or {}).get("emotion") or item.get("rust_emotion") or "neutral"),
-                    speech_verb=str(item.get("speech_verb", "")),
+                    speech_verb=str(item.get("speech_verb") or ""),
+                    attribution_source=str(item.get("attribution_source") or ""),
+                    attribution_confidence=(
+                        float(item["attribution_confidence"])
+                        if item.get("attribution_confidence") is not None
+                        else None
+                    ),
+                    needs_llm_escalation=bool(item.get("needs_llm_escalation", False)),
+                    escalation_reasons=esc,
                     has_en_audio=bool(item.get("has_en_audio", False)),
                     en_text=str(item.get("en_text", "")),
                     en_z_rms=float(item.get("en_z_rms", 0.0)),
@@ -1147,6 +1406,10 @@ def build_studio_project_from_nodes(
             conf = pr.confidence
             conf_pct = pr.confidence_pct
             band = pr.confidence_band
+            pros_conf = pr.prosody_confidence
+            pros_band = pr.prosody_band
+            attr_conf = pr.attribution_confidence
+            attr_band = pr.attribution_band
             reasons = pr.confidence_reasons
         else:
             _, fl = extract_text_cues(nd)
@@ -1160,7 +1423,6 @@ def build_studio_project_from_nodes(
                 "fr_z_v": 0.0,
             }
             dec = decode_prosody_to_tags(nd, zero_p, fl)
-            # Preserve explicit non-neutral directive/rust emotion when no ML translator is attached
             fallback_emo = (nd.rust_emotion or "neutral").strip().lower()
             eff_emo = dec["emotion"]
             eff_emo_int = dec["emotion_intensity"]
@@ -1183,10 +1445,13 @@ def build_studio_project_from_nodes(
                 "pronunciation_overrides": {},
             }
             is_dlg = nd.segment_kind.lower() == "dialogue"
-            conf = 0.62 if (is_dlg and fl["any_explicit_cue"] < 0.5) else 0.85
+            pros_conf = 0.62 if (is_dlg and fl["any_explicit_cue"] < 0.5) else 0.85
+            pros_band = "green" if pros_conf >= 0.75 else "orange"
+            attr_conf, attr_band, attr_reasons = compute_attribution_confidence(nd, fl)
+            conf = round(min(pros_conf, attr_conf), 4)
             conf_pct = int(round(conf * 100.0))
-            band = "green" if conf >= 0.75 else "orange"
-            reasons = ["Heuristique FR (sans traducteur ML EN→FR)"]
+            band = "green" if conf >= 0.75 else ("orange" if conf >= 0.55 else "red")
+            reasons = list(attr_reasons) + (["Heuristique FR (sans traducteur ML EN→FR)"] if not attr_reasons else [])
 
         blocks.append(
             {
@@ -1200,17 +1465,87 @@ def build_studio_project_from_nodes(
                 "confidence": conf,
                 "confidence_pct": conf_pct,
                 "confidence_band": band,
+                "prosody_confidence": pros_conf,
+                "prosody_band": pros_band,
+                "attribution_confidence": attr_conf,
+                "attribution_band": attr_band,
                 "confidence_reasons": reasons,
                 "tags": tags,
                 "reviewed": False,
             }
         )
 
-    project = {"title": title, "narrator": narrator, "blocks": blocks}
+    norm_chars = normalize_cast_bible_characters({"characters": list(characters or [])})
+    project = {"title": title, "narrator": narrator, "characters": norm_chars, "blocks": blocks}
     if out_json_path is not None:
         out_json_path.parent.mkdir(parents=True, exist_ok=True)
         out_json_path.write_text(json.dumps(project, indent=2, ensure_ascii=False), encoding="utf-8")
     return project
+
+
+def build_studio_project_from_chapter_dag(
+    dag_json_path: Path,
+    *,
+    cast_bible_path: Optional[Path] = None,
+    translator: Optional[Any] = None,
+    title: Optional[str] = None,
+    narrator: str = "dedicated_narrator",
+    out_json_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Import a Pure-Rust `ChapterDag` JSON + optional `BookCastBible` directly into a Studio project."""
+    from .llm_reconcile import normalize_cast_bible_characters
+
+    dag = json.loads(Path(dag_json_path).read_text(encoding="utf-8"))
+    raw_chars: List[Dict[str, Any]] = []
+    if cast_bible_path is not None and Path(cast_bible_path).is_file():
+        raw_chars.extend(normalize_cast_bible_characters(json.loads(Path(cast_bible_path).read_text(encoding="utf-8"))))
+    raw_chars.extend(normalize_cast_bible_characters({"characters": dag.get("characters") or []}))
+    chars = normalize_cast_bible_characters({"characters": raw_chars})
+
+    dag_nodes = dag.get("nodes") or []
+    adapted: List[Dict[str, Any]] = []
+    for nd in dag_nodes:
+        pros = nd.get("prosody") or {}
+        has_en = bool(pros) and ("z_rms" in pros or "z_f0" in pros)
+        raw_kind = str(nd.get("segment_kind") or "narration").strip().lower()
+        esc_list = [str(x) for x in (nd.get("escalation_reasons") or [])]
+        if raw_kind == "free_indirect":
+            raw_kind = "narration"
+            if "suspected_free_indirect" not in esc_list:
+                esc_list.append("suspected_free_indirect")
+        elif raw_kind not in _VALID_SEG_KINDS:
+            raw_kind = "narration"
+        raw_spk = str(nd.get("speaker_id") or "narrator").strip().lower()
+        adapted.append(
+            {
+                "node_id": int(nd.get("node_id", len(adapted))),
+                "fr_text": str(nd.get("fr_text") or ""),
+                "en_text": str(nd.get("en_text") or ""),
+                "segment_kind": raw_kind,
+                "speaker_id": raw_spk,
+                "directive": nd.get("directive") or {},
+                "speech_verb": str(nd.get("speech_verb") or ""),
+                "attribution_source": str(nd.get("attribution_source") or ""),
+                "attribution_confidence": nd.get("attribution_confidence"),
+                "needs_llm_escalation": bool(nd.get("needs_llm_escalation", False)),
+                "escalation_reasons": esc_list,
+                "has_en_audio": has_en,
+                "en_z_rms": float(pros.get("z_rms", 0.0)),
+                "en_z_f0": float(pros.get("z_f0", 0.0)),
+                "en_z_rate": float(pros.get("z_rate", 0.0)),
+                "en_pause_ratio": float(pros.get("pause_ratio", 0.0)),
+                "en_pause_before_ms": float(nd.get("pause_before_ms", 260)),
+                "en_pause_after_ms": float(nd.get("pause_after_ms", 260)),
+            }
+        )
+    return build_studio_project_from_nodes(
+        title=title or f"Liseor Studio — {Path(dag_json_path).stem}",
+        nodes=adapted,
+        translator=translator,
+        characters=chars,
+        narrator=narrator,
+        out_json_path=out_json_path,
+    )
 
 
 def main() -> None:

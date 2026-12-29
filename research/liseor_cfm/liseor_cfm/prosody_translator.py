@@ -97,6 +97,11 @@ class ProsodyNodeInput:
     next_kind: str = ""
     rust_emotion: str = "neutral"
     speech_verb: str = ""
+    # Optional Rust DAG speaker-attribution signals (for dual-axis confidence)
+    attribution_source: str = ""
+    attribution_confidence: Optional[float] = None
+    needs_llm_escalation: bool = False
+    escalation_reasons: Tuple[str, ...] = ()
     # Optional bilingual EN audio & text fields
     has_en_audio: bool = False
     en_text: str = ""
@@ -144,11 +149,15 @@ class TranslatedBlockPrediction:
     f0_shift_st: float
     energy_z: float
     breath_before_ms: int
-    # Calibrated confidence score
-    confidence: float          # 0.0 .. 1.0
-    confidence_pct: int        # 0 .. 100
-    confidence_band: str       # "green" | "orange" | "red"
-    uncertainty_raw: float
+    # Calibrated dual-axis confidence score (worst of attribution & prosody)
+    confidence: float                     # 0.0 .. 1.0
+    confidence_pct: int                   # 0 .. 100
+    confidence_band: str                  # "green" | "orange" | "red"
+    prosody_confidence: float = 0.90      # 0.0 .. 1.0
+    prosody_band: str = "green"
+    attribution_confidence: float = 0.95  # 0.0 .. 1.0
+    attribution_band: str = "green"
+    uncertainty_raw: float = 0.0
     confidence_reasons: List[str] = field(default_factory=list)
 
     def to_studio_tags(self) -> Dict[str, Any]:
@@ -432,6 +441,74 @@ def decode_prosody_to_tags(
         "energy_z": energy_z,
         "breath_before_ms": breath_before_ms,
     }
+
+
+def compute_attribution_confidence(
+    node: ProsodyNodeInput,
+    flags: Dict[str, float],
+) -> Tuple[float, str, List[str]]:
+    """Score speaker-attribution certainty (`0..1` + band + French reasons) from DAG & lexical signals."""
+    kind = (node.segment_kind or "narration").strip().lower()
+    spk = (node.speaker_id or "").strip().lower()
+    src = (node.attribution_source or "").strip().lower()
+    esc = {str(r).strip().lower() for r in (node.escalation_reasons or ())}
+    reasons: List[str] = []
+
+    if kind in ("narration", "attribution"):
+        score = 0.96
+        if "suspected_free_indirect" in esc:
+            score = 0.48
+            reasons.append("[Personnage] Discours indirect libre suspecté (voix personnage vs narrateur)")
+        elif node.needs_llm_escalation and ("ambiguous_speaker" in esc):
+            score = 0.58
+            reasons.append("[Personnage] Attribution signalée à vérifier par le DAG")
+    else:
+        if node.attribution_confidence is not None and math.isfinite(float(node.attribution_confidence)):
+            score = float(np.clip(float(node.attribution_confidence), 0.12, 0.98))
+        else:
+            score = 0.86 if flags["any_explicit_cue"] > 0.5 or bool(node.speech_verb.strip()) else 0.72
+
+        if src == "human_reviewed":
+            score = max(score, 0.92)
+        elif src == "llm_reconciled":
+            if node.attribution_confidence is None:
+                score = max(score, 0.85)
+        elif src in ("explicit_incise", "attribution_tag"):
+            score = max(score, 0.88)
+        elif src == "unresolved":
+            score = min(score, 0.25)
+            reasons.append("[Personnage] Locuteur non résolu par le DAG")
+        elif src in ("dialogue_alternation", "paragraph_continuation"):
+            if score > 0.72:
+                score = 0.72
+            reasons.append("[Personnage] Inféré par alternance de dialogue sans incise explicite")
+
+        if kind == "dialogue" and spk in ("", "unknown", "narrator", "none"):
+            score = min(score, 0.34)
+            reasons.append("[Personnage] Dialogue sans personnage attribué (speaker_id manquant ou 'narrator')")
+        elif kind == "internal_monologue" and spk in ("", "unknown", "none"):
+            score = min(score, 0.45)
+            reasons.append("[Personnage] Monologue interne sans personnage attribué")
+
+        if "ambiguous_speaker" in esc:
+            score = min(score, 0.42)
+            reasons.append("[Personnage] Locuteur ambigu signalé par le DAG")
+        if "audio_cluster_disagreement" in esc:
+            score = min(score, 0.48)
+            reasons.append("[Personnage] Désaccord entre attribution texte et cluster vocal audio")
+        if node.needs_llm_escalation and score >= 0.75:
+            score = 0.62
+            reasons.append("[Personnage] Escalade LLM demandée par le DAG")
+
+    score = float(np.clip(score, 0.12, 0.98))
+    band = "green" if score >= 0.75 else ("orange" if score >= 0.55 else "red")
+    if band != "green" and not reasons:
+        reasons.append(
+            "[Personnage] Attribution prioritaire à vérifier"
+            if band == "red"
+            else "[Personnage] Attribution incertaine — vérification conseillée"
+        )
+    return score, band, reasons
 
 
 def load_paired_jsonl_dataset(jsonl_path: str | Path) -> Tuple[List[ProsodyNodeInput], Dict[str, np.ndarray], List[str]]:
@@ -761,7 +838,16 @@ class ENToFRProsodyTranslator:
             u_raw = float(bi_unc[i] if use_bi else fr_unc[i])
             pmap = {k: float(p_src[k][i]) for k in TARGET_NAMES}
             dec = decode_prosody_to_tags(nd, pmap, flags_list[i])
-            conf, band, reasons = self._score_confidence(nd, dec, flags_list[i], u_raw, bilingual=use_bi)
+            pros_conf, pros_band, pros_reasons = self._score_confidence(nd, dec, flags_list[i], u_raw, bilingual=use_bi)
+            attr_conf, attr_band, attr_reasons = compute_attribution_confidence(nd, flags_list[i])
+            conf = min(pros_conf, attr_conf)
+            band = "green" if conf >= 0.75 else ("orange" if conf >= 0.55 else "red")
+            # Combine attribution warnings first when speaker identity is uncertain
+            comb_reasons = list(attr_reasons) + [
+                r for r in pros_reasons if not (attr_reasons and r.startswith("Consensus fort"))
+            ]
+            if not comb_reasons:
+                comb_reasons = list(pros_reasons)
             results.append(
                 TranslatedBlockPrediction(
                     node_id=nd.node_id,
@@ -784,8 +870,12 @@ class ENToFRProsodyTranslator:
                     confidence=round(conf, 4),
                     confidence_pct=int(round(conf * 100.0)),
                     confidence_band=band,
+                    prosody_confidence=round(pros_conf, 4),
+                    prosody_band=pros_band,
+                    attribution_confidence=round(attr_conf, 4),
+                    attribution_band=attr_band,
                     uncertainty_raw=round(u_raw, 4),
-                    confidence_reasons=reasons,
+                    confidence_reasons=comb_reasons,
                 )
             )
         return results
@@ -844,7 +934,7 @@ class ENToFRProsodyTranslator:
                 "raw_en_copy": _metrics(test_targets[k], en_copy[k]),
             }
 
-        # Confidence calibration check: composite normalized MAE per band (green vs orange vs red)
+        # Confidence calibration check: composite normalized prosody MAE per prosody band
         comp_err = (
             np.abs(test_targets["fr_z_rms"] - bi_arrs["fr_z_rms"])
             + np.abs(test_targets["fr_z_a"] - bi_arrs["fr_z_a"])
@@ -852,7 +942,7 @@ class ENToFRProsodyTranslator:
         ) / 3.0
         bands: Dict[str, Dict[str, Any]] = {}
         for bname in ("green", "orange", "red"):
-            idxs = [i for i, p in enumerate(preds_bi) if p.confidence_band == bname]
+            idxs = [i for i, p in enumerate(preds_bi) if p.prosody_band == bname]
             bands[bname] = {
                 "count": len(idxs),
                 "pct": round(100.0 * len(idxs) / max(len(preds_bi), 1), 1),

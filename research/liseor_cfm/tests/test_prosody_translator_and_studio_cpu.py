@@ -404,6 +404,374 @@ class TestProsodyTranslatorAndStudioCPU(unittest.TestCase):
             self.assertIn("ema_model", ck_ema)
             self.assertIn("model_config", ck_ema)
 
+    def test_dual_axis_attribution_confidence_and_llm_reconciliation_castbible_glokta(self) -> None:
+        from liseor_cfm.llm_reconcile import (
+            MockReconcileClient,
+            build_escalation_windows,
+            estimate_reconciliation_budget,
+            reconcile_studio_blocks,
+        )
+        from liseor_cfm.prosody_translator import compute_attribution_confidence, extract_text_cues
+
+        # 1. Dual-axis attribution confidence catches missing/narrator speaker on dialogue as RED
+        nd_bad = ProsodyNodeInput(
+            node_id=1, fr_text="Reculez vite !", segment_kind="dialogue", speaker_id="unknown",
+            attribution_source="unresolved",
+        )
+        _, fl_bad = extract_text_cues(nd_bad)
+        c_bad, b_bad, r_bad = compute_attribution_confidence(nd_bad, fl_bad)
+        self.assertEqual(b_bad, "red")
+        self.assertLess(c_bad, 0.40)
+        self.assertTrue(any("[Personnage]" in x for x in r_bad))
+
+        nd_ok = ProsodyNodeInput(
+            node_id=2, fr_text="La pluie tombait sur la cour.", segment_kind="narration", speaker_id="narrator",
+        )
+        _, fl_ok = extract_text_cues(nd_ok)
+        c_ok, b_ok, _ = compute_attribution_confidence(nd_ok, fl_ok)
+        self.assertEqual(b_ok, "green")
+        self.assertGreater(c_ok, 0.90)
+
+        # 2. Targeted escalation batches deduplicate overlapping +-3 windows & skip reviewed blocks
+        chars = [
+            {"id": "captain", "canonical_name": "Le Capitaine", "aliases": ["le vieux capitaine", "vétéran"], "gender": "male"},
+            {"id": "scout", "canonical_name": "Le Guetteur", "aliases": ["recrue"], "gender": "male"},
+        ]
+        blocks = [
+            {"block_id": "b_0000", "index": 0, "segment_kind": "narration", "speaker_id": "narrator", "text": "La nuit tombait.", "confidence": 0.92, "confidence_band": "green", "attribution_band": "green", "tags": {"emotion": "neutral", "vocal_mode": "normal"}, "reviewed": False},
+            {"block_id": "b_0001", "index": 1, "segment_kind": "dialogue", "speaker_id": "unknown", "text": "Ne bouge pas, recrue !", "confidence": 0.32, "confidence_band": "red", "attribution_band": "red", "tags": {"emotion": "neutral", "vocal_mode": "normal"}, "reviewed": False},
+            {"block_id": "b_0002", "index": 2, "segment_kind": "dialogue", "speaker_id": "unknown", "text": "Cette porte ne tiendra pas.", "confidence": 0.38, "confidence_band": "red", "attribution_band": "red", "tags": {"emotion": "neutral", "vocal_mode": "normal"}, "reviewed": False},
+            {"block_id": "b_0003", "index": 3, "segment_kind": "dialogue", "speaker_id": "scout", "text": "Oui, chef !", "confidence": 0.35, "confidence_band": "red", "attribution_band": "red", "tags": {"emotion": "fear", "vocal_mode": "normal"}, "reviewed": True},
+        ]
+        batches = build_escalation_windows(blocks, target_bands=("red",), context_radius=3)
+        self.assertEqual(len(batches), 1)
+        self.assertEqual(batches[0].target_block_ids, ["b_0001", "b_0002"])  # b_0003 skipped (reviewed=True)!
+        budget = estimate_reconciliation_budget(blocks, target_bands=("red",))
+        self.assertEqual(budget["target_blocks"], 2)
+
+        client = MockReconcileClient(
+            canned={
+                "b_0001": {
+                    "speaker_id": "le vieux capitaine",  # alias -> must resolve to canonical "captain"!
+                    "segment_kind": "dialogue",
+                    "emotion": "anger",
+                    "vocal_mode": "shout",
+                    "llm_confidence": 0.91,
+                    "rationale_fr": "Le capitaine s'adresse à la recrue.",
+                },
+                "b_0002": {
+                    "speaker_id": "recrue",  # alias -> "scout"
+                    "segment_kind": "internal_monologue",
+                    "emotion": "fear",
+                    "vocal_mode": "shout",  # Glokta Rule must strip shout on internal_monologue!
+                    "llm_confidence": 0.64,  # stays orange!
+                    "rationale_fr": "Pensée intérieure anxieuse.",
+                },
+            }
+        )
+        rep = reconcile_studio_blocks(blocks, chars, client, target_bands=("red",))
+        self.assertEqual(rep["reconciled_blocks"], 2)
+        self.assertEqual(rep["speakers_changed"], 2)
+        self.assertEqual(blocks[1]["speaker_id"], "captain")
+        self.assertEqual(blocks[1]["confidence_band"], "green")
+        self.assertEqual(blocks[1]["tags"]["emotion"], "anger")
+        self.assertEqual(blocks[1]["tags"]["vocal_mode"], "shout")
+        self.assertIn("llm_audit", blocks[1])
+        # Glokta Rule & honest medium confidence on b_0002
+        self.assertEqual(blocks[2]["speaker_id"], "scout")
+        self.assertEqual(blocks[2]["segment_kind"], "internal_monologue")
+        self.assertEqual(blocks[2]["tags"]["vocal_mode"], "normal")
+        self.assertEqual(blocks[2]["confidence_band"], "orange")
+        # Human-reviewed block b_0003 untouched!
+        self.assertEqual(blocks[3]["speaker_id"], "scout")
+        self.assertNotIn("llm_audit", blocks[3])
+
+    def test_studio_http_reconcile_endpoint_speaker_edit_and_dag_import(self) -> None:
+        from liseor_cfm.llm_reconcile import MockReconcileClient
+        from liseor_cfm.studio_server import build_studio_project_from_chapter_dag
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            dag_p = td_p / "ch01_dag.json"
+            cb_p = td_p / "cast_bible.json"
+            cb_p.write_text(
+                json.dumps(
+                    {
+                        "characters": [
+                            {"character_id": "captain", "canonical_name": "Capitaine", "aliases": ["vétéran"], "anatomy": {"gender": "male"}, "social_role": "Officier"}
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            dag_p.write_text(
+                json.dumps(
+                    {
+                        "characters": [],
+                        "nodes": [
+                            {"node_id": 0, "fr_text": "La pluie tomba.", "segment_kind": "narration", "speaker_id": "narrator", "directive": {"emotion": "neutral"}},
+                            {
+                                "node_id": 1, "fr_text": "Restez en ligne !", "segment_kind": "dialogue",
+                                "speaker_id": "unknown", "attribution_source": "unresolved", "attribution_confidence": 0.25,
+                                "needs_llm_escalation": True, "escalation_reasons": ["ambiguous_speaker"],
+                                "directive": {"emotion": "anger"},
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            proj_p = td_p / "proj.json"
+            build_studio_project_from_chapter_dag(dag_p, cast_bible_path=cb_p, out_json_path=proj_p)
+
+            mock_llm = MockReconcileClient(
+                canned={
+                    "b_0001": {
+                        "speaker_id": "vétéran",
+                        "segment_kind": "dialogue",
+                        "emotion": "anger",
+                        "vocal_mode": "shout",
+                        "llm_confidence": 0.90,
+                        "rationale_fr": "Ordre militaire typique du capitaine.",
+                    }
+                }
+            )
+            server, _ = create_studio_server(
+                proj_p, td_p / "cache", MockStudioBackend(), host="127.0.0.1", port=0, reconcile_client=mock_llm
+            )
+            port = server.server_address[1]
+            th = threading.Thread(target=server.serve_forever, daemon=True)
+            th.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                with urllib.request.urlopen(f"{base}/api/project") as r:
+                    snap = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(len(snap["characters"]), 1)
+                    self.assertEqual(snap["summary"]["attr_issues"], 1)
+                    self.assertEqual(snap["blocks"][1]["confidence_band"], "red")
+
+                # Trigger LLM reconciliation over HTTP
+                req_rec = urllib.request.Request(
+                    f"{base}/api/reconcile_low_confidence",
+                    data=b'{"target_bands": ["red"]}',
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_rec) as r:
+                    rec_out = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(rec_out["reconciled_blocks"], 1)
+                    self.assertEqual(rec_out["speakers_changed"], 1)
+
+                with urllib.request.urlopen(f"{base}/api/project") as r:
+                    snap2 = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(snap2["blocks"][1]["speaker_id"], "captain")
+                    self.assertEqual(snap2["summary"]["attr_issues"], 0)
+
+                # Invalid XSS speaker_id rejected with HTTP 400
+                bad_spk = urllib.request.Request(
+                    f"{base}/api/block/b_0001",
+                    data=b'{"speaker_id": "<script>alert(1)</script>"}',
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(bad_spk)
+                self.assertEqual(ctx.exception.code, 400)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_reviewer_regressions_c1_to_c10_security_concurrency_and_invariants(self) -> None:
+        from unittest.mock import patch
+        from liseor_cfm.llm_reconcile import (
+            GeminiReconcileClient,
+            ReconcileDecision,
+            ReconcileResponse,
+            build_alias_lookup,
+            build_escalation_windows,
+            build_reconciliation_prompt,
+            normalize_cast_bible_characters,
+            reconcile_studio_blocks,
+            resolve_default_reconcile_client,
+        )
+        from liseor_cfm.prosody_translator import compute_attribution_confidence, extract_text_cues
+        from liseor_cfm.studio_server import StudioProjectStore, build_studio_project_from_chapter_dag
+
+        # C-1 + C-8: Gemini header auth (no ?key= in URL), secret scrubbing, thought-part skipping, safety error
+        with self.assertRaises(ValueError):
+            GeminiReconcileClient(api_key="SECRET_TEST_KEY_999", model="gemini-2.5-flash\nInjected")
+
+        gclient = GeminiReconcileClient(api_key="SECRET_TEST_KEY_999", model="gemini-2.5-flash")
+        captured_reqs = []
+
+        class _FakeResp:
+            def __init__(self, body_dict):
+                self._raw = json.dumps(body_dict).encode("utf-8")
+            def read(self):
+                return self._raw
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        def _fake_urlopen_ok(req, timeout=90):
+            captured_reqs.append(req)
+            return _FakeResp({
+                "candidates": [{
+                    "content": {
+                        "parts": [
+                            {"thought": True, "text": "internal chain of thought"},
+                            {"text": json.dumps({"decisions": [{"block_id": "b_0001", "speaker_id": "captain", "segment_kind": "dialogue", "emotion": "anger", "vocal_mode": "shout", "llm_confidence": 0.9, "rationale_fr": "OK"}]})},
+                        ]
+                    }
+                }],
+                "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 30},
+            })
+
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen_ok):
+            resp = gclient.reconcile_batch("prompt", ["b_0001"])
+        self.assertEqual(len(resp.decisions), 1)
+        self.assertNotIn("key=", captured_reqs[0].full_url)
+        self.assertEqual(captured_reqs[0].get_header("X-goog-api-key"), "SECRET_TEST_KEY_999")
+
+        # Secret scrubbed from network errors & SAFETY block raises clear RuntimeError
+        with patch("urllib.request.urlopen", side_effect=RuntimeError("boom ?key=SECRET_TEST_KEY_999 failed")):
+            with self.assertRaises(RuntimeError) as err_ctx:
+                gclient.reconcile_batch("prompt", ["b_0001"])
+            self.assertNotIn("SECRET_TEST_KEY_999", str(err_ctx.exception))
+
+        with patch("urllib.request.urlopen", return_value=_FakeResp({"candidates": [], "promptFeedback": {"blockReason": "SAFETY"}})):
+            with self.assertRaises(RuntimeError) as safe_ctx:
+                gclient.reconcile_batch("prompt", ["b_0001"])
+            self.assertIn("SAFETY", str(safe_ctx.exception))
+
+        # C-4 + C-10: Alias precedence, no empty slug, alias merge, active speaker prioritized in >40 roster
+        merged_chars = normalize_cast_bible_characters({"characters": [
+            {"character_id": "Hélène", "canonical_name": "Hélène", "aliases": ["...", "La Dame"]},
+            {"character_id": "helene", "canonical_name": "Hélène", "aliases": ["Dame du Nord"]},
+            {"character_id": "captain", "canonical_name": "Capitaine", "aliases": ["helene", "Chef"]},
+        ]})
+        self.assertEqual(len(merged_chars), 2)
+        self.assertEqual(merged_chars[0]["id"], "helene")
+        self.assertIn("Dame du Nord", merged_chars[0]["aliases"])
+        lut = build_alias_lookup(merged_chars)
+        self.assertNotIn("", lut)
+        self.assertEqual(lut["helene"], "helene")  # canonical ID beats later alias collision!
+
+        big_roster = [{"id": f"char_{i:02d}", "canonical_name": f"Perso {i}", "aliases": [], "gender": "male", "role_summary": ""} for i in range(50)]
+        scene_blks = [{"block_id": "b_0000", "index": 0, "segment_kind": "dialogue", "speaker_id": "char_45", "text": "Bonjour.", "confidence_band": "red", "tags": {}}]
+        b_win = build_escalation_windows(scene_blks, target_bands=("red",))
+        pr_big = build_reconciliation_prompt(scene_blks, b_win[0], big_roster)
+        self.assertIn("char_45", pr_big)
+
+        # C-4: Phantom speaker, dialogue+narrator stays RED, duplicate block_id dedup, prosody_confidence=None
+        class _DupPhantomClient:
+            provider_name = "test"
+            model_name = "test-m"
+            def reconcile_batch(self, prompt, target_block_ids):
+                return ReconcileResponse(
+                    decisions=[
+                        ReconcileDecision("b_0000", "phantom_unlisted", "dialogue", "anger", "shout", 0.92, "Hallucinated"),
+                        ReconcileDecision("b_0000", "helene", "dialogue", "sad", "normal", 0.92, "Duplicate ignored"),
+                        ReconcileDecision("b_0001", "narrator", "dialogue", "neutral", "normal", 0.90, "Narrator on dialogue"),
+                    ],
+                    provider="test", model="test-m",
+                )
+
+        blks_c4 = [
+            {"block_id": "b_0000", "index": 0, "segment_kind": "dialogue", "speaker_id": "unknown", "text": "Halte !", "confidence_band": "red", "prosody_confidence": None, "tags": {}},
+            {"block_id": "b_0001", "index": 1, "segment_kind": "dialogue", "speaker_id": "unknown", "text": "Qui va là ?", "confidence_band": "red", "prosody_confidence": 0.9, "tags": {}},
+        ]
+        rep_c4 = reconcile_studio_blocks(blks_c4, merged_chars, _DupPhantomClient(), target_bands=("red",))
+        self.assertEqual(rep_c4["reconciled_blocks"], 2)  # duplicate NOT double-counted!
+        self.assertEqual(blks_c4[0]["speaker_id"], "unknown")  # phantom rejected!
+        self.assertEqual(blks_c4[0]["confidence_band"], "red")
+        self.assertEqual(blks_c4[1]["confidence_band"], "red")  # narrator on dialogue NEVER promoted to green!
+
+        # C-7: Non-green DAG score without escalation_reasons emits [Personnage] reason & llm_reconciled keeps 0.60
+        nd_low = ProsodyNodeInput(node_id=1, fr_text="Oui.", segment_kind="dialogue", speaker_id="captain", attribution_source="pronoun_subject", attribution_confidence=0.40)
+        _, fl_low = extract_text_cues(nd_low)
+        c_l, b_l, r_l = compute_attribution_confidence(nd_low, fl_low)
+        self.assertEqual(b_l, "red")
+        self.assertTrue(any("[Personnage]" in x for x in r_l))
+        nd_llm = ProsodyNodeInput(node_id=2, fr_text="Peut-être.", segment_kind="dialogue", speaker_id="captain", attribution_source="llm_reconciled", attribution_confidence=0.60)
+        c_llm, b_llm, _ = compute_attribution_confidence(nd_llm, fl_low)
+        self.assertEqual(b_llm, "orange")
+        self.assertAlmostEqual(c_llm, 0.60, places=2)
+
+        # C-9: resolve_default_reconcile_client reads OPENAI_API_KEY from .env.local
+        with tempfile.TemporaryDirectory() as td:
+            env_f = Path(td) / ".env.local"
+            env_f.write_text("LISEOR_LLM_BASE_URL=http://127.0.0.1:11434/v1\nOPENAI_API_KEY=LOCAL_KEY_123\n", encoding="utf-8")
+            with patch.dict("os.environ", {}, clear=True):
+                c_loc = resolve_default_reconcile_client(env_file=env_f)
+                self.assertEqual(c_loc.api_key, "LOCAL_KEY_123")
+
+        # C-2 + C-3 + C-5: Unchanged speaker Play save stays RED, kind->dialogue downgrades, Glokta on kind switch,
+        # free_indirect import, AND concurrent mid-call edit not clobbered by reconcile_low_confidence!
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            dag_p = td_p / "dag.json"
+            dag_p.write_text(json.dumps({
+                "characters": [{"id": "Hélène", "canonical_name": "Hélène", "aliases": []}],
+                "nodes": [
+                    {"node_id": 0, "fr_text": "Elle se demanda si tout était fini.", "segment_kind": "free_indirect", "speaker_id": "narrator"},
+                    {"node_id": 1, "fr_text": "Ne bouge pas !", "segment_kind": "dialogue", "speaker_id": "narrator", "attribution_confidence": 0.30},
+                    {"node_id": 2, "fr_text": "Le vent soufflait.", "segment_kind": "narration", "speaker_id": "narrator"},
+                ],
+            }), encoding="utf-8")
+            proj_p = td_p / "proj.json"
+            build_studio_project_from_chapter_dag(dag_p, out_json_path=proj_p)
+
+            started = threading.Event()
+            release = threading.Event()
+
+            class _SlowClient:
+                provider_name = "slow"
+                model_name = "slow-v1"
+                def reconcile_batch(self, prompt, target_block_ids):
+                    started.set()
+                    release.wait(timeout=5.0)
+                    return ReconcileResponse(
+                        decisions=[ReconcileDecision(bid, "helene", "dialogue", "anger", "shout", 0.90, "LLM fix") for bid in target_block_ids],
+                        provider="slow", model="slow-v1",
+                    )
+
+            store = StudioProjectStore(proj_p, td_p / "cache", MockStudioBackend(), reconcile_client=_SlowClient())
+            snap = store.get_snapshot()
+            # C-5: free_indirect normalized to narration + suspected_free_indirect RED
+            self.assertEqual(snap["blocks"][0]["segment_kind"], "narration")
+            self.assertEqual(snap["blocks"][0]["attribution_band"], "red")
+
+            # C-2: Unchanged speaker_id="narrator" on RED dialogue MUST stay RED!
+            u1 = store.update_block("b_0001", {"speaker_id": "narrator", "tags": {"pause_after_ms": 400}})
+            self.assertEqual(u1["attribution_band"], "red")
+            self.assertEqual(u1["confidence_band"], "red")
+
+            # C-2: Switching narration -> dialogue with narrator downgrades to RED; internal_monologue enforces Glokta Rule
+            u2 = store.update_block("b_0002", {"segment_kind": "dialogue"})
+            self.assertEqual(u2["attribution_band"], "red")
+            u3 = store.update_block("b_0002", {"segment_kind": "internal_monologue", "speaker_id": "Hélène", "tags": {"vocal_mode": "shout", "f0_shift_st": 2.5}})
+            self.assertEqual(u3["speaker_id"], "helene")
+            self.assertEqual(u3["tags"]["vocal_mode"], "normal")
+            self.assertEqual(u3["tags"]["f0_shift_st"], 0.0)
+
+            # C-3: Mid-call concurrent edit on b_0001 must NOT be clobbered when slow LLM call finishes!
+            res_box = {}
+            def _run_rec():
+                res_box["out"] = store.reconcile_low_confidence(target_bands=("red",))
+            th_r = threading.Thread(target=_run_rec)
+            th_r.start()
+            self.assertTrue(started.wait(timeout=3.0))
+            store.update_block("b_0001", {"text": "Texte édité pendant l'appel LLM !", "tags": {"pause_after_ms": 777}})
+            release.set()
+            th_r.join(timeout=5.0)
+            after_snap = store.get_snapshot()
+            b1_after = after_snap["blocks"][1]
+            self.assertEqual(b1_after["text"], "Texte édité pendant l'appel LLM !")
+            self.assertEqual(b1_after["tags"]["pause_after_ms"], 777)
+            self.assertGreaterEqual(res_box["out"]["skipped_concurrent_edits"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
