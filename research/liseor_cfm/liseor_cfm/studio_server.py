@@ -200,6 +200,23 @@ def load_vocal_mode_support(checkpoint_path: Optional[Path]) -> Optional[Dict[st
         return None
 
 
+def load_speaker_base_pace(checkpoint_path: Optional[Path]) -> float:
+    """Read the narrator's observed training baseline pace (`idiolect.pace.mean`) from `g2_diagnostic.json`."""
+    if checkpoint_path is None:
+        return 1.0
+    diag_p = Path(checkpoint_path).parent / "g2_diagnostic.json"
+    if not diag_p.is_file():
+        return 1.0
+    try:
+        raw = json.loads(diag_p.read_text(encoding="utf-8"))
+        mean_pace = float(((raw.get("metrics") or {}).get("idiolect") or {}).get("pace", {}).get("mean", 1.0))
+        if np.isfinite(mean_pace) and 0.70 <= mean_pace <= 1.25:
+            return round(mean_pace, 4)
+    except Exception:
+        pass
+    return 1.0
+
+
 def compile_studio_block_to_plan(
     block: Dict[str, Any],
     *,
@@ -207,6 +224,7 @@ def compile_studio_block_to_plan(
     cast: Dict[str, CharacterProfile],
     include_pause_after: bool = False,
     vocal_mode_support: Optional[Dict[str, Dict[str, float]]] = None,
+    speaker_base_pace: float = 1.0,
 ) -> UtterancePlan:
     """Compile one Studio UI block dict into a surgical two-track `UtterancePlan`.
 
@@ -248,7 +266,7 @@ def compile_studio_block_to_plan(
             eff_v = min(vmode_int, min(0.20, obs_max * 0.6))
             mode_vec[_MODE_IDX[vmode]] = eff_v
             if vmode == "whisper":
-                energy_z = float(np.clip(min(energy_z, -0.75 * vmode_int), -1.05, 1.40))
+                energy_z = float(np.clip(min(energy_z, -0.75 * vmode_int), -1.05, 1.10))
                 pace_scale = float(np.clip(min(pace_scale, 0.94), 0.72, 1.35))
                 br_sup = (vocal_mode_support or {}).get("breathy")
                 if br_sup is not None and br_sup.get("gt_03_frac", 1.0) < 0.01:
@@ -256,14 +274,14 @@ def compile_studio_block_to_plan(
                 else:
                     mode_vec[_MODE_IDX["breathy"]] = min(0.45, vmode_int * 0.45)
             elif vmode == "shout":
-                energy_z = float(np.clip(max(energy_z, 1.05 * vmode_int), -1.05, 1.40))
+                energy_z = float(np.clip(max(energy_z, 0.95 * vmode_int), -1.05, 1.10))
                 if kind != "internal_monologue":
                     f0_shift_st = float(np.clip(max(f0_shift_st, 1.5 * vmode_int), -3.5, 3.5))
                     gr_sup = (vocal_mode_support or {}).get("gravel")
                     if gr_sup is not None and gr_sup.get("gt_03_frac", 0.0) >= 0.05:
                         mode_vec[_MODE_IDX["gravel"]] = min(0.45, 0.45 * vmode_int)
             elif vmode == "breathy":
-                energy_z = float(np.clip(min(energy_z, -0.55 * vmode_int), -1.05, 1.40))
+                energy_z = float(np.clip(min(energy_z, -0.55 * vmode_int), -1.05, 1.10))
             mode_vec[_MODE_IDX["normal"]] = max(0.0, 1.0 - float(mode_vec[1:].max()))
         else:
             eff_v = min(vmode_int, 0.85 if vmode == "shout" else 0.92)
@@ -317,11 +335,12 @@ def compile_studio_block_to_plan(
         emo_vec[_EMO_IDX["neutral"]] = max(0.0, 1.0 - emo_int)
         emo_vec /= max(float(emo_vec.sum()), 1e-6)
 
+    eff_pace = float(np.clip(pace_scale * float(speaker_base_pace), 0.65, 1.45))
     for st in plan.steps:
         st.emotion = emo_vec.copy()
         st.vocal_mode = mode_vec.copy()
         idio = st.idiolect.copy()
-        idio[0] = pace_scale
+        idio[0] = eff_pace
         idio[1] = f0_shift_st
         st.idiolect = idio
 
@@ -419,8 +438,12 @@ class LiseorCFMStudioBackend:
         except OSError:
             ck_fp = str(self.checkpoint_path)
         self._vocal_mode_support = load_vocal_mode_support(self.checkpoint_path)
+        self._speaker_base_pace = load_speaker_base_pace(self.checkpoint_path)
         sup_fp = json.dumps(self._vocal_mode_support or {}, sort_keys=True)
-        tag_raw = f"{ck_fp}|spk={speaker_key}|nfe={nfe}|cfg={cfg_scale}|t={temperature}|sw={sway_coef}|sol={solver}|sup={sup_fp}"
+        tag_raw = (
+            f"{ck_fp}|spk={speaker_key}|nfe={nfe}|cfg={cfg_scale}|t={temperature}|sw={sway_coef}|"
+            f"sol={solver}|bp={self._speaker_base_pace:.4f}|natp=1|sup={sup_fp}"
+        )
         self.backend_name = f"liseor_cfm_v2_{self.checkpoint_path.stem}_{hashlib.sha256(tag_raw.encode('utf-8')).hexdigest()[:8]}"
         self.device_name = device
         self._lock = threading.Lock()
@@ -490,6 +513,7 @@ class LiseorCFMStudioBackend:
             g2p=FrenchG2P(backend="auto"),
             audio_cfg=cfg.audio,
             emit_punct_tokens=(cfg.vocab_size >= 59),
+            natural_punct_pauses=True,
         )
         self.sample_rate = cfg.audio.sample_rate
         self._loaded = True
@@ -506,6 +530,7 @@ class LiseorCFMStudioBackend:
                 compiler=self._compiler,
                 cast=self._cast,
                 vocal_mode_support=self._vocal_mode_support,
+                speaker_base_pace=self._speaker_base_pace,
             )
             arrs = plan.to_model_inputs(speaker_bank=self._emb_bank, speaker_emb_dim=self._cfg.cond.speaker_emb_dim)
             inputs = {k: torch.from_numpy(v) for k, v in arrs.items()}

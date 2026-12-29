@@ -840,6 +840,48 @@ class TestProsodyTranslatorAndStudioCPU(unittest.TestCase):
             p_live = compile_studio_block_to_plan(wh_blk, compiler=backend.compiler, cast=backend.cast, vocal_mode_support=live_sup)
             self.assertAlmostEqual(float(p_live.steps[1].vocal_mode[m_idx["whisper"]]), 0.85, places=4)
 
+    def test_natural_punct_pauses_and_speaker_base_pace_calibration(self) -> None:
+        from liseor_cfm.config import AudioConfig
+        from liseor_cfm.dag_compiler import CharacterProfile, DagToScoreCompiler
+        from liseor_cfm.phonemes import FrenchG2P, PhonemeVocab
+        from liseor_cfm.studio_server import compile_studio_block_to_plan, load_speaker_base_pace
+
+        comp = DagToScoreCompiler(
+            vocab=PhonemeVocab(),
+            g2p=FrenchG2P(backend="rules"),
+            audio_cfg=AudioConfig.audiovae_48k(),
+            emit_punct_tokens=True,
+            natural_punct_pauses=True,
+        )
+        cast = {"narrator": CharacterProfile("narrator", archetype="narrator_deep_gravel")}
+        with tempfile.TemporaryDirectory() as td:
+            ckpt_p = Path(td) / "ckpt_best_ema.pt"
+            ckpt_p.write_bytes(b"fake")
+            (Path(td) / "g2_diagnostic.json").write_text(
+                json.dumps({"metrics": {"idiolect": {"pace": {"mean": 0.9382}}}}),
+                encoding="utf-8",
+            )
+            bp = load_speaker_base_pace(ckpt_p)
+            self.assertAlmostEqual(bp, 0.9382, places=4)
+
+            blk = {
+                "block_id": "b_nat",
+                "index": 0,
+                "text": "Première phrase. Deuxième phrase, calme !",
+                "segment_kind": "narration",
+                "tags": {"pace_scale": 1.0, "pause_before_ms": 600},
+            }
+            plan = compile_studio_block_to_plan(blk, compiler=comp, cast=cast, speaker_base_pace=bp)
+            # Mid-sentence punctuation <sil> must be free (None -> DurationPredictor owns rhythm!)
+            mid_sils = [st for st in plan.steps[2:-1] if st.symbol == "<sil>"]
+            self.assertGreaterEqual(len(mid_sils), 2)
+            self.assertTrue(all(st.duration_override_frames is None for st in mid_sils))
+            # Explicit pause_before_ms=600 stays exact (60 subframes = 600 ms)
+            self.assertEqual(plan.steps[0].symbol, "<sil>")
+            self.assertEqual(plan.steps[0].duration_override_frames, 60)
+            # Narrator base pace scaled cleanly onto idiolect[0]
+            self.assertAlmostEqual(float(plan.steps[2].idiolect[0]), 0.9382, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

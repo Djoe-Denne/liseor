@@ -321,12 +321,14 @@ class DagToScoreCompiler:
         director: Optional[LexicalDirector] = None,
         audio_cfg: Optional[AudioConfig] = None,
         emit_punct_tokens: bool = True,
+        natural_punct_pauses: bool = False,
     ) -> None:
         self.vocab = vocab or PhonemeVocab()
         self.g2p = g2p or FrenchG2P()
         self.director = director or LexicalDirector()
         self.audio_cfg = audio_cfg or AudioConfig()
         self.emit_punct_tokens = emit_punct_tokens
+        self.natural_punct_pauses = natural_punct_pauses
 
     def compile_nodes(
         self,
@@ -413,7 +415,7 @@ class DagToScoreCompiler:
             return max(min_u, int(round(ms / dur_unit_ms)))
 
         def _append_sil(
-            dur_ms: float,
+            dur_ms: Optional[float],
             *,
             speaker_id: str,
             archetype_id: int,
@@ -423,10 +425,17 @@ class DagToScoreCompiler:
             emotion: np.ndarray,
             vocal_mode: np.ndarray,
         ) -> None:
-            """Append `<sil>` while coalescing adjacent `<sil>` tokens (M-3 fix)."""
-            u = _ms_to_units(dur_ms, min_u=1)
-            if steps and steps[-1].symbol == "<sil>" and steps[-1].duration_override_frames is not None:
-                steps[-1].duration_override_frames = max(steps[-1].duration_override_frames, u)
+            """Append `<sil>` while coalescing adjacent `<sil>` tokens (M-3 fix).
+
+            When `dur_ms is None`, leaves `duration_override_frames=None` so the trained
+            `DurationPredictor` predicts the narrator's natural learned pause rhythm.
+            """
+            u = _ms_to_units(dur_ms, min_u=1) if dur_ms is not None else None
+            if steps and steps[-1].symbol == "<sil>":
+                if u is None:
+                    return
+                prev_u = steps[-1].duration_override_frames
+                steps[-1].duration_override_frames = u if prev_u is None else max(prev_u, u)
                 return
             steps.append(
                 PhonemeStep(
@@ -685,8 +694,13 @@ class DagToScoreCompiler:
                         )
                         pause_ms = 65.0 if urgent_clause else 170.0
                     if pause_ms > 0.0:
+                        use_free_dur = self.natural_punct_pauses and not (
+                            is_clause and kind == "dialogue" and (
+                                float(mode[_MODE_IDX["shout"]]) >= 0.50 or float(idiolect[0]) >= 1.10
+                            )
+                        )
                         _append_sil(
-                            max(dur_unit_ms, pause_ms - (punct_dur * dur_unit_ms if p_tok else 0.0)),
+                            None if use_free_dur else max(dur_unit_ms, pause_ms - (punct_dur * dur_unit_ms if p_tok else 0.0)),
                             speaker_id=effective_speaker,
                             archetype_id=archetype_id,
                             segment_kind_id=seg_kind_id,
