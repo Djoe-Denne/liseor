@@ -35,7 +35,7 @@ from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple
 import numpy as np
 import soundfile as sf
 
-from .config import AudioConfig, EMOTION_AXES, ModelConfig, SEGMENT_KINDS, VOCAL_MODE_AXES
+from .config import ARCHETYPE_NAMES, AudioConfig, EMOTION_AXES, ModelConfig, SEGMENT_KINDS, VOCAL_MODE_AXES
 from .dag_compiler import CharacterProfile, DagToScoreCompiler, DirectorPatch, UtterancePlan
 from .phonemes import FrenchG2P, PhonemeVocab
 
@@ -43,6 +43,7 @@ _SAFE_WAV_RE = re.compile(r"^[A-Za-z0-9._-]+\.wav$")
 _EMO_IDX = {name: i for i, name in enumerate(EMOTION_AXES)}
 _MODE_IDX = {name: i for i, name in enumerate(VOCAL_MODE_AXES)}
 _VALID_SEG_KINDS = frozenset(s.lower() for s in SEGMENT_KINDS)
+_VALID_PERSONAS = frozenset(ARCHETYPE_NAMES)
 _MAX_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB
 
 
@@ -75,8 +76,12 @@ def sanitize_studio_tags(raw_tags: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     vmode = str(t.get("vocal_mode", "normal")).strip().lower()
     if vmode not in _MODE_IDX:
         vmode = "normal"
+    persona = str(t.get("persona", "") or "").strip().lower()
+    if persona not in _VALID_PERSONAS:
+        persona = ""
     sw = str(t.get("stretch_word", "") or "").strip()[:64]
     return {
+        "persona": persona,
         "emotion": emo,
         "emotion_intensity": round(_coerce_finite_float(t.get("emotion_intensity", 0.35), 0.35, 0.0, 1.0), 3),
         "vocal_mode": vmode,
@@ -300,11 +305,22 @@ def compile_studio_block_to_plan(
         if hit is not None:
             stretches.append((hit[0], hit[1], tags["stretch_factor"]))
 
+    # Narrator Lock & Glokta Rule: only spoken dialogue may switch to a character persona;
+    # narration, attribution, and internal monologue stay strictly locked to the narrator voice.
+    persona = tags["persona"]
+    active_spk = "narrator"
+    eff_cast = cast
+    if kind == "dialogue" and persona:
+        active_spk = persona
+        if persona not in cast:
+            eff_cast = dict(cast)
+            eff_cast[persona] = CharacterProfile(persona, archetype=persona)
+
     node_dict: Dict[str, Any] = {
         "node_id": int(block.get("index", 0)),
         "fr_text": text,
         "segment_kind": kind,
-        "speaker_id": "narrator",
+        "speaker_id": active_spk,
         "directive": {"emotion": emotion},
     }
     if pause_before_ms > 0:
@@ -323,7 +339,7 @@ def compile_studio_block_to_plan(
     )
     plan = compiler.compile_nodes(
         [node_dict],
-        cast=cast,
+        cast=eff_cast,
         perspective="close_third",
         patches=[patch],
         window_id=str(block.get("block_id", "blk")),
@@ -368,6 +384,88 @@ class SynthesizerBackend(Protocol):
     def render_block(self, block: Dict[str, Any]) -> RenderResult: ...
 
 
+def _load_persona_bank_catalog(
+    speaker_bank_path: Optional[Path],
+    *,
+    speaker_key: Optional[str] = None,
+) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, np.ndarray]], Dict[str, CharacterProfile]]:
+    """Load narrator + optional multi-persona embeddings & archetypes from speaker/persona banks."""
+    default_arch = "narrator_deep_gravel"
+    merged_raw: Dict[str, Dict[str, Any]] = {}
+    if speaker_bank_path and speaker_bank_path.is_file():
+        sb = json.loads(speaker_bank_path.read_text(encoding="utf-8"))
+        if isinstance(sb, dict):
+            for k, v in sb.items():
+                if isinstance(v, dict):
+                    merged_raw[str(k)] = v
+        # Sibling persona_bank.json carries dedicated semi-supervised character personas when present
+        pb_path = speaker_bank_path.parent / "persona_bank.json"
+        if pb_path.is_file():
+            pb = json.loads(pb_path.read_text(encoding="utf-8"))
+            if isinstance(pb, dict):
+                for k, v in pb.items():
+                    if isinstance(v, dict):
+                        merged_raw[str(k)] = v
+
+    if not merged_raw:
+        return [], None, {"narrator": CharacterProfile("narrator", archetype=default_arch)}
+
+    fr_pool = {
+        k: v
+        for k, v in merged_raw.items()
+        if str(v.get("lang", "fr")).lower().startswith("fr") and not k.startswith("ears_")
+    }
+    pool = fr_pool if fr_pool else merged_raw
+
+    # Pick narrator default: explicit speaker_key > narrator_neutral persona > first French voice
+    narr_key: Optional[str] = None
+    if speaker_key and speaker_key in pool:
+        narr_key = speaker_key
+    else:
+        for k, v in pool.items():
+            if str(v.get("archetype", "")).strip().lower() == "narrator_neutral":
+                narr_key = k
+                break
+        if narr_key is None:
+            narr_key = next(iter(pool.keys()))
+
+    narr_entry = pool[narr_key]
+    narr_arch = str(narr_entry.get("archetype", default_arch)).strip().lower()
+    if narr_arch not in _VALID_PERSONAS:
+        narr_arch = default_arch
+
+    emb_bank: Dict[str, np.ndarray] = {}
+    cast: Dict[str, CharacterProfile] = {"narrator": CharacterProfile("narrator", archetype=narr_arch)}
+    if "embedding" in narr_entry:
+        emb_bank["narrator"] = np.asarray(narr_entry["embedding"], dtype=np.float32)
+
+    personas_by_arch: Dict[str, Dict[str, Any]] = {}
+    for k, v in pool.items():
+        arch = str(v.get("archetype", "")).strip().lower()
+        if arch not in _VALID_PERSONAS:
+            continue
+        if "embedding" in v:
+            emb_bank[arch] = np.asarray(v["embedding"], dtype=np.float32)
+        cast[arch] = CharacterProfile(arch, archetype=arch)
+        # Prefer explicit persona_bank entries (have train_spans) over legacy single-voice alias
+        prev = personas_by_arch.get(arch)
+        if prev is None or ("train_spans" in v and "train_spans" not in prev):
+            personas_by_arch[arch] = {
+                "archetype": arch,
+                "archetype_id": int(v.get("archetype_id", 0)),
+                "key": k,
+                "f0_rel_median_st": v.get("f0_rel_median_st"),
+                "roughness_mean": v.get("roughness_mean"),
+                "train_hours": v.get("train_hours"),
+            }
+
+    personas_meta = sorted(
+        personas_by_arch.values(),
+        key=lambda x: (0 if x["archetype"] == "narrator_neutral" else 1, int(x["archetype_id"]), str(x["archetype"])),
+    )
+    return personas_meta, (emb_bank or None), cast
+
+
 class MockStudioBackend:
     """Fast deterministic 48 kHz synthetic backend for offline CPU unit & API tests."""
 
@@ -382,7 +480,21 @@ class MockStudioBackend:
             audio_cfg=self.audio_cfg,
             emit_punct_tokens=True,
         )
-        self.cast = {"narrator": CharacterProfile("narrator", archetype="narrator_deep_gravel")}
+        default_personas = (
+            "narrator_neutral",
+            "male_veteran_gravel",
+            "male_elderly_raspy",
+            "female_contralto_smoky",
+            "male_young_tense",
+            "female_young_bright",
+        )
+        self.available_personas: List[Dict[str, Any]] = [
+            {"archetype": a, "archetype_id": ARCHETYPE_NAMES.index(a), "key": f"mock_{a}"}
+            for a in default_personas
+        ]
+        self.cast = {"narrator": CharacterProfile("narrator", archetype="narrator_neutral")}
+        for a in default_personas:
+            self.cast[a] = CharacterProfile(a, archetype=a)
 
     def render_block(self, block: Dict[str, Any]) -> RenderResult:
         plan = compile_studio_block_to_plan(block, compiler=self.compiler, cast=self.cast)
@@ -457,6 +569,9 @@ class LiseorCFMStudioBackend:
         self._compiler: Optional[DagToScoreCompiler] = None
         self._emb_bank: Optional[Dict[str, np.ndarray]] = None
         self._cast: Dict[str, CharacterProfile] = {}
+        self.available_personas, _, _ = _load_persona_bank_catalog(
+            self.speaker_bank_path, speaker_key=self.speaker_key
+        )
 
     def _ensure_loaded(self) -> None:
         if self._loaded:
@@ -487,30 +602,15 @@ class LiseorCFMStudioBackend:
         model.eval()
 
         vae = VoxCPM2AudioVAE(model_dir=self.audiovae_dir, device=dev_str)
-        arch = "narrator_deep_gravel"
-        emb_bank: Optional[Dict[str, np.ndarray]] = None
-        if self.speaker_bank_path and self.speaker_bank_path.is_file():
-            sb = json.loads(self.speaker_bank_path.read_text(encoding="utf-8"))
-            if isinstance(sb, dict) and sb:
-                # Filter to native French entries first so English `ears_*` voices are never picked by fallback
-                fr_sb = {
-                    k: v for k, v in sb.items()
-                    if isinstance(v, dict)
-                    and str(v.get("lang", "fr")).lower().startswith("fr")
-                    and not str(k).startswith("ears_")
-                }
-                pool = fr_sb if fr_sb else sb
-                key = self.speaker_key if (self.speaker_key and self.speaker_key in pool) else next(iter(pool.keys()))
-                entry = pool[key]
-                arch = str(entry.get("archetype", arch))
-                if "embedding" in entry:
-                    emb_bank = {"narrator": np.asarray(entry["embedding"], dtype=np.float32)}
-
+        personas_meta, emb_bank, cast = _load_persona_bank_catalog(
+            self.speaker_bank_path, speaker_key=self.speaker_key
+        )
+        self.available_personas = personas_meta
         self._cfg = cfg
         self._model = model
         self._vae = vae
         self._emb_bank = emb_bank
-        self._cast = {"narrator": CharacterProfile("narrator", archetype=arch)}
+        self._cast = cast
         self._compiler = DagToScoreCompiler(
             vocab=PhonemeVocab(),
             g2p=FrenchG2P(backend="auto"),
@@ -709,6 +809,7 @@ class StudioProjectStore:
                 "device": self.backend.device_name,
                 "sample_rate": self.backend.sample_rate,
                 "characters": list(self.project.get("characters") or []),
+                "available_personas": list(getattr(self.backend, "available_personas", [])),
                 "whisper_qc_summary": self.project.get("whisper_qc_summary"),
                 "summary": {"total": len(blocks), **counts},
                 "blocks": out_blocks,
@@ -719,6 +820,33 @@ class StudioProjectStore:
             summary = attach_whisper_qc_report_to_project(self.project, qc_report, g2p=g2p)
             self._save_locked()
             return summary
+
+    def assign_character_persona(self, speaker_id: str, persona: str) -> Dict[str, Any]:
+        """Assign one vocal persona to every spoken dialogue block of `speaker_id` (Narrator Lock preserved)."""
+        spk = str(speaker_id or "").strip().lower()
+        if not spk or spk in ("narrator", "unknown", "none"):
+            raise ValueError(f"Cannot assign character persona to non-character speaker_id: {speaker_id!r}")
+        p_norm = str(persona or "").strip().lower()
+        if p_norm and p_norm not in _VALID_PERSONAS:
+            raise ValueError(f"Invalid persona archetype: {persona!r}")
+        with self._lock:
+            updated_blocks = 0
+            for blk in self.project.get("blocks") or []:
+                if (
+                    str(blk.get("speaker_id") or "").strip().lower() == spk
+                    and str(blk.get("segment_kind") or "narration").strip().lower() == "dialogue"
+                ):
+                    t_clean = sanitize_studio_tags(blk.get("tags"))
+                    t_clean["persona"] = p_norm
+                    blk["tags"] = t_clean
+                    bid = str(blk.get("block_id"))
+                    self._block_revs[bid] = self._block_revs.get(bid, 0) + 1
+                    updated_blocks += 1
+            for ch in self.project.get("characters") or []:
+                if str(ch.get("id") or "").strip().lower() == spk:
+                    ch["persona"] = p_norm
+            self._save_locked()
+            return {"speaker_id": spk, "persona": p_norm, "updated_blocks": updated_blocks}
 
     def update_block(self, block_id: str, patch: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
@@ -1092,13 +1220,29 @@ STUDIO_HTML = r"""<!DOCTYPE html>
 const EMOTIONS = ["neutral","anger","fear","sad","tense","ironic","warm"];
 const MODES = ["normal","shout","whisper","gravel","tremor","breathy"];
 const KINDS = ["narration","dialogue","attribution","internal_monologue"];
-let state = { blocks: [], characters: [], filter: "all", query: "" };
+const PERSONA_LABELS = {
+  "": "Auto (Narrateur)",
+  "narrator_neutral": "Narrateur neutre",
+  "narrator_deep_gravel": "Narrateur grave",
+  "narrator_warm_literary": "Narrateur littéraire",
+  "male_veteran_gravel": "Vétéran grave / rocailleux",
+  "male_elderly_raspy": "Âgé râpeux / sec",
+  "female_contralto_smoky": "Femme contralto / posée",
+  "male_young_tense": "Homme jeune / tendu",
+  "female_young_bright": "Voix vive / aiguë",
+  "male_noble_arrogant": "Noble hautain",
+  "male_whisper_menacing": "Chuchoté menaçant",
+  "female_elderly_cracked": "Femme âgée / cassée",
+  "female_aristocrat_cold": "Aristocrate froide",
+};
+let state = { blocks: [], characters: [], personas: [], filter: "all", query: "" };
 
 async function loadProject() {
   const res = await fetch("/api/project");
   const data = await res.json();
   state.blocks = data.blocks || [];
   state.characters = data.characters || [];
+  state.personas = data.available_personas || [];
   document.getElementById("proj-title").textContent = `${data.title} (${data.backend} · ${data.device})`;
   const s = data.summary || {};
   document.getElementById("kpi-pills").innerHTML = `
@@ -1147,11 +1291,13 @@ function strToPron(s) {
 }
 
 function collectCardPayload(card) {
+  const pEl = card.querySelector(".f-persona");
   return {
     text: card.querySelector(".blk-text").value,
     segment_kind: card.querySelector(".f-kind").value,
     speaker_id: card.querySelector(".f-spk").value,
     tags: {
+      persona: pEl && !pEl.disabled ? pEl.value : "",
       emotion: card.querySelector(".f-emo").value,
       emotion_intensity: parseFloat(card.querySelector(".f-emo-int").value),
       vocal_mode: card.querySelector(".f-mode").value,
@@ -1209,6 +1355,23 @@ function renderBlocks() {
     const modeOpts = MODES.map(m => `<option value="${m}" ${t.vocal_mode === m ? "selected" : ""}>${m}</option>`).join("");
     const kindOpts = KINDS.map(k => `<option value="${k}" ${(b.segment_kind || "narration") === k ? "selected" : ""}>${k}</option>`).join("");
     const curSpk = String(b.speaker_id || "narrator").toLowerCase();
+    const curKind = String(b.segment_kind || "narration").toLowerCase();
+    const curPersona = String(t.persona || "").toLowerCase();
+    const personaPool = [""];
+    const pSeen = new Set([""]);
+    const rawPList = (state.personas && state.personas.length)
+      ? state.personas.map(p => String(p.archetype || "").toLowerCase())
+      : ["narrator_neutral","male_veteran_gravel","male_elderly_raspy","female_contralto_smoky","male_young_tense","female_young_bright"];
+    for (const a of [...rawPList, curPersona]) {
+      if (a && !pSeen.has(a)) { pSeen.add(a); personaPool.push(a); }
+    }
+    const isDialogue = curKind === "dialogue";
+    const personaOpts = isDialogue
+      ? personaPool.map(a => `<option value="${escHtml(a)}" ${a === curPersona ? "selected" : ""}>${escHtml(PERSONA_LABELS[a] || a)}</option>`).join("")
+      : `<option value="" selected>Narrateur verrouillé</option>`;
+    const applyCastBtn = (isDialogue && curSpk && curSpk !== "narrator" && curSpk !== "unknown")
+      ? `<button type="button" class="cast-persona-btn" title="Appliquer ce persona à toutes les répliques de ${escHtml(curSpk)}">Appliquer à ${escHtml(curSpk)}</button>`
+      : "";
     const spkSeen = new Set();
     const spkPool = [];
     for (const c of [{ id: "narrator", canonical_name: "Narrateur" }, { id: "unknown", canonical_name: "Inconnu (?)" }, ...(state.characters || []), { id: curSpk, canonical_name: curSpk }]) {
@@ -1268,6 +1431,7 @@ function renderBlocks() {
       ${enHtml}
       <textarea class="blk-text"></textarea>
       <div class="controls-grid">
+        <label class="ctrl">Persona vocale<select class="f-persona" ${isDialogue ? "" : "disabled"}>${personaOpts}</select></label>
         <label class="ctrl">Émotion<select class="f-emo">${emoOpts}</select></label>
         <label class="ctrl">Intensité émotion (<span class="v-emo">${emoInt.toFixed(2)}</span>)<input class="f-emo-int" type="range" min="0" max="1" step="0.05" value="${emoInt}" /></label>
         <label class="ctrl">Mode vocal<select class="f-mode">${modeOpts}</select></label>
@@ -1284,6 +1448,7 @@ function renderBlocks() {
       </div>
       <div class="actions">
         <button class="play-btn">▶ Play / Générer</button>
+        ${applyCastBtn}
         ${audioHtml}
         <span class="status-txt">${b.last_duration_s ? `${escHtml(b.last_duration_s)} s` : ""}</span>
       </div>
@@ -1318,18 +1483,46 @@ function renderBlocks() {
       });
     }
 
-    // Auto-save on edit (refresh KPI/badges if confidence band changed)
+    // Auto-save on edit (refresh UI when confidence band, segment kind, or speaker changed)
     for (const inp of card.querySelectorAll("input, select, textarea")) {
       inp.addEventListener("change", async () => {
         try {
           const prevBand = b.confidence_band;
           const prevAttr = b.attribution_band;
+          const prevKind = b.segment_kind;
+          const prevSpk = b.speaker_id;
           const upd = await saveBlock(b.block_id, collectCardPayload(card));
-          if (upd.confidence_band !== prevBand || upd.attribution_band !== prevAttr) {
+          if (
+            upd.confidence_band !== prevBand ||
+            upd.attribution_band !== prevAttr ||
+            upd.segment_kind !== prevKind ||
+            upd.speaker_id !== prevSpk
+          ) {
             await loadProject();
           }
         } catch (err) {
           card.querySelector(".status-txt").textContent = `Erreur sauvegarde : ${err.message}`;
+        }
+      });
+    }
+
+    // Apply persona across all dialogue blocks of this speaker
+    const castBtn = card.querySelector(".cast-persona-btn");
+    if (castBtn) {
+      castBtn.addEventListener("click", async () => {
+        const pVal = card.querySelector(".f-persona").value;
+        const spkVal = card.querySelector(".f-spk").value;
+        try {
+          const r = await fetch("/api/cast_persona", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ speaker_id: spkVal, persona: pVal }),
+          });
+          const d = await r.json();
+          if (!r.ok) throw new Error(d.error || "Erreur cast persona");
+          await loadProject();
+        } catch (err) {
+          card.querySelector(".status-txt").textContent = `Erreur persona : ${err.message}`;
         }
       });
     }
@@ -1542,6 +1735,14 @@ def make_studio_handler(store: StudioProjectStore):
                 if path == "/api/import_qc_report":
                     body = self._read_json_body()
                     res = store.import_qc_report(body)
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+                if path == "/api/cast_persona":
+                    body = self._read_json_body()
+                    res = store.assign_character_persona(
+                        str(body.get("speaker_id") or ""),
+                        str(body.get("persona") or ""),
+                    )
                     self._send_json(HTTPStatus.OK, res)
                     return
                 if path == "/api/reconcile_low_confidence":

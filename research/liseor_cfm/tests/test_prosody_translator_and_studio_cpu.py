@@ -1143,6 +1143,113 @@ class TestProsodyTranslatorAndStudioCPU(unittest.TestCase):
         self.assertEqual(len(wins), 1)
         self.assertEqual(wins[0].target_block_ids, ["b_1"])
 
+    def test_studio_multi_persona_lock_glokta_and_cast_endpoint_cpu(self) -> None:
+        from liseor_cfm.config import ARCHETYPE_NAMES
+        from liseor_cfm.studio_server import _load_persona_bank_catalog, compile_studio_block_to_plan
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            # 1. Verify _load_persona_bank_catalog loads speaker_bank + sibling persona_bank with narrator_neutral default
+            emb0 = np.zeros(192, dtype=np.float32); emb0[0] = 1.0
+            emb3 = np.zeros(192, dtype=np.float32); emb3[3] = 1.0
+            emb8 = np.zeros(192, dtype=np.float32); emb8[8] = 1.0
+            sb_p = td_p / "speaker_bank.json"
+            sb_p.write_text(
+                json.dumps({"reader_legacy": {"archetype": "narrator_deep_gravel", "archetype_id": 1, "lang": "fr", "embedding": emb0.tolist()}}),
+                encoding="utf-8",
+            )
+            (td_p / "persona_bank.json").write_text(
+                json.dumps({
+                    "reader_narr": {"archetype": "narrator_neutral", "archetype_id": 0, "lang": "fr", "train_spans": 500, "embedding": emb0.tolist()},
+                    "reader_vet": {"archetype": "male_veteran_gravel", "archetype_id": 3, "lang": "fr", "train_spans": 120, "embedding": emb3.tolist()},
+                    "reader_fem": {"archetype": "female_contralto_smoky", "archetype_id": 8, "lang": "fr", "train_spans": 80, "embedding": emb8.tolist()},
+                }),
+                encoding="utf-8",
+            )
+            meta, emb_bank, cast = _load_persona_bank_catalog(sb_p)
+            self.assertEqual(meta[0]["archetype"], "narrator_neutral")
+            self.assertIn("male_veteran_gravel", emb_bank)
+            self.assertIn("female_contralto_smoky", emb_bank)
+            self.assertEqual(cast["narrator"].archetype, "narrator_neutral")
+
+            # 2. Verify compile_studio_block_to_plan enforces Narrator Lock + Glokta Rule + dialogue persona routing
+            backend = MockStudioBackend()
+            dlg_blk = {
+                "block_id": "b_0001", "index": 1, "segment_kind": "dialogue", "speaker_id": "captain",
+                "text": "Tenez vos positions.", "tags": {"persona": "male_veteran_gravel", "emotion": "anger"},
+            }
+            nar_blk = {
+                "block_id": "b_0000", "index": 0, "segment_kind": "narration", "speaker_id": "narrator",
+                "text": "La pluie tombait.", "tags": {"persona": "male_veteran_gravel", "emotion": "neutral"},
+            }
+            mono_blk = {
+                "block_id": "b_0002", "index": 2, "segment_kind": "internal_monologue", "speaker_id": "captain",
+                "text": "Ils ne tiendront pas.", "tags": {"persona": "male_veteran_gravel", "vocal_mode": "shout"},
+            }
+            p_dlg = compile_studio_block_to_plan(dlg_blk, compiler=backend.compiler, cast=cast)
+            p_nar = compile_studio_block_to_plan(nar_blk, compiler=backend.compiler, cast=cast)
+            p_mono = compile_studio_block_to_plan(mono_blk, compiler=backend.compiler, cast=cast)
+            arr_dlg = p_dlg.to_model_inputs(speaker_bank=emb_bank)
+            arr_nar = p_nar.to_model_inputs(speaker_bank=emb_bank)
+            arr_mono = p_mono.to_model_inputs(speaker_bank=emb_bank)
+            self.assertTrue(np.all(arr_dlg["archetype_ids"] == ARCHETYPE_NAMES.index("male_veteran_gravel")))
+            self.assertAlmostEqual(float(arr_dlg["speaker_embs"][0, 3]), 1.0, places=4)
+            # Narration & internal_monologue MUST stay locked to narrator_neutral (arch=0, emb0)!
+            self.assertTrue(np.all(arr_nar["archetype_ids"] == 0))
+            self.assertAlmostEqual(float(arr_nar["speaker_embs"][0, 0]), 1.0, places=4)
+            self.assertTrue(np.all(arr_mono["archetype_ids"] == 0))
+
+            # 3. Verify POST /api/cast_persona updates ONLY dialogue blocks of that speaker & cache-busts
+            proj_p = td_p / "proj.json"
+            proj_p.write_text(
+                json.dumps({
+                    "title": "Persona Studio Test",
+                    "characters": [{"id": "captain", "canonical_name": "Le Capitaine", "aliases": []}],
+                    "blocks": [nar_blk, dlg_blk, mono_blk],
+                }),
+                encoding="utf-8",
+            )
+            server, _ = create_studio_server(proj_p, td_p / "cache", backend, host="127.0.0.1", port=0)
+            port = server.server_address[1]
+            th = threading.Thread(target=server.serve_forever, daemon=True)
+            th.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                with urllib.request.urlopen(f"{base}/api/project") as r:
+                    snap = json.loads(r.read().decode("utf-8"))
+                    self.assertGreaterEqual(len(snap["available_personas"]), 6)
+
+                req = urllib.request.Request(
+                    f"{base}/api/cast_persona",
+                    data=json.dumps({"speaker_id": "captain", "persona": "female_contralto_smoky"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req) as r:
+                    res = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(res["updated_blocks"], 1)  # dialogue only, NOT internal_monologue or narration!
+
+                with urllib.request.urlopen(f"{base}/api/project") as r:
+                    snap2 = json.loads(r.read().decode("utf-8"))
+                    by_id = {b["block_id"]: b for b in snap2["blocks"]}
+                    self.assertEqual(by_id["b_0001"]["tags"]["persona"], "female_contralto_smoky")
+                    self.assertEqual(by_id["b_0002"]["tags"]["persona"], "male_veteran_gravel")
+                    self.assertEqual(snap2["characters"][0]["persona"], "female_contralto_smoky")
+
+                # Reject assigning character persona to narrator
+                bad_req = urllib.request.Request(
+                    f"{base}/api/cast_persona",
+                    data=json.dumps({"speaker_id": "narrator", "persona": "male_veteran_gravel"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(bad_req)
+                self.assertEqual(ctx.exception.code, 400)
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
