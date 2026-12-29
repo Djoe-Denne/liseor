@@ -1348,7 +1348,13 @@ async function saveBlock(blockId, payload) {
     body: JSON.stringify(payload),
   });
   const updated = await res.json();
-  if (!res.ok) throw new Error(updated.error || `HTTP ${res.status}`);
+  if (!res.ok) {
+    if (res.status === 404) {
+      await loadProject();
+      throw new Error("Projet rechargé depuis le serveur — recliquez sur Play.");
+    }
+    throw new Error(updated.error || `HTTP ${res.status}`);
+  }
   const idx = state.blocks.findIndex(x => x.block_id === blockId);
   if (idx >= 0) state.blocks[idx] = updated;
   return updated;
@@ -1676,10 +1682,34 @@ def make_studio_handler(store: StudioProjectStore):
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Audio file not found"})
                 return
             data = wav_path.read_bytes()
+            total = len(data)
+            rng = self.headers.get("Range")
+            if rng and rng.startswith("bytes="):
+                spec = rng[6:].split(",")[0].strip()
+                if "-" in spec:
+                    s0_str, s1_str = spec.split("-", 1)
+                    try:
+                        start = int(s0_str) if s0_str else max(0, total - int(s1_str))
+                        end = int(s1_str) if (s0_str and s1_str) else (total - 1)
+                    except ValueError:
+                        start, end = 0, total - 1
+                    start = max(0, min(start, total - 1))
+                    end = max(start, min(end, total - 1))
+                    chunk = data[start : end + 1]
+                    self.send_response(HTTPStatus.PARTIAL_CONTENT)
+                    self.send_header("Content-Type", "audio/wav")
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                    return
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "audio/wav")
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(total))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(data)
 
@@ -1707,6 +1737,7 @@ def make_studio_handler(store: StudioProjectStore):
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(body)
                 return
