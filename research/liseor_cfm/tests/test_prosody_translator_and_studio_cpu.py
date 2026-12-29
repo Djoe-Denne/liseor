@@ -882,6 +882,22 @@ class TestProsodyTranslatorAndStudioCPU(unittest.TestCase):
             # Narrator base pace scaled cleanly onto idiolect[0]
             self.assertAlmostEqual(float(plan.steps[2].idiolect[0]), 0.9382, places=4)
 
+    def test_espeak_inline_language_switch_tags_stripped_and_mapped_to_french(self) -> None:
+        from liseor_cfm.phonemes import FrenchG2P, _normalize_espeak_ipa
+
+        # Raw espeak-ng French output on foreign-spelling nouns wraps words in (\u200de\u200dn)...(\u200df\u200dr)
+        self.assertEqual(_normalize_espeak_ipa("(\u200de\u200dn)bˈʁam(\u200df\u200dr)", language="fr"), ["b", "ʁ", "a", "m"])
+        self.assertEqual(_normalize_espeak_ipa("(\u200de\u200dn)kˈɑːl(\u200df\u200dr)", language="fr"), ["k", "a", "l"])
+        self.assertEqual(_normalize_espeak_ipa("(en)dˈʌni(fr)", language="fr"), ["d", "œ", "n", "i"])
+        self.assertEqual(_normalize_espeak_ipa("(en)kˈɪmi(fr)", language="fr"), ["k", "i", "m", "i"])
+        # French nasal ɑ̃ MUST remain intact (not turned into `a`)
+        self.assertEqual(_normalize_espeak_ipa("ɑ̃fɑ̃", language="fr"), ["ɑ̃", "f", "ɑ̃"])
+        # Live G2P sanity on generic foreign-spelling proper nouns (no `e n ... f ʁ` leak!)
+        g = FrenchG2P(backend="auto")
+        for w in ("Klara", "Bram", "Voss"):
+            phs = g.phonemize_words(w)[0].phonemes
+            self.assertFalse(phs[:2] == ("e", "n") and phs[-2:] == ("f", "ʁ"))
+
 
 if __name__ == "__main__":
     unittest.main()

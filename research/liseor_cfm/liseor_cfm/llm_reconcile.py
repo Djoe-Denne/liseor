@@ -394,7 +394,7 @@ class GeminiReconcileClient:
     def __init__(
         self,
         api_key: Optional[str] = None,
-        model: str = "gemini-2.5-flash",
+        model: str = "gemini-3.5-flash-lite",
         env_file: Optional[Path] = None,
         timeout_s: int = 90,
     ) -> None:
@@ -595,7 +595,7 @@ def resolve_default_reconcile_client(env_file: Optional[Path] = None) -> LLMReco
         return OpenAICompatReconcileClient(base_url=local_url, model=local_model, api_key=local_key)
     gkey = _read_env_or_dotenv("GEMINI_API_KEY", env_file=env_file)
     if gkey:
-        gmodel = _read_env_or_dotenv("LISEOR_GEMINI_MODEL", env_file=env_file) or "gemini-2.5-flash"
+        gmodel = _read_env_or_dotenv("LISEOR_GEMINI_MODEL", env_file=env_file) or "gemini-3.5-flash-lite"
         return GeminiReconcileClient(api_key=gkey, model=gmodel)
     raise ValueError("No LLM reconciliation provider configured (set LISEOR_LLM_BASE_URL or GEMINI_API_KEY).")
 

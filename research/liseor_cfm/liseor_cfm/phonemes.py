@@ -290,6 +290,9 @@ _WORD_PUNCT_RE = re.compile(
 
 # Order-sensitive IPA tokenization helper for parsing espeak-ng output (FR + EN EARS).
 _IPA_COMBINING_RE = re.compile(r"(ɑ̃|ɛ̃|ɔ̃|œ̃|[aɑeɛioɔuyøœəjwɥpbtdkɡfvszʃʒmnɲŋlʁɹhrxɪʊʌæθð])")
+# Inline language-switch markers emitted by espeak-ng (e.g. `(en)bʁam(fr)`) that MUST be
+# stripped before IPA tokenization so `en` / `fr` are never pronounced as phonemes!
+_ESPEAK_LANG_TAG_RE = re.compile(r"\([a-z]{2,3}(?:-[a-z0-9]+)?\)", flags=re.IGNORECASE)
 
 
 def _fr_int_to_words(n: int) -> str:
@@ -336,15 +339,32 @@ def verbalize_french_numbers(text: str) -> str:
 def _normalize_espeak_ipa(ipa_str: str, language: str = "fr") -> List[str]:
     """Convert raw espeak-ng IPA string into canonical `PhonemeVocab` symbols.
 
-    For French (`language == 'fr'`), converts rhotics to `ʁ` and collapses split `y + i`
-    into authentic labiopalatal glide `ɥ + i`. For English (`EARS`, `language == 'en'`),
+    Strips espeak-ng inline language-switch markers like `(en)` / `(fr)` before
+    tokenization so foreign proper nouns never leak literal `e n ... f ʁ` phonemes.
+    For French (`language == 'fr'`), converts rhotics to `ʁ`, projects foreign-switch
+    vowels (`ɪ/ʊ/ʌ/æ/ɑ/θ/ð`) cleanly onto native French phonology, and collapses split
+    `y + i` into authentic labiopalatal glide `ɥ + i`. For English (`EARS`, `language == 'en'`),
     preserves `ɹ` distinct from French `ʁ` so English acoustics never bleed into French phones.
     """
     cleaned = unicodedata.normalize("NFC", ipa_str)
+    cleaned = re.sub(r"[\u200b\u200c\u200d\ufeff]", "", cleaned)
+    cleaned = _ESPEAK_LANG_TAG_RE.sub("", cleaned)
     cleaned = cleaned.replace("g", "ɡ").replace("ː", "").replace("ˈ", "").replace("ˌ", "")
     if language.startswith("fr"):
         cleaned = cleaned.replace("r", "ʁ").replace("ɹ", "ʁ")
         cleaned = cleaned.replace("ã", "ɑ̃").replace("ẽ", "ɛ̃").replace("õ", "ɔ̃")
+        # Project non-French vowels/fricatives emitted by espeak foreign-word switching onto FR inventory
+        cleaned = re.sub(r"ɑ(?!\u0303)", "a", cleaned)
+        for src_p, dst_p in (
+            ("ɪ", "i"),
+            ("ʊ", "u"),
+            ("ʌ", "œ"),
+            ("æ", "a"),
+            ("θ", "s"),
+            ("ð", "z"),
+            ("x", "k"),
+        ):
+            cleaned = cleaned.replace(src_p, dst_p)
     else:
         cleaned = cleaned.replace("ɚ", "əɹ").replace("ɝ", "əɹ").replace("ɾ", "d").replace("r", "ɹ")
     phones = _IPA_COMBINING_RE.findall(cleaned)
