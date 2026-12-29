@@ -470,6 +470,7 @@ class LiseorCFMDataset(Dataset):
 
         self.entries: List[Dict[str, Any]] = []
         self.by_speaker: Dict[str, List[int]] = {}
+        self.by_speaker_archetype: Dict[tuple, List[int]] = {}
         with self.manifest_path.open("r", encoding="utf-8-sig") as f:
             for line in f:
                 line = line.strip()
@@ -480,7 +481,24 @@ class LiseorCFMDataset(Dataset):
                     idx = len(self.entries)
                     self.entries.append(item)
                     spk = str(item.get("speaker_id", "narrator"))
+                    arch_i = int(item.get("archetype_id", 0))
                     self.by_speaker.setdefault(spk, []).append(idx)
+                    self.by_speaker_archetype.setdefault((spk, arch_i), []).append(idx)
+
+        # Optional per-persona embedding bank beside manifest (`persona_bank.json`)
+        # enables per-token persona speaker_emb lookup when a single window spans multiple personas.
+        self.persona_embs_by_arch: Dict[int, np.ndarray] = {}
+        pbank_path = self.manifest_path.parent / "persona_bank.json"
+        if pbank_path.is_file():
+            try:
+                pbank = json.loads(pbank_path.read_text(encoding="utf-8"))
+                for entry_p in (pbank.values() if isinstance(pbank, dict) else []):
+                    if isinstance(entry_p, dict) and "archetype_id" in entry_p and "embedding" in entry_p:
+                        emb_p = np.asarray(entry_p["embedding"], dtype=np.float32)
+                        if emb_p.shape == (self.cond_cfg.speaker_emb_dim,):
+                            self.persona_embs_by_arch[int(entry_p["archetype_id"])] = emb_p
+            except Exception:
+                self.persona_embs_by_arch = {}
 
         self._ram_cache: Optional[List[Dict[str, Any]]] = None
         if self.preload_ram and self.entries:
@@ -493,6 +511,11 @@ class LiseorCFMDataset(Dataset):
                         if "segment_kinds" in data
                         else np.zeros(L, dtype=np.int16)
                     )
+                    arch_arr = (
+                        data["archetype_ids"].astype(np.int16)
+                        if "archetype_ids" in data
+                        else np.full(L, int(data["archetype_id"]), dtype=np.int16)
+                    )
                     lang_i = int(data["lang_id"]) if "lang_id" in data else 0
                     cache.append(
                         {
@@ -504,6 +527,7 @@ class LiseorCFMDataset(Dataset):
                             "vocal_modes": data["vocal_modes"].astype(np.float16),
                             "idiolect": data["idiolect"].astype(np.float32),
                             "archetype_id": int(data["archetype_id"]),
+                            "archetype_ids": arch_arr,
                             "speaker_emb": data["speaker_emb"].astype(np.float32),
                             "segment_kinds": seg_k,
                             "lang_id": lang_i,
@@ -529,6 +553,11 @@ class LiseorCFMDataset(Dataset):
                 if "segment_kinds" in data
                 else np.zeros(L, dtype=np.int64)
             )
+            arch_arr = (
+                data["archetype_ids"].astype(np.int64)
+                if "archetype_ids" in data
+                else np.full(L, int(data["archetype_id"]), dtype=np.int64)
+            )
             lang_i = int(data["lang_id"]) if "lang_id" in data else 0
             return {
                 "mel": data["mel"].astype(np.float32),
@@ -539,6 +568,7 @@ class LiseorCFMDataset(Dataset):
                 "vocal_modes": data["vocal_modes"].astype(np.float32),
                 "idiolect": data["idiolect"].astype(np.float32),
                 "archetype_id": int(data["archetype_id"]),
+                "archetype_ids": arch_arr,
                 "speaker_emb": data["speaker_emb"].astype(np.float32),
                 "segment_kinds": seg_k,
                 "lang_id": lang_i,
@@ -559,20 +589,42 @@ class LiseorCFMDataset(Dataset):
         vocal_modes = data["vocal_modes"].astype(np.float32)
         idiolect = data["idiolect"].astype(np.float32)
         archetype_id = int(data["archetype_id"])
+        archetype_ids = data["archetype_ids"].astype(np.int64)
         speaker_emb = data["speaker_emb"].astype(np.float32)
         segment_kinds = data["segment_kinds"].astype(np.int64)
         lang_id = int(data["lang_id"])
 
-        # Cross-segment speaker sampling prevents leaking target-clip emotion via speaker_emb.
+        # Cross-segment speaker sampling stays strictly within the SAME (speaker_id, archetype_id)
+        # persona pool so deep gruff character segments never receive bright/narrator embeddings!
         spk_key = str(entry.get("speaker_id", "narrator"))
-        same_spk_indices = self.by_speaker.get(spk_key, [])
-        if self.is_train and len(same_spk_indices) > 1:
-            other_idx = same_spk_indices[np.random.randint(0, len(same_spk_indices))]
+        same_persona_indices = self.by_speaker_archetype.get((spk_key, archetype_id), [])
+        pool_indices = same_persona_indices if len(same_persona_indices) > 1 else self.by_speaker.get(spk_key, [])
+        if self.is_train and len(pool_indices) > 1:
+            other_idx = pool_indices[np.random.randint(0, len(pool_indices))]
             if other_idx != idx:
                 speaker_emb = self._load_item(other_idx)["speaker_emb"].astype(np.float32)
 
-        # Exact latent-boundary-aligned short-window random crop augmentation (`~2-8 s`)
+        # Build per-token speaker_embs [L, D]: when a window contains multiple personas AND a
+        # `persona_bank.json` exists, map each token's persona archetype to a same-persona embedding!
         L = len(token_ids)
+        unique_archs = np.unique(archetype_ids)
+        if len(unique_archs) > 1 and self.persona_embs_by_arch:
+            speaker_embs_seq = np.broadcast_to(speaker_emb[None, :], (L, self.cond_cfg.speaker_emb_dim)).copy()
+            for ua in unique_archs:
+                ua_i = int(ua)
+                pool_ua = self.by_speaker_archetype.get((spk_key, ua_i), [])
+                if self.is_train and len(pool_ua) > 1:
+                    pick = pool_ua[np.random.randint(0, len(pool_ua))]
+                    emb_ua = self._load_item(pick)["speaker_emb"].astype(np.float32)
+                elif ua_i in self.persona_embs_by_arch:
+                    emb_ua = self.persona_embs_by_arch[ua_i]
+                else:
+                    continue
+                speaker_embs_seq[archetype_ids == ua_i] = emb_ua
+        else:
+            speaker_embs_seq = np.broadcast_to(speaker_emb[None, :], (L, self.cond_cfg.speaker_emb_dim)).copy()
+
+        # Exact latent-boundary-aligned short-window random crop augmentation (`~2-8 s`)
         if self.is_train and self.short_crop_prob > 0.0 and L > 42 and np.random.rand() < self.short_crop_prob:
             ends = np.cumsum(durations, dtype=np.int64)
             fold = self.subframe_fold
@@ -597,6 +649,8 @@ class LiseorCFMDataset(Dataset):
                         emotions = emotions[s_idx:e_idx].copy()
                         vocal_modes = vocal_modes[s_idx:e_idx].copy()
                         segment_kinds = segment_kinds[s_idx:e_idx].copy()
+                        archetype_ids = archetype_ids[s_idx:e_idx].copy()
+                        speaker_embs_seq = speaker_embs_seq[s_idx:e_idx].copy()
                         L = len(token_ids)
             else:
                 crop_L = int(np.random.randint(16, min(72, L - 1)))
@@ -612,6 +666,8 @@ class LiseorCFMDataset(Dataset):
                     emotions = emotions[s_idx:e_idx].copy()
                     vocal_modes = vocal_modes[s_idx:e_idx].copy()
                     segment_kinds = segment_kinds[s_idx:e_idx].copy()
+                    archetype_ids = archetype_ids[s_idx:e_idx].copy()
+                    speaker_embs_seq = speaker_embs_seq[s_idx:e_idx].copy()
                     L = len(token_ids)
 
         # Emotion/vocal-mode dropout so the model stays natural when DAG omits optional tags.
@@ -631,11 +687,9 @@ class LiseorCFMDataset(Dataset):
             "emotions": torch.from_numpy(emotions),
             "vocal_modes": torch.from_numpy(vocal_modes),
             "idiolects": torch.from_numpy(np.broadcast_to(idiolect[None, :], (L, IDIOLECT_DIM)).copy()),
-            "speaker_embs": torch.from_numpy(
-                np.broadcast_to(speaker_emb[None, :], (L, self.cond_cfg.speaker_emb_dim)).copy()
-            ),
+            "speaker_embs": torch.from_numpy(speaker_embs_seq),
             "has_speaker_emb": torch.full((L,), has_spk, dtype=torch.float32),
-            "archetype_ids": torch.full((L,), archetype_id, dtype=torch.long),
+            "archetype_ids": torch.from_numpy(archetype_ids),
             "segment_kind_ids": torch.from_numpy(segment_kinds),
             "lang_ids": torch.full((L,), lang_id, dtype=torch.long),
         }

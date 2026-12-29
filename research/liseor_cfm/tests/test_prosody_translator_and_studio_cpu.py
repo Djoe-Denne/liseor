@@ -942,14 +942,28 @@ class TestProsodyTranslatorAndStudioCPU(unittest.TestCase):
         self.assertEqual(texts, ["Boum, boum, boum.", "Allez, recrue, ouvre."])
         self.assertEqual(dbg["blocks"][1]["speaker_id"], "alice")
 
-    def test_staccato_onomatopoeia_free_internode_pauses_and_acting_direction(self) -> None:
-        from liseor_cfm.config import AudioConfig
-        from liseor_cfm.dag_compiler import CharacterProfile, DagToScoreCompiler
+    def test_clause_pause_scale_zero_regex_labse_embedder_phonemic_qc_and_multipersona(self) -> None:
+        from liseor_cfm.config import AudioConfig, ConditioningConfig
+        from liseor_cfm.dag_compiler import CharacterProfile, DagToScoreCompiler, DirectorPatch
+        from liseor_cfm.dataset import LiseorCFMDataset
         from liseor_cfm.llm_reconcile import _parse_decisions_json, build_escalation_windows
         from liseor_cfm.phonemes import FrenchG2P, PhonemeVocab
-        from liseor_cfm.prosody_translator import ProsodyNodeInput, decode_prosody_to_tags, extract_text_cues
+        import liseor_cfm.prosody_translator as pt_mod
+        from liseor_cfm.prosody_translator import (
+            ENToFRProsodyTranslator,
+            ProsodyNodeInput,
+            decode_prosody_to_tags,
+            extract_text_cues,
+        )
+        from liseor_cfm.studio_server import attach_whisper_qc_report_to_project
+        from liseor_cfm.wer_judge import compute_phonemic_qc_diff
 
-        # 1. Preserve non-neutral Rust DAG emotion on dialogue, suppress spurious fear on calm narration
+        # 1. Zero emotion keyword regexes in prosody_translator.py!
+        self.assertFalse(hasattr(pt_mod, "_FR_SHOUT_RE"))
+        self.assertFalse(hasattr(pt_mod, "_EN_FEAR_RE"))
+        self.assertFalse(hasattr(pt_mod, "_FR_ANGER_RE"))
+
+        # Preserve non-neutral Rust DAG emotion on dialogue, suppress spurious fear on calm narration
         nd_dlg = ProsodyNodeInput(
             node_id=1, fr_text="Tu vas nettoyer cet endroit ?", segment_kind="dialogue",
             speaker_id="alice", rust_emotion="tense",
@@ -969,24 +983,151 @@ class TestProsodyTranslatorAndStudioCPU(unittest.TestCase):
         )
         self.assertNotEqual(dec_nar["emotion"], "fear")
 
-        # 2. Staccato repeated onomatopoeia (`Boum, boum, boum.`) -> crisp 130 ms commas;
-        #    same-speaker inter-node pause_after=0 with natural_punct_pauses=True -> free DurationPredictor <sil>
+        # 2. Generic `clause_pause_scale` (replaces hardcoded staccato_repeat heuristic!)
+        #    Default (1.0): free DurationPredictor pause (None); 0.5x -> crisp 85ms; 2.0x -> heavy 340ms!
         comp = DagToScoreCompiler(
             vocab=PhonemeVocab(), g2p=FrenchG2P(backend="rules"),
             audio_cfg=AudioConfig.audiovae_48k(), emit_punct_tokens=True, natural_punct_pauses=True,
         )
-        plan = comp.compile_nodes(
-            [
-                {"node_id": 1, "fr_text": "Boum, boum, boum.", "segment_kind": "narration", "speaker_id": "narrator"},
-                {"node_id": 2, "fr_text": "Personne ne répondit.", "segment_kind": "narration", "speaker_id": "narrator"},
-            ],
-            cast={"narrator": CharacterProfile("narrator", archetype="narrator_deep_gravel")},
-        )
-        n1_sils = [st for st in plan.steps[1:] if st.node_id == 1 and st.symbol == "<sil>"]
-        # First two commas are staccato 130ms (13 subframes), third (after `.` before node 2) is free (None)!
-        self.assertEqual([st.duration_override_frames for st in n1_sils], [13, 13, None])
+        cast = {"narrator": CharacterProfile("narrator", archetype="narrator_deep_gravel")}
+        nodes = [
+            {"node_id": 1, "fr_text": "Boum, boum, boum.", "segment_kind": "narration", "speaker_id": "narrator"},
+            {"node_id": 2, "fr_text": "Personne ne répondit.", "segment_kind": "narration", "speaker_id": "narrator"},
+        ]
+        plan_def = comp.compile_nodes(nodes, cast=cast)
+        n1_def = [st.duration_override_frames for st in plan_def.steps[1:] if st.node_id == 1 and st.symbol == "<sil>"]
+        self.assertEqual(n1_def, [None, None, None])
 
-        # 3. Acting energy_delta / pace_delta parsing + include_all_dialogues batching
+        plan_fast = comp.compile_nodes(nodes, cast=cast, patches=[DirectorPatch(node_id=1, clause_pause_scale=0.5)])
+        n1_fast = [st.duration_override_frames for st in plan_fast.steps[1:] if st.node_id == 1 and st.symbol == "<sil>"]
+        self.assertEqual(n1_fast, [8, 8, None])  # 170 * 0.5 = 85ms -> 8 or 9 subframes (round(8.5)=8)
+
+        plan_slow = comp.compile_nodes(nodes, cast=cast, patches=[DirectorPatch(node_id=1, clause_pause_scale=2.0)])
+        n1_slow = [st.duration_override_frames for st in plan_slow.steps[1:] if st.node_id == 1 and st.symbol == "<sil>"]
+        self.assertEqual(n1_slow, [34, 34, None])  # 170 * 2.0 = 340ms -> 34 subframes
+
+        # 3. Semantic embedder PCA + prototype path in ENToFRProsodyTranslator (offline deterministic mock)
+        class _MockEmbedder:
+            dim = 16
+
+            def encode(self, texts):
+                out = np.zeros((len(texts), self.dim), dtype=np.float32)
+                for i, t in enumerate(texts):
+                    tl = t.lower()
+                    rng = np.random.default_rng(abs(hash(tl)) % (2**31))
+                    v = rng.normal(0.0, 0.25, size=self.dim).astype(np.float32)
+                    if "hurl" in tl or "shout" in tl or "brèche" in tl:
+                        v[1] += 2.5
+                    if "chut" in tl or "whisper" in tl or "murmur" in tl:
+                        v[2] += 2.5
+                    if "calme" in tl or "pluie" in tl or "table" in tl:
+                        v[0] += 2.5
+                    out[i] = v / max(float(np.linalg.norm(v)), 1e-8)
+                return out
+
+        mock_emb = _MockEmbedder()
+        tr_nodes, tr_y = _make_synthetic_bilingual_dataset(120, seed=7)
+        sem_tr = ENToFRProsodyTranslator(narrator_name="sem_test", seed=42, embedder=mock_emb, sem_pca_dim=8)
+        sem_tr.fit(tr_nodes, tr_y)
+        self.assertTrue(sem_tr.uses_embeddings)
+        self.assertEqual(sem_tr.train_stats["sem_pca_dim"], 8)
+        with tempfile.TemporaryDirectory() as td:
+            pkl_p = sem_tr.save(Path(td) / "sem_tr.pkl")
+            reloaded = ENToFRProsodyTranslator.load(pkl_p)
+            self.assertIsNone(reloaded._embedder)  # Live weights never pickled!
+            preds_sem = reloaded.predict_sequence(tr_nodes[:4], embedder=mock_emb)
+            self.assertEqual(len(preds_sem), 4)
+
+        # 4. Phonemic-Filtered Whisper QC diff: filters French homophones, flags genuine mispronunciations
+        g2p_rules = FrenchG2P(backend="rules")
+        d_hom = compute_phonemic_qc_diff("Chapitre deux.", "Chapitre 2", g2p=g2p_rules)
+        self.assertEqual(d_hom["status"], "homophone_only")
+        self.assertEqual(d_hom["phonemic_issue_count"], 0)
+        self.assertGreaterEqual(d_hom["homophones_filtered"], 1)
+
+        d_hom2 = compute_phonemic_qc_diff("de s'en mettre plein les poches", "de cent mètres plein les poches", g2p=g2p_rules)
+        self.assertEqual(d_hom2["phonemic_issue_count"], 0)
+
+        d_real = compute_phonemic_qc_diff("Le capitaine Kestrel observa la porte.", "Le capitaine l'installait observa la porte.", g2p=g2p_rules)
+        self.assertEqual(d_real["status"], "mismatch")
+        self.assertEqual(d_real["phonemic_issue_count"], 1)
+        self.assertIn("kestrel", d_real["issues"][0]["ref_phrase"])
+
+        proj = {
+            "blocks": [
+                {"block_id": "b_0000", "text": "Chapitre deux."},
+                {"block_id": "b_0001", "text": "Le capitaine Kestrel observa la porte."},
+            ]
+        }
+        qc_sum = attach_whisper_qc_report_to_project(
+            proj,
+            {
+                "windows": [
+                    {"block_ids": ["b_0000"], "text": "Chapitre deux.", "hypothesis": "Chapitre 2"},
+                    {"block_ids": ["b_0001"], "text": "Le capitaine Kestrel observa la porte.", "hypothesis": "Le capitaine l'installait observa la porte."},
+                ]
+            },
+            g2p=g2p_rules,
+        )
+        self.assertEqual(qc_sum["blocks_flagged"], 1)
+        self.assertEqual(proj["blocks"][0]["whisper_qc"]["status"], "homophone_only")
+        self.assertEqual(proj["blocks"][1]["whisper_qc"]["status"], "mismatch")
+
+        # 5. Per-token archetype_ids & same-persona speaker_emb sampling in LiseorCFMDataset
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            shards_dir = td_p / "shards"
+            shards_dir.mkdir()
+            emb_p0 = np.zeros(192, dtype=np.float32); emb_p0[0] = 1.0
+            emb_p1 = np.zeros(192, dtype=np.float32); emb_p1[1] = 1.0
+            (td_p / "persona_bank.json").write_text(
+                json.dumps({
+                    "p0": {"archetype_id": 0, "embedding": emb_p0.tolist()},
+                    "p1": {"archetype_id": 3, "embedding": emb_p1.tolist()},
+                }),
+                encoding="utf-8",
+            )
+            L_tok = 20
+            T_fr = 20
+            arch_seq = np.array([0] * 10 + [3] * 10, dtype=np.int16)
+            man_lines = []
+            for si, (dom_a, emb) in enumerate([(0, emb_p0), (0, emb_p0), (3, emb_p1), (3, emb_p1)]):
+                sp = shards_dir / f"s{si}.npz"
+                np.savez_compressed(
+                    sp,
+                    mel=np.ones((T_fr, 64), dtype=np.float16),
+                    token_ids=np.arange(1, L_tok + 1, dtype=np.int32),
+                    durations=np.full(L_tok, 4, dtype=np.int32),
+                    prosody=np.zeros((L_tok, 3), dtype=np.float16),
+                    emotions=np.zeros((L_tok, 7), dtype=np.float16),
+                    vocal_modes=np.zeros((L_tok, 6), dtype=np.float16),
+                    idiolect=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+                    speaker_emb=emb,
+                    archetype_id=np.int32(dom_a),
+                    archetype_ids=arch_seq if si == 0 else np.full(L_tok, dom_a, dtype=np.int16),
+                    segment_kinds=np.zeros(L_tok, dtype=np.int16),
+                    lang_id=np.int32(0),
+                )
+                man_lines.append(json.dumps({
+                    "shard": f"shards/s{si}.npz",
+                    "speaker_id": "cn_reader",
+                    "archetype_id": dom_a,
+                    "num_frames": T_fr,
+                }))
+            man_p = td_p / "train.jsonl"
+            man_p.write_text("\n".join(man_lines) + "\n", encoding="utf-8")
+            ds = LiseorCFMDataset(
+                man_p, cond_cfg=ConditioningConfig(), audio_cfg=AudioConfig.audiovae_48k(),
+                is_train=True, preload_ram=True, short_crop_prob=0.0,
+            )
+            item0 = ds[0]
+            self.assertEqual(item0["archetype_ids"][:10].tolist(), [0] * 10)
+            self.assertEqual(item0["archetype_ids"][10:].tolist(), [3] * 10)
+            # First 10 tokens must carry persona 0 embedding; last 10 tokens must carry persona 3 embedding!
+            self.assertAlmostEqual(float(item0["speaker_embs"][0, 0]), 1.0, places=4)
+            self.assertAlmostEqual(float(item0["speaker_embs"][15, 1]), 1.0, places=4)
+
+        # 6. Acting energy_delta / pace_delta parsing + include_all_dialogues batching
         decs = _parse_decisions_json(json.dumps({"decisions": [{
             "block_id": "b_1", "speaker_id": "alice", "segment_kind": "dialogue",
             "emotion": "anger", "vocal_mode": "normal", "energy_delta": 0.55,

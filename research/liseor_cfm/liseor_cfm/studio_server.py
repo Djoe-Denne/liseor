@@ -87,6 +87,7 @@ def sanitize_studio_tags(raw_tags: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         "pause_before_ms": _coerce_int(t.get("pause_before_ms", 0), 0, 0, 2000),
         "pause_after_ms": _coerce_int(t.get("pause_after_ms", 260), 260, 0, 2000),
         "breath_before_ms": _coerce_int(t.get("breath_before_ms", 0), 0, 0, 400),
+        "clause_pause_scale": round(_coerce_finite_float(t.get("clause_pause_scale", 1.0), 1.0, 0.25, 2.50), 2),
         "stretch_word": sw,
         "stretch_factor": round(_coerce_finite_float(t.get("stretch_factor", 1.8), 1.8, 1.0, 3.2), 3),
         "pronunciation_overrides": parse_pronunciation_overrides(t.get("pronunciation_overrides")),
@@ -253,6 +254,7 @@ def compile_studio_block_to_plan(
     pause_before_ms = tags["pause_before_ms"]
     pause_after_ms = tags["pause_after_ms"]
     breath_before_ms = tags["breath_before_ms"]
+    clause_pause_scale = tags["clause_pause_scale"]
 
     # Guard against out-of-distribution dead vocal_mode axes (e.g. mono-speaker ACX books)
     mode_vec = np.zeros(len(VOCAL_MODE_AXES), dtype=np.float32)
@@ -317,6 +319,7 @@ def compile_studio_block_to_plan(
         energy_level_z=energy_z if abs(energy_z) >= 0.15 else None,
         f0_register_st=f0_shift_st if abs(f0_shift_st) >= 0.25 else None,
         breath_before_ms=breath_before_ms if breath_before_ms >= 60 else None,
+        clause_pause_scale=clause_pause_scale if abs(clause_pause_scale - 1.0) >= 0.05 else None,
     )
     plan = compiler.compile_nodes(
         [node_dict],
@@ -550,6 +553,94 @@ class LiseorCFMStudioBackend:
             return RenderResult(wav=wav, sample_rate=sr, track_a_preview=track_a, num_tokens=len(plan.steps))
 
 
+def attach_whisper_qc_report_to_project(
+    project: Dict[str, Any],
+    qc_report: Dict[str, Any],
+    *,
+    g2p: Optional[FrenchG2P] = None,
+    per_threshold: float = 0.22,
+) -> Dict[str, Any]:
+    """Attach phonemically-filtered Whisper QC diffs onto owning Studio blocks in-place.
+
+    Eliminates French homophone noise (`"deux"`/`"2"`, `"s'en mettre"`/`"cent mètres"`) via
+    `FrenchG2P` and maps each genuine mispronunciation onto the exact block containing those words.
+    """
+    from .wer_judge import _tokenize_fr_with_surface, compute_phonemic_qc_diff
+
+    g2p_inst = g2p if g2p is not None else FrenchG2P(backend="auto")
+    blocks = project.get("blocks") or []
+    by_id = {str(b.get("block_id")): b for b in blocks}
+
+    # Clear stale QC state before re-attaching
+    for b in blocks:
+        b.pop("whisper_qc", None)
+
+    total_raw_edits = 0
+    total_homophones = 0
+    total_phonemic_issues = 0
+    flagged_blocks = 0
+
+    for win in qc_report.get("windows") or []:
+        win_text = str(win.get("text") or "")
+        win_hyp = str(win.get("hypothesis") or "")
+        bids = [str(x) for x in (win.get("block_ids") or []) if str(x) in by_id]
+        if not bids or not win_text:
+            continue
+
+        diff = compute_phonemic_qc_diff(win_text, win_hyp, g2p=g2p_inst, per_threshold=per_threshold)
+        total_raw_edits += int(diff["raw_edits"])
+        total_homophones += int(diff["homophones_filtered"])
+        total_phonemic_issues += int(diff["phonemic_issue_count"])
+
+        # Compute each block's aligned word-offset span inside the window (same tokenizer as diff!)
+        spans: List[Tuple[str, int, int]] = []
+        cursor = 0
+        for bid in bids:
+            n_w = len(_tokenize_fr_with_surface(str(by_id[bid].get("text") or ""))[0])
+            spans.append((bid, cursor, cursor + n_w))
+            cursor += n_w
+
+        per_block_issues: Dict[str, List[Dict[str, Any]]] = {bid: [] for bid in bids}
+        for iss in diff["issues"]:
+            s0 = int(iss["ref_word_start"])
+            s1 = max(s0 + 1, int(iss["ref_word_end"]))
+            assigned = False
+            for bid, b0, b1 in spans:
+                if b1 > s0 and b0 < s1:
+                    per_block_issues[bid].append(iss)
+                    assigned = True
+            if not assigned and bids:
+                # Insertion at window boundary -> attach to nearest block
+                nearest = min(spans, key=lambda sp: min(abs(sp[1] - s0), abs(sp[2] - s0)))[0]
+                per_block_issues[nearest].append(iss)
+
+        for bid in bids:
+            b_iss = per_block_issues[bid]
+            if b_iss:
+                status = "mismatch"
+                flagged_blocks += 1
+            elif diff["homophones_filtered"] > 0:
+                status = "homophone_only"
+            else:
+                status = "clean"
+            by_id[bid]["whisper_qc"] = {
+                "status": status,
+                "raw_edits": int(diff["raw_edits"]),
+                "homophones_filtered": int(diff["homophones_filtered"]),
+                "issues": b_iss,
+                "window_hypothesis": win_hyp,
+            }
+
+    summary = {
+        "total_raw_edits": total_raw_edits,
+        "homophones_filtered": total_homophones,
+        "genuine_phonemic_issues": total_phonemic_issues,
+        "blocks_flagged": flagged_blocks,
+    }
+    project["whisper_qc_summary"] = summary
+    return summary
+
+
 class StudioProjectStore:
     """Thread-safe JSON project persistence + SHA-256 WAV cache + chapter stitcher."""
 
@@ -586,7 +677,15 @@ class StudioProjectStore:
     def get_snapshot(self) -> Dict[str, Any]:
         with self._lock:
             blocks = self.project.get("blocks") or []
-            counts = {"green": 0, "orange": 0, "red": 0, "reviewed": 0, "attr_issues": 0}
+            counts = {
+                "green": 0,
+                "orange": 0,
+                "red": 0,
+                "reviewed": 0,
+                "attr_issues": 0,
+                "qc_mismatches": 0,
+                "qc_homophones_filtered": int((self.project.get("whisper_qc_summary") or {}).get("homophones_filtered", 0)),
+            }
             out_blocks = []
             for blk in blocks:
                 band = str(blk.get("confidence_band", "green"))
@@ -596,6 +695,8 @@ class StudioProjectStore:
                     counts["reviewed"] += 1
                 if str(blk.get("attribution_band", "green")) != "green":
                     counts["attr_issues"] += 1
+                if isinstance(blk.get("whisper_qc"), dict) and blk["whisper_qc"].get("status") == "mismatch":
+                    counts["qc_mismatches"] += 1
                 b_copy = dict(blk)
                 key = compute_block_cache_key(blk, self.backend.backend_name)
                 wav_p = self.cache_dir / f"{key}.wav"
@@ -608,9 +709,16 @@ class StudioProjectStore:
                 "device": self.backend.device_name,
                 "sample_rate": self.backend.sample_rate,
                 "characters": list(self.project.get("characters") or []),
+                "whisper_qc_summary": self.project.get("whisper_qc_summary"),
                 "summary": {"total": len(blocks), **counts},
                 "blocks": out_blocks,
             }
+
+    def import_qc_report(self, qc_report: Dict[str, Any], *, g2p: Optional[FrenchG2P] = None) -> Dict[str, Any]:
+        with self._lock:
+            summary = attach_whisper_qc_report_to_project(self.project, qc_report, g2p=g2p)
+            self._save_locked()
+            return summary
 
     def update_block(self, block_id: str, patch: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
@@ -938,6 +1046,10 @@ STUDIO_HTML = r"""<!DOCTYPE html>
   .conf-orange { background: rgba(243,156,18,0.18); color: #ffd48a; }
   .conf-red { background: rgba(231,76,60,0.20); color: #ffaba3; }
   .reasons { font-size: 12px; color: var(--muted); margin: 2px 0 8px; }
+  .qc-box { background: rgba(231,76,60,0.12); border: 1px solid rgba(231,76,60,0.45); border-radius: 7px; padding: 7px 10px; margin: 4px 0 8px; font-size: 12px; color: #ffd0cb; display: flex; flex-direction: column; gap: 5px; }
+  .qc-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
+  .qc-ipa { font-family: ui-monospace, monospace; font-size: 11px; color: #fca5a5; }
+  .qc-ok-pill { font-size: 11px; padding: 2px 7px; border-radius: 999px; background: rgba(46,204,113,0.14); color: #8af5b5; }
   .en-ref { font-size: 12px; color: #8da0c4; font-style: italic; margin-bottom: 6px; }
   .blk-text { width: 100%; min-height: 48px; resize: vertical; font-size: 15px; line-height: 1.45; margin-bottom: 10px; }
   .controls-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(155px, 1fr)); gap: 8px 10px; margin-bottom: 10px; }
@@ -962,6 +1074,7 @@ STUDIO_HTML = r"""<!DOCTYPE html>
     <button class="filter-btn" data-filter="check">À vérifier (Orange + Rouge)</button>
     <button class="filter-btn" data-filter="red">Rouge uniquement</button>
     <button class="filter-btn" data-filter="attr">Personnage à vérifier</button>
+    <button class="filter-btn" data-filter="qc">🎧 QC Phonèmes</button>
     <button class="filter-btn" data-filter="unreviewed">Non validés</button>
     <input id="search-box" type="search" placeholder="Filtrer par texte ou personnage..." />
     <button id="reconcile-btn" title="Escalader uniquement les blocs Rouges au LLM avec la CastBible">🤖 Réconcilier Rouges (LLM)</button>
@@ -994,6 +1107,7 @@ async function loadProject() {
     <span class="pill orange">Orange: ${s.orange || 0}</span>
     <span class="pill red">Rouge: ${s.red || 0}</span>
     <span class="pill">Perso à vérifier: ${s.attr_issues || 0}</span>
+    <span class="pill ${(s.qc_mismatches || 0) > 0 ? "red" : "green"}">QC Phonèmes: ${s.qc_mismatches || 0} blocs (${s.qc_homophones_filtered || 0} homophones filtrés)</span>
     <span class="pill">Validés: ${s.reviewed || 0}/${s.total || 0}</span>
   `;
   renderBlocks();
@@ -1003,6 +1117,7 @@ function passesFilter(b) {
   if (state.filter === "check" && b.confidence_band === "green") return false;
   if (state.filter === "red" && b.confidence_band !== "red") return false;
   if (state.filter === "attr" && (b.attribution_band || "green") === "green") return false;
+  if (state.filter === "qc" && !(b.whisper_qc && b.whisper_qc.status === "mismatch")) return false;
   if (state.filter === "unreviewed" && b.reviewed) return false;
   if (state.query) {
     const q = state.query.toLowerCase();
@@ -1046,6 +1161,7 @@ function collectCardPayload(card) {
       f0_shift_st: parseFloat(card.querySelector(".f-f0").value),
       pause_after_ms: parseInt(card.querySelector(".f-pause").value, 10) || 0,
       breath_before_ms: parseInt(card.querySelector(".f-breath").value, 10) || 0,
+      clause_pause_scale: parseFloat(card.querySelector(".f-cps").value) || 1.0,
       stretch_word: card.querySelector(".f-sw").value.trim(),
       stretch_factor: parseFloat(card.querySelector(".f-sf").value) || 1.8,
       pronunciation_overrides: strToPron(card.querySelector(".f-pron").value),
@@ -1113,7 +1229,25 @@ function renderBlocks() {
     const f0Val = numVal(t.f0_shift_st, 0.0);
     const pauseVal = Math.round(numVal(t.pause_after_ms, 260));
     const breathVal = Math.round(numVal(t.breath_before_ms, 0));
+    const cpsVal = numVal(t.clause_pause_scale, 1.0);
     const sfVal = numVal(t.stretch_factor, 1.8);
+    const qc = b.whisper_qc || null;
+    let qcHtml = "";
+    if (qc && qc.status === "mismatch" && Array.isArray(qc.issues) && qc.issues.length) {
+      const rows = qc.issues.map((iss, ii) => `
+        <div class="qc-row">
+          <div>
+            <strong>Attendu :</strong> « ${escHtml(iss.ref_phrase || "∅")} » <span class="qc-ipa">/${escHtml(iss.ref_ipa || "")}/</span>
+            &nbsp;≠&nbsp;
+            <strong>Entendu :</strong> « ${escHtml(iss.hyp_phrase || "∅")} » <span class="qc-ipa">/${escHtml(iss.hyp_ipa || "")}/</span>
+            (PER ${escHtml(iss.per_pct)}%)
+          </div>
+          ${iss.ref_phrase ? `<button type="button" class="qc-fill-btn" data-word="${escHtml(iss.ref_phrase.split(" ")[0])}" data-ipa="${escHtml(iss.ref_ipa || "")}">Pré-remplir IPA</button>` : ""}
+        </div>`).join("");
+      qcHtml = `<div class="qc-box"><div>🎧 <strong>QC Whisper Phonèmes</strong> (${qc.issues.length} écart${qc.issues.length > 1 ? "s" : ""} réel${qc.issues.length > 1 ? "s" : ""})</div>${rows}</div>`;
+    } else if (qc && qc.status === "homophone_only") {
+      qcHtml = `<div style="margin:2px 0 6px"><span class="qc-ok-pill">✓ Whisper : ${qc.homophones_filtered} homophone(s) filtré(s) — 0 erreur phonémique</span></div>`;
+    }
     const audioHtml = b.cached_wav_url
       ? `<audio class="blk-audio" controls preload="none" src="${escHtml(b.cached_wav_url)}"></audio>`
       : `<audio class="blk-audio" controls style="display:none"></audio>`;
@@ -1130,6 +1264,7 @@ function renderBlocks() {
         <button class="rev-btn">${b.reviewed ? "✓ Validé" : "Valider"}</button>
       </div>
       <div class="reasons">${escHtml(reasons)}</div>
+      ${qcHtml}
       ${enHtml}
       <textarea class="blk-text"></textarea>
       <div class="controls-grid">
@@ -1141,6 +1276,7 @@ function renderBlocks() {
         <label class="ctrl">Énergie (<span class="v-en">${enVal.toFixed(1)}</span>)<input class="f-energy" type="range" min="-2.0" max="2.0" step="0.1" value="${enVal}" /></label>
         <label class="ctrl">Hauteur F0 (<span class="v-f0">${f0Val.toFixed(1)} st</span>)<input class="f-f0" type="range" min="-3.5" max="3.5" step="0.2" value="${f0Val}" /></label>
         <label class="ctrl">Pause après (ms)<input class="f-pause" type="number" min="0" max="2000" step="20" value="${pauseVal}" /></label>
+        <label class="ctrl">Pause virgules (<span class="v-cps">${cpsVal.toFixed(2)}×</span>)<input class="f-cps" type="range" min="0.30" max="2.40" step="0.10" value="${cpsVal}" /></label>
         <label class="ctrl">Respiration avant (ms)<input class="f-breath" type="number" min="0" max="400" step="20" value="${breathVal}" /></label>
         <label class="ctrl">Mot étiré<input class="f-sw" type="text" placeholder="ex: vaste" value="${escHtml(t.stretch_word || "")}" /></label>
         <label class="ctrl">Facteur étirement<input class="f-sf" type="number" min="1.0" max="3.0" step="0.1" value="${sfVal}" /></label>
@@ -1165,6 +1301,22 @@ function renderBlocks() {
     syncLbl(".f-pace", ".v-pace", v => `${v.toFixed(2)}×`);
     syncLbl(".f-energy", ".v-en", v => v.toFixed(1));
     syncLbl(".f-f0", ".v-f0", v => `${v.toFixed(1)} st`);
+    syncLbl(".f-cps", ".v-cps", v => `${v.toFixed(2)}×`);
+
+    for (const qbtn of card.querySelectorAll(".qc-fill-btn")) {
+      qbtn.addEventListener("click", () => {
+        const w = qbtn.dataset.word || "";
+        const ipa = qbtn.dataset.ipa || "";
+        const pronEl = card.querySelector(".f-pron");
+        if (w && pronEl) {
+          const cur = pronEl.value.trim();
+          const entry = `${w}=${ipa}`;
+          pronEl.value = cur ? `${cur}; ${entry}` : entry;
+          pronEl.dispatchEvent(new Event("change"));
+          pronEl.focus();
+        }
+      });
+    }
 
     // Auto-save on edit (refresh KPI/badges if confidence band changed)
     for (const inp of card.querySelectorAll("input, select, textarea")) {
@@ -1387,6 +1539,11 @@ def make_studio_handler(store: StudioProjectStore):
                     res = store.export_chapter()
                     self._send_json(HTTPStatus.OK, res)
                     return
+                if path == "/api/import_qc_report":
+                    body = self._read_json_body()
+                    res = store.import_qc_report(body)
+                    self._send_json(HTTPStatus.OK, res)
+                    return
                 if path == "/api/reconcile_low_confidence":
                     body = self._read_json_body()
                     bands = body.get("target_bands") or ["red"]
@@ -1595,6 +1752,7 @@ def build_studio_project_from_chapter_dag(
     adapted: List[Dict[str, Any]] = []
     for nd in dag_nodes:
         pros = nd.get("prosody") or {}
+        vad_ml = nd.get("vad_ml") or {}
         has_en = bool(pros) and ("z_rms" in pros or "z_f0" in pros)
         raw_kind = str(nd.get("segment_kind") or "narration").strip().lower()
         esc_list = [str(x) for x in (nd.get("escalation_reasons") or [])]
@@ -1625,6 +1783,9 @@ def build_studio_project_from_chapter_dag(
                 "en_pause_ratio": float(pros.get("pause_ratio", 0.0)),
                 "en_pause_before_ms": float(nd.get("pause_before_ms", 260)),
                 "en_pause_after_ms": float(nd.get("pause_after_ms", 260)),
+                "en_z_a": float(vad_ml.get("z_arousal", 0.0)),
+                "en_z_d": float(vad_ml.get("z_dominance", 0.0)),
+                "en_z_v": float(vad_ml.get("z_valence", 0.0)),
             }
         )
     return build_studio_project_from_nodes(
@@ -1646,6 +1807,7 @@ def main() -> None:
     ap.add_argument("--speaker-bank", type=Path, default=None, help="Path to speaker_bank.json")
     ap.add_argument("--speaker-key", default=None, help="Optional French speaker key in speaker_bank.json")
     ap.add_argument("--audiovae-dir", type=Path, default=None)
+    ap.add_argument("--qc-report", type=Path, default=None, help="Optional Whisper QC JSON report to attach phonemically")
     ap.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
     ap.add_argument("--mock", action="store_true", help="Use instant offline mock backend (no GPU/weights)")
     ap.add_argument("--host", default="127.0.0.1")
@@ -1666,7 +1828,15 @@ def main() -> None:
             audiovae_dir=args.audiovae_dir,
         )
 
-    server, _ = create_studio_server(args.project, args.cache_dir, backend, host=args.host, port=args.port)
+    server, store = create_studio_server(args.project, args.cache_dir, backend, host=args.host, port=args.port)
+    if args.qc_report is not None and args.qc_report.is_file():
+        qc_raw = json.loads(args.qc_report.read_text(encoding="utf-8"))
+        qc_sum = store.import_qc_report(qc_raw)
+        print(
+            f"[LISEOR STUDIO] Attached Whisper Phonemic QC: {qc_sum['blocks_flagged']} blocks flagged "
+            f"({qc_sum['genuine_phonemic_issues']} real issues, {qc_sum['homophones_filtered']} homophones filtered)",
+            flush=True,
+        )
     print(f"[LISEOR STUDIO] Serving http://{args.host}:{args.port}/ (backend={backend.backend_name}, device={backend.device_name})", flush=True)
     try:
         server.serve_forever()

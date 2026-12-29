@@ -6,12 +6,15 @@ into French audiobook delivery — while also providing a FR-only text/DAG fallb
 English reference audio exists.
 
 Key design properties:
+- **Zero emotion keyword regexes**: uses local multilingual `LaBSE` sentence embeddings
+  (32-d fitted SVD/PCA semantic projection + 7 continuous semantic acting prototype scores)
+  combined with pure structural/punctuation features and EN acoustic measurements.
 - **100% CPU-native & deterministic**: uses `HistGradientBoostingRegressor` + `RidgeCV`
   ensembles plus quantile bounds (`q15`/`q85`) for genuine predictive uncertainty.
 - **Calibrated Confidence (`0..1` -> Green / Orange / Red)**: combines quantile interval
   width, GBDT-vs-Ridge disagreement, EN/FR alignment & cue agreement, and high-stakes
   acting risk so Green blocks have provably lower MAE than Orange and Red blocks.
-- **Zero-copyright**: 100% generic English/French lexical & acoustic feature pipeline;
+- **Zero-copyright**: 100% generic English/French semantic & acoustic feature pipeline;
   trained narrator weights live outside version control.
 """
 
@@ -22,8 +25,7 @@ import json
 import math
 from pathlib import Path
 import pickle
-import re
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple
 
 import numpy as np
 
@@ -44,22 +46,120 @@ UNCERTAINTY_TARGETS: Tuple[str, ...] = ("fr_z_rms", "fr_z_a", "fr_log_pause_afte
 _SEG_KINDS_LOWER = tuple(s.lower() for s in SEGMENT_KINDS)
 _EMO_AXES_LOWER = tuple(e.lower() for e in EMOTION_AXES)
 
-# Separate FR vs EN literary cue regexes so English stems (`gasp*`, `fond*`, `hiss*`, `sad*`)
-# NEVER false-trigger on French words (`gaspillait`, `fond`, `hisser`, `sadique`)!
-_FR_SHOUT_RE = re.compile(r"\b(hurl\w*|cri[aeéè]\w*|aboy\w*|beugl\w*|braill\w*|gueul\w*|rug\w*|tonn\w*|éclat\w*)\b", re.IGNORECASE)
-_EN_SHOUT_RE = re.compile(r"\b(yell\w*|shout\w*|scream\w*|roar\w*|bark\w*|bellow\w*|snap\w*)\b", re.IGNORECASE)
-_FR_WHISPER_RE = re.compile(r"\b(murmur\w*|chuchot\w*|souffl\w*|susurr\w*|marmon\w*|basse voix|tout bas|chut)\b", re.IGNORECASE)
-_EN_WHISPER_RE = re.compile(r"\b(whisper\w*|mutter\w*|murmur\w*|hiss\w*|hush)\b", re.IGNORECASE)
-_FR_ANGER_RE = re.compile(r"\b(colère|furie\w*|rage\w*|grond\w*|menaç\w*|crach\w*|fureur|maudit\w*|haine)\b", re.IGNORECASE)
-_EN_ANGER_RE = re.compile(r"\b(angr\w*|furious|snarl\w*|growl\w*|curse\w*|rage)\b", re.IGNORECASE)
-_FR_FEAR_RE = re.compile(r"\b(peur|terreur|paniqu\w*|trembl\w*|effroi|horreur|halet\w*|sanglot\w*|fuy\w*|courez)\b", re.IGNORECASE)
-_EN_FEAR_RE = re.compile(r"\b(fear\w*|terror|panic\w*|trembl\w*|horr\w*|gasped|gasping|gasp|dread)\b", re.IGNORECASE)
-_FR_SAD_RE = re.compile(r"\b(trist\w*|larm\w*|pleur\w*|douleur|chagrin|gémi\w*|soupir\w*|désespoir|mort)\b", re.IGNORECASE)
-_EN_SAD_RE = re.compile(r"\b(sad\w*|tear\w*|weep\w*|wept|grief|sigh\w*|mourn\w*|sorrow)\b", re.IGNORECASE)
-_FR_IRONIC_RE = re.compile(r"\b(rican\w*|ironi\w*|sarcast\w*|narquois\w*|moqu\w*|raill\w*|sourire froid|bien sûr)\b", re.IGNORECASE)
-_EN_IRONIC_RE = re.compile(r"\b(sneer\w*|mock\w*|sarcas\w*|ironic\w*|smirk\w*|scoff\w*)\b", re.IGNORECASE)
-_FR_WARM_RE = re.compile(r"\b(souri\w*|ri[rt]\w*|tendr\w*|douce\w*|doux|chaleur\w*|ami\w*|joie|heureu\w*)\b", re.IGNORECASE)
-_EN_WARM_RE = re.compile(r"\b(smil\w*|laugh\w*|warm\w*|gentl\w*|softly|fond\w*|joy)\b", re.IGNORECASE)
+# Multilingual descriptive prototypes projected in LaBSE space (zero keyword regexes!).
+# Each acting dimension is measured continuously as `cos(emb, proto_k) - cos(emb, neutral)`.
+SEMANTIC_PROTO_KEYS: Tuple[str, ...] = (
+    "shout",
+    "whisper",
+    "anger",
+    "fear",
+    "sad",
+    "ironic",
+    "warm",
+)
+
+SEMANTIC_PROTOTYPE_TEXTS: Dict[str, str] = {
+    "neutral": "Il posa le livre sur la table en bois et observa la rue calme par la fenêtre. He set the book on the wooden table and looked calmly outside.",
+    "shout": "Il hurla et cria à pleins poumons en aboyant un ordre urgent. He shouted, yelled, and roared an urgent command at the top of his lungs.",
+    "whisper": "Chut, murmura-t-elle tout bas en chuchotant à voix basse pour ne pas être entendue. Hush, she whispered softly under her breath in silence.",
+    "anger": "Furieux et plein de rage, il gronda une menace avec colère et mépris. Furious with anger and rage, he snarled a harsh threat.",
+    "fear": "Terrifié et pris de panique, il tremblait d'effroi et haletait de peur. Terrified in panic, trembling with dread and horror.",
+    "sad": "Accablé de tristesse et de chagrin, il soupira avec douleur et désespoir en pleurant. Overwhelmed by grief and sorrow, sighing mournfully in tears.",
+    "ironic": "Il ricana avec un sourire froid, sarcastique, narquois et moqueur. He sneered with cold, sarcastic, mocking irony and dry wit.",
+    "warm": "Avec tendresse, chaleur et amitié, elle sourit doucement et rit de joie. With warm affection, gentle laughter, and fond joy.",
+}
+
+
+class TextEmbedder(Protocol):
+    """Pluggable multilingual sentence encoder returning L2-normalized `[N, D]` float32 vectors."""
+
+    dim: int
+
+    def encode(self, texts: Sequence[str]) -> np.ndarray: ...
+
+
+_LABSE_CACHE: Dict[Tuple[str, str], "LaBSETextEmbedder"] = {}
+
+
+class LaBSETextEmbedder:
+    """Local `sentence-transformers/LaBSE` encoder matching Pure-Rust `MultilingualEmbedder`.
+
+    Loads `BertModel` + `[CLS]` pooling + optional `2_Dense/model.safetensors` (Linear + Tanh)
+    + L2 normalization directly from a local directory with zero network calls.
+    """
+
+    def __init__(
+        self,
+        model_dir: str | Path,
+        *,
+        device: str = "cpu",
+        batch_size: int = 64,
+        max_length: int = 192,
+    ) -> None:
+        import torch
+        from safetensors.torch import load_file
+        from transformers import AutoModel, AutoTokenizer
+
+        self.model_dir = Path(model_dir)
+        self.device_str = device
+        self.batch_size = batch_size
+        self.max_length = max_length
+        self._device = torch.device(device)
+        self._tokenizer = AutoTokenizer.from_pretrained(str(self.model_dir), local_files_only=True)
+        self._bert = AutoModel.from_pretrained(str(self.model_dir), local_files_only=True).to(self._device)
+        self._bert.eval()
+        self.dim = int(self._bert.config.hidden_size)
+
+        dense_p = self.model_dir / "2_Dense" / "model.safetensors"
+        self._dense_w: Optional[Any] = None
+        self._dense_b: Optional[Any] = None
+        if dense_p.is_file():
+            sd = load_file(str(dense_p))
+            w = sd.get("linear.weight")
+            b = sd.get("linear.bias")
+            if w is not None:
+                self._dense_w = w.to(self._device, dtype=torch.float32)
+            if b is not None:
+                self._dense_b = b.to(self._device, dtype=torch.float32)
+
+    @classmethod
+    def get_cached(cls, model_dir: str | Path, *, device: str = "cpu") -> "LaBSETextEmbedder":
+        key = (str(Path(model_dir).resolve()), str(device))
+        inst = _LABSE_CACHE.get(key)
+        if inst is None:
+            inst = cls(model_dir, device=device)
+            _LABSE_CACHE[key] = inst
+        return inst
+
+    def encode(self, texts: Sequence[str]) -> np.ndarray:
+        import torch
+        import torch.nn.functional as F
+
+        if not texts:
+            return np.zeros((0, self.dim), dtype=np.float32)
+
+        chunks: List[np.ndarray] = []
+        clean_texts = [str(t or "").strip() or "." for t in texts]
+        with torch.inference_mode():
+            for i in range(0, len(clean_texts), self.batch_size):
+                batch = clean_texts[i : i + self.batch_size]
+                toks = self._tokenizer(
+                    batch,
+                    padding=True,
+                    truncation=True,
+                    max_length=self.max_length,
+                    return_tensors="pt",
+                )
+                toks = {k: v.to(self._device) for k, v in toks.items()}
+                out = self._bert(**toks)
+                # Sentence-Transformers LaBSE uses [CLS] token -> 2_Dense (Linear + Tanh) -> L2
+                cls_h = out.last_hidden_state[:, 0, :].float()
+                if self._dense_w is not None:
+                    cls_h = F.linear(cls_h, self._dense_w, self._dense_b)
+                    cls_h = torch.tanh(cls_h)
+                normed = F.normalize(cls_h, p=2, dim=-1)
+                chunks.append(normed.cpu().numpy().astype(np.float32))
+        return np.concatenate(chunks, axis=0)
 
 
 @dataclass
@@ -152,6 +252,7 @@ class TranslatedBlockPrediction:
             "pause_before_ms": 0,
             "pause_after_ms": int(self.fr_pause_after_ms),
             "breath_before_ms": int(self.breath_before_ms),
+            "clause_pause_scale": 1.0,
             "stretch_word": "",
             "stretch_factor": 1.8,
             "pronunciation_overrides": {},
@@ -206,8 +307,29 @@ def enrich_sequence_context(nodes: Sequence[ProsodyNodeInput]) -> List[ProsodyNo
     return out
 
 
-def extract_text_cues(node: ProsodyNodeInput) -> Tuple[np.ndarray, Dict[str, float]]:
-    """Extract deterministic 29-dim FR/EN text & structural cue vector + readable cue flags."""
+def build_semantic_context_text(node: ProsodyNodeInput, *, include_en: bool = False) -> str:
+    """Build clean node-scoped context string for LaBSE encoding (never bleeds across dialogue turns)."""
+    kind = (node.segment_kind or "narration").lower()
+    parts: List[str] = []
+    if node.speech_verb:
+        parts.append(node.speech_verb.strip())
+    if node.fr_text:
+        parts.append(node.fr_text.strip())
+    if kind == "dialogue":
+        if (node.prev_kind or "").lower() == "attribution" and node.prev_fr:
+            parts.append(node.prev_fr.strip())
+        if (node.next_kind or "").lower() == "attribution" and node.next_fr:
+            parts.append(node.next_fr.strip())
+    if include_en and node.en_text:
+        parts.append(node.en_text.strip())
+    return " ".join(p for p in parts if p) or "."
+
+
+def extract_text_cues(
+    node: ProsodyNodeInput,
+    semantic_scores: Optional[Dict[str, float]] = None,
+) -> Tuple[np.ndarray, Dict[str, float]]:
+    """Extract pure structural/punctuation features + optional continuous LaBSE semantic scores (zero regexes!)."""
     fr = node.fr_text or ""
     en = node.en_text or ""
     kind = (node.segment_kind or "narration").lower()
@@ -228,30 +350,15 @@ def extract_text_cues(node: ProsodyNodeInput) -> Tuple[np.ndarray, Dict[str, flo
     is_short = 1.0 if words <= 5 else 0.0
     is_long = 1.0 if words >= 28 else 0.0
     log_words = math.log1p(words)
-
-    # Prevent cross-block cue bleed AND cross-language false positives (e.g. EN `gasp*` on FR `gaspillait`):
-    # scan FR cues strictly on FR text + speech_verb, and EN cues strictly on EN text.
-    fr_parts = [node.speech_verb, fr]
-    en_parts = [en]
-    if kind == "dialogue":
-        if (node.prev_kind or "").lower() == "attribution":
-            fr_parts.append(node.prev_fr)
-            en_parts.append(node.prev_en)
-        if (node.next_kind or "").lower() == "attribution":
-            fr_parts.append(node.next_fr)
-            en_parts.append(node.next_en)
-    ctx_fr = " ".join(p for p in fr_parts if p)
-    ctx_en = " ".join(p for p in en_parts if p)
-    shout_cue = 1.0 if (_FR_SHOUT_RE.search(ctx_fr) or (ctx_en and _EN_SHOUT_RE.search(ctx_en))) else 0.0
-    whisper_cue = 1.0 if (_FR_WHISPER_RE.search(ctx_fr) or (ctx_en and _EN_WHISPER_RE.search(ctx_en))) else 0.0
-    anger_cue = 1.0 if (_FR_ANGER_RE.search(ctx_fr) or (ctx_en and _EN_ANGER_RE.search(ctx_en))) else 0.0
-    fear_cue = 1.0 if (_FR_FEAR_RE.search(ctx_fr) or (ctx_en and _EN_FEAR_RE.search(ctx_en))) else 0.0
-    sad_cue = 1.0 if (_FR_SAD_RE.search(ctx_fr) or (ctx_en and _EN_SAD_RE.search(ctx_en))) else 0.0
-    ironic_cue = 1.0 if (_FR_IRONIC_RE.search(ctx_fr) or (ctx_en and _EN_IRONIC_RE.search(ctx_en))) else 0.0
-    warm_cue = 1.0 if (_FR_WARM_RE.search(ctx_fr) or (ctx_en and _EN_WARM_RE.search(ctx_en))) else 0.0
-
     spk_ch = 1.0 if node.speaker_changed else 0.0
     kind_ch = 1.0 if node.kind_changed else 0.0
+    has_speech_verb = 1.0 if bool((node.speech_verb or "").strip()) else 0.0
+
+    sem = semantic_scores or {}
+    sem_vals = [float(sem.get(k, 0.0)) for k in SEMANTIC_PROTO_KEYS]
+    # Strong semantic acting anchor when any LaBSE prototype z-score exceeds +1.75 sigma
+    max_sem = max(sem_vals) if sem_vals else 0.0
+    strong_sem_anchor = 1.0 if (max_sem >= 1.75 or has_speech_verb > 0.5 or (rust_emo != "neutral" and rust_emo in _EMO_AXES_LOWER)) else 0.0
 
     vec = np.array(
         kind_oh
@@ -268,16 +375,11 @@ def extract_text_cues(node: ProsodyNodeInput) -> Tuple[np.ndarray, Dict[str, flo
             is_short,
             is_long,
             log_words,
-            shout_cue,
-            whisper_cue,
-            anger_cue,
-            fear_cue,
-            sad_cue,
-            ironic_cue,
-            warm_cue,
+            has_speech_verb,
             spk_ch,
             kind_ch,
-        ],
+        ]
+        + sem_vals,
         dtype=np.float32,
     )
     flags = {
@@ -286,14 +388,14 @@ def extract_text_cues(node: ProsodyNodeInput) -> Tuple[np.ndarray, Dict[str, flo
         "has_ellip": has_ellip,
         "is_short": is_short,
         "words": float(words),
-        "shout_cue": shout_cue,
-        "whisper_cue": whisper_cue,
-        "anger_cue": anger_cue,
-        "fear_cue": fear_cue,
-        "sad_cue": sad_cue,
-        "ironic_cue": ironic_cue,
-        "warm_cue": warm_cue,
-        "any_explicit_cue": float(max(shout_cue, whisper_cue, anger_cue, fear_cue, sad_cue, ironic_cue, warm_cue)),
+        "sem_shout": sem_vals[0],
+        "sem_whisper": sem_vals[1],
+        "sem_anger": sem_vals[2],
+        "sem_fear": sem_vals[3],
+        "sem_sad": sem_vals[4],
+        "sem_ironic": sem_vals[5],
+        "sem_warm": sem_vals[6],
+        "any_explicit_cue": strong_sem_anchor,
     }
     return vec, flags
 
@@ -335,9 +437,12 @@ def decode_prosody_to_tags(
     pred_map: Dict[str, float],
     flags: Dict[str, float],
 ) -> Dict[str, Any]:
-    """Decode continuous translated FR targets into canonical Liseor emotion/vocal_mode/controls.
+    """Decode continuous translated FR targets + LaBSE semantic scores into canonical Liseor controls.
 
-    Strictly enforces the Glokta Rule: `internal_monologue` suppresses physical `shout` and `gravel`.
+    Strictly enforces:
+    - Glokta Rule: `internal_monologue` suppresses physical `shout`, `gravel`, and `f0_shift_st`.
+    - Narrator pitch neutrality: `narration` & `attribution` lock `f0_shift_st = 0.0`.
+    - Zero regex rules: semantic signals come purely from continuous LaBSE prototype z-scores.
     """
     z_rms = float(np.clip(pred_map["fr_z_rms"], -2.5, 2.5))
     z_f0 = float(np.clip(pred_map["fr_z_f0"], -2.5, 2.5))
@@ -350,61 +455,68 @@ def decode_prosody_to_tags(
     kind = (node.segment_kind or "narration").lower()
     is_mono = kind == "internal_monologue"
 
-    # 1. Decode primary emotion axis + intensity from translated (z_a, z_d, z_v) + lexical cues
+    s_shout = float(flags.get("sem_shout", 0.0))
+    s_whisper = float(flags.get("sem_whisper", 0.0))
+    s_anger = float(flags.get("sem_anger", 0.0))
+    s_fear = float(flags.get("sem_fear", 0.0))
+    s_sad = float(flags.get("sem_sad", 0.0))
+    s_ironic = float(flags.get("sem_ironic", 0.0))
+    s_warm = float(flags.get("sem_warm", 0.0))
+
+    # 1. Decode primary emotion axis + intensity from translated (z_a, z_d, z_v) + LaBSE semantics
     emotion = "neutral"
     intensity = 0.25
-    if flags["ironic_cue"] > 0.5 and z_a < 1.1:
+    if s_ironic >= 1.90 and z_a < 1.1:
         emotion = "ironic"
-        intensity = float(np.clip(0.55 + 0.15 * max(0.0, z_d), 0.45, 0.90))
-    elif (z_a >= 0.70 and z_v <= -0.25) or (flags["anger_cue"] > 0.5 and z_a >= 0.30):
-        if flags["fear_cue"] > 0.5 and z_d <= 0.15:
+        intensity = float(np.clip(0.55 + 0.12 * max(0.0, z_d), 0.45, 0.90))
+    elif (z_a >= 0.70 and z_v <= -0.25) or (s_anger >= 1.95 and z_a >= 0.25):
+        if s_fear >= max(1.90, s_anger + 0.35) and z_d <= 0.15:
             emotion = "fear"
-        elif z_d >= -0.10 or flags["anger_cue"] > 0.5:
+        elif z_d >= -0.10 or s_anger >= 1.95:
             emotion = "anger"
         else:
             emotion = "fear"
         intensity = float(np.clip(0.45 + 0.28 * max(z_a, abs(z_v)), 0.45, 0.95))
-    elif flags["fear_cue"] > 0.5 or (
+    elif (s_fear >= 2.10 and kind != "narration") or (
         z_a >= (0.75 if kind == "narration" else 0.45)
         and z_d <= (-0.65 if kind == "narration" else -0.45)
         and z_v <= (-0.35 if kind == "narration" else -0.15)
     ):
         emotion = "fear"
         intensity = float(np.clip(0.45 + 0.25 * max(z_a, abs(z_d)), 0.45, 0.95))
-    elif (z_v <= -0.55 and z_a <= -0.20) or (flags["sad_cue"] > 0.5 and z_a <= 0.20):
+    elif (z_v <= -0.55 and z_a <= -0.20) or (s_sad >= 2.00 and z_a <= 0.20):
         emotion = "sad"
         intensity = float(np.clip(0.45 + 0.25 * abs(z_v), 0.40, 0.90))
-    elif (z_v >= 0.55 and z_a >= -0.35) or (flags["warm_cue"] > 0.5 and z_v >= 0.15):
+    elif (z_v >= 0.55 and z_a >= -0.35) or (s_warm >= 2.00 and z_v >= 0.15):
         emotion = "warm"
         intensity = float(np.clip(0.45 + 0.25 * max(z_v, 0.2), 0.40, 0.90))
     elif z_a >= 0.45 or flags["has_excl"] > 0.5:
         emotion = "tense"
         intensity = float(np.clip(0.40 + 0.22 * max(z_a, 0.3), 0.35, 0.85))
     else:
-        # Preserve an upstream Rust DAG non-neutral dialogue/monologue emotion instead of
-        # silently flattening it to neutral when FR-only regression shrinks toward zero.
+        # Preserve upstream Rust DAG non-neutral dialogue/monologue emotion (from g_audio x g_text)
         rust_emo = (node.rust_emotion or "neutral").strip().lower()
         if kind in ("dialogue", "internal_monologue") and rust_emo in EMOTION_AXES and rust_emo != "neutral":
             emotion = rust_emo
-            intensity = 0.52
+            intensity = 0.55
         else:
             emotion = "neutral"
             intensity = float(np.clip(0.20 + 0.15 * abs(z_a), 0.15, 0.50))
 
-    # 2. Decode vocal_mode (strict Glokta Rule on internal_monologue; shout wins over weak whisper bleed!)
+    # 2. Decode vocal_mode (strict Glokta Rule on internal_monologue; acoustic + LaBSE semantics)
     vocal_mode = "normal"
     mode_intensity = 0.0
     strong_shout = (not is_mono) and (
-        (flags["shout_cue"] > 0.5 and (z_rms >= 0.35 or z_a >= 0.55 or flags["has_excl"] > 0.5))
+        (s_shout >= 2.00 and (z_rms >= 0.35 or z_a >= 0.55 or flags["has_excl"] > 0.5))
         or (z_rms >= 1.15 and z_a >= 0.85)
     )
     if strong_shout:
         vocal_mode = "shout"
         mode_intensity = float(np.clip(0.55 + 0.20 * max(z_rms, z_a), 0.50, 0.85))
-    elif (flags["whisper_cue"] > 0.5 and z_rms <= 0.65 and z_a <= 0.85) or (z_rms <= -0.95 and z_a <= -0.15):
+    elif (s_whisper >= 2.00 and z_rms <= 0.65 and z_a <= 0.85) or (z_rms <= -0.95 and z_a <= -0.15):
         vocal_mode = "whisper"
         mode_intensity = float(np.clip(0.55 + 0.22 * max(0.0, -z_rms), 0.45, 0.90))
-    elif emotion == "fear" and z_a >= 0.55 and (flags["fear_cue"] > 0.5 or z_f0 >= 0.70):
+    elif emotion == "fear" and z_a >= 0.55 and (s_fear >= 1.75 or z_f0 >= 0.70):
         vocal_mode = "tremor"
         mode_intensity = float(np.clip(0.40 + 0.18 * z_a, 0.35, 0.75))
     elif (not is_mono) and emotion == "anger" and z_d >= 0.65 and z_f0 <= -0.35:
@@ -416,7 +528,6 @@ def decode_prosody_to_tags(
 
     pace_scale = float(np.clip(1.0 + 0.08 * z_rate, 0.82, 1.25))
     # Keep narrator narration/attribution pitch neutral (plus Glokta Rule on internal_monologue)
-    # so short incises (`a expliqué X.`) never receive sudden baritone F0 overrides!
     f0_shift_st = (
         0.0
         if (is_mono or kind in ("narration", "attribution"))
@@ -448,7 +559,7 @@ def compute_attribution_confidence(
     node: ProsodyNodeInput,
     flags: Dict[str, float],
 ) -> Tuple[float, str, List[str]]:
-    """Score speaker-attribution certainty (`0..1` + band + French reasons) from DAG & lexical signals."""
+    """Score speaker-attribution certainty (`0..1` + band + French reasons) from DAG & semantic signals."""
     kind = (node.segment_kind or "narration").strip().lower()
     spk = (node.speaker_id or "").strip().lower()
     src = (node.attribution_source or "").strip().lower()
@@ -519,7 +630,6 @@ def load_paired_jsonl_dataset(jsonl_path: str | Path) -> Tuple[List[ProsodyNodeI
         for line in Path(jsonl_path).read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    # Group by chapter to compute exact pause_before_ms / pause_after_ms from adjacent spans
     by_ch: Dict[int, List[Dict[str, Any]]] = {}
     for r in raw_rows:
         ch = int(r.get("chapter", 0))
@@ -540,7 +650,6 @@ def load_paired_jsonl_dataset(jsonl_path: str | Path) -> Tuple[List[ProsodyNodeI
             en_vad = r.get("en_vad") or {}
             fr_vad = r.get("fr_vad") or {}
 
-            # Compute exact inter-node pause before & after ONLY when timestamps exist on both spans
             en_p_bef = 260.0
             en_p_aft = 260.0
             fr_p_aft = 260.0
@@ -628,7 +737,7 @@ class _ModeEnsemble:
 
         n_samples = int(X_tr.shape[0])
         min_leaf = max(4, min(20, n_samples // 25))
-        n_iter = 160 if n_samples >= 500 else 60
+        n_iter = 180 if n_samples >= 500 else 60
         q_iter = 90 if n_samples >= 500 else 40
 
         for tgt in TARGET_NAMES:
@@ -669,7 +778,6 @@ class _ModeEnsemble:
                 self.q15_models[tgt] = q15
                 self.q85_models[tgt] = q85
 
-        # Calibrate uncertainty normalization envelope on val (or train fallback)
         X_cal = X_val if (X_val is not None and len(X_val) >= 16) else X_tr
         _, unc_cal = self.predict_batch(X_cal)
         self.unc_lo = float(np.percentile(unc_cal, 10))
@@ -696,27 +804,159 @@ class _ModeEnsemble:
 
 
 class ENToFRProsodyTranslator:
-    """Dual-mode EN->FR Classical ML Prosody Translator with Calibrated Confidence Scoring."""
+    """Dual-mode EN->FR Classical ML Prosody Translator backed by local LaBSE semantic embeddings."""
 
-    def __init__(self, narrator_name: str = "dedicated_narrator", seed: int = 42) -> None:
+    def __init__(
+        self,
+        narrator_name: str = "dedicated_narrator",
+        seed: int = 42,
+        *,
+        labse_dir: Optional[str | Path] = None,
+        embedder: Optional[TextEmbedder] = None,
+        sem_pca_dim: int = 32,
+        embedder_device: str = "cpu",
+    ) -> None:
         self.narrator_name = narrator_name
         self.seed = seed
+        self.labse_dir: Optional[str] = str(labse_dir) if labse_dir is not None else None
+        self.sem_pca_dim: int = int(sem_pca_dim)
+        self.embedder_device: str = str(embedder_device)
+        self._embedder: Optional[TextEmbedder] = embedder
+        self.uses_embeddings: bool = bool(embedder is not None or self.labse_dir is not None)
+
+        # Learned lightweight semantic projection state (persisted in .pkl; weights stay external)
+        self.sem_pca_mean: Optional[np.ndarray] = None
+        self.sem_pca_components: Optional[np.ndarray] = None
+        self.proto_embeddings: Optional[np.ndarray] = None   # (1 + len(SEMANTIC_PROTO_KEYS), D)
+        self.proto_mu: Optional[np.ndarray] = None           # (len(SEMANTIC_PROTO_KEYS),)
+        self.proto_sd: Optional[np.ndarray] = None           # (len(SEMANTIC_PROTO_KEYS),)
+
         self.bilingual_ens = _ModeEnsemble(gbdt_weight=0.65, seed=seed)
-        self.fr_only_ens = _ModeEnsemble(gbdt_weight=0.60, seed=seed)
+        self.fr_only_ens = _ModeEnsemble(gbdt_weight=0.55, seed=seed)
         self.is_fitted: bool = False
         self.train_stats: Dict[str, Any] = {}
 
-    @staticmethod
-    def _build_matrices(nodes: Sequence[ProsodyNodeInput]) -> Tuple[np.ndarray, np.ndarray, List[Dict[str, float]]]:
+    def _resolve_embedder(self, override: Optional[TextEmbedder] = None) -> Optional[TextEmbedder]:
+        if override is not None:
+            return override
+        if self._embedder is not None:
+            return self._embedder
+        if self.uses_embeddings and self.labse_dir:
+            p = Path(self.labse_dir)
+            if p.is_dir():
+                self._embedder = LaBSETextEmbedder.get_cached(p, device=self.embedder_device)
+                return self._embedder
+        return None
+
+    def _encode_nodes(
+        self,
+        nodes: Sequence[ProsodyNodeInput],
+        embedder: TextEmbedder,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Encode FR-only embeddings AND bilingual (FR+EN) averaged embeddings."""
+        fr_texts = [build_semantic_context_text(nd, include_en=False) for nd in nodes]
+        emb_fr = embedder.encode(fr_texts).astype(np.float32)
+
+        has_any_en = any(bool((nd.en_text or "").strip()) for nd in nodes)
+        if has_any_en:
+            en_texts = [str(nd.en_text or nd.fr_text or ".").strip() for nd in nodes]
+            emb_en = embedder.encode(en_texts).astype(np.float32)
+            emb_bi = emb_fr.copy()
+            for i, nd in enumerate(nodes):
+                if (nd.en_text or "").strip():
+                    v = emb_fr[i] + emb_en[i]
+                    nrm = float(np.linalg.norm(v))
+                    emb_bi[i] = v / max(nrm, 1e-8)
+        else:
+            emb_bi = emb_fr
+        return emb_bi, emb_fr
+
+    def _semantic_proto_margins(self, emb: np.ndarray) -> np.ndarray:
+        """Compute raw cosine margin vs neutral anchor for each of the 7 acting prototypes."""
+        assert self.proto_embeddings is not None
+        # proto_embeddings[0] = neutral anchor, [1:] = SEMANTIC_PROTO_KEYS
+        sims = emb @ self.proto_embeddings.T  # (N, 1 + K)
+        return (sims[:, 1:] - sims[:, 0:1]).astype(np.float32)
+
+    def _fit_semantic_projection(self, emb_fr: np.ndarray, embedder: TextEmbedder) -> None:
+        from sklearn.decomposition import PCA
+
+        proto_texts = [SEMANTIC_PROTOTYPE_TEXTS["neutral"]] + [
+            SEMANTIC_PROTOTYPE_TEXTS[k] for k in SEMANTIC_PROTO_KEYS
+        ]
+        self.proto_embeddings = embedder.encode(proto_texts).astype(np.float32)
+        raw_margins = self._semantic_proto_margins(emb_fr)
+        self.proto_mu = raw_margins.mean(axis=0).astype(np.float32)
+        self.proto_sd = np.maximum(raw_margins.std(axis=0), 0.02).astype(np.float32)
+
+        n_comp = max(1, min(int(self.sem_pca_dim), int(emb_fr.shape[1]), int(emb_fr.shape[0]) - 1))
+        pca = PCA(n_components=n_comp, random_state=self.seed)
+        pca.fit(emb_fr)
+        self.sem_pca_mean = pca.mean_.astype(np.float32)
+        self.sem_pca_components = pca.components_.astype(np.float32)
+
+    def _project_embeddings(self, emb: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Return `(pca_feats [N, C], proto_z [N, 7])`."""
+        assert self.sem_pca_mean is not None and self.sem_pca_components is not None
+        assert self.proto_mu is not None and self.proto_sd is not None
+        pca_feats = ((emb - self.sem_pca_mean[None, :]) @ self.sem_pca_components.T).astype(np.float32)
+        margins = self._semantic_proto_margins(emb)
+        proto_z = np.clip((margins - self.proto_mu[None, :]) / self.proto_sd[None, :], -4.0, 4.0).astype(np.float32)
+        return pca_feats, proto_z
+
+    def _build_matrices(
+        self,
+        nodes: Sequence[ProsodyNodeInput],
+        *,
+        emb_bi: Optional[np.ndarray] = None,
+        emb_fr: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, np.ndarray, List[Dict[str, float]]]:
+        pca_bi: Optional[np.ndarray] = None
+        pca_fr: Optional[np.ndarray] = None
+        proto_bi: Optional[np.ndarray] = None
+        proto_fr: Optional[np.ndarray] = None
+
+        if self.uses_embeddings and self.sem_pca_components is not None:
+            if emb_fr is not None:
+                pca_fr, proto_fr = self._project_embeddings(emb_fr)
+                if emb_bi is not None:
+                    pca_bi, proto_bi = self._project_embeddings(emb_bi)
+                else:
+                    pca_bi, proto_bi = pca_fr, proto_fr
+            else:
+                # Graceful zero-semantic fallback if model dir unavailable at test time
+                c = int(self.sem_pca_components.shape[0])
+                pca_fr = np.zeros((len(nodes), c), dtype=np.float32)
+                pca_bi = pca_fr
+                proto_fr = np.zeros((len(nodes), len(SEMANTIC_PROTO_KEYS)), dtype=np.float32)
+                proto_bi = proto_fr
+
         text_rows: List[np.ndarray] = []
         bi_rows: List[np.ndarray] = []
         flags_list: List[Dict[str, float]] = []
-        for nd in nodes:
-            t_vec, fl = extract_text_cues(nd)
-            e_vec = extract_en_acoustic_features(nd, fl)
-            text_rows.append(t_vec)
-            bi_rows.append(np.concatenate([e_vec, t_vec], axis=0))
-            flags_list.append(fl)
+        for i, nd in enumerate(nodes):
+            sem_map_fr: Optional[Dict[str, float]] = None
+            sem_map_bi: Optional[Dict[str, float]] = None
+            if proto_fr is not None and proto_bi is not None:
+                sem_map_fr = {k: float(proto_fr[i, j]) for j, k in enumerate(SEMANTIC_PROTO_KEYS)}
+                sem_map_bi = {k: float(proto_bi[i, j]) for j, k in enumerate(SEMANTIC_PROTO_KEYS)}
+            t_vec_fr, fl_fr = extract_text_cues(nd, semantic_scores=sem_map_fr)
+            t_vec_bi, fl_bi = (
+                extract_text_cues(nd, semantic_scores=sem_map_bi)
+                if sem_map_bi is not None
+                else (t_vec_fr, fl_fr)
+            )
+            e_vec = extract_en_acoustic_features(nd, fl_bi)
+
+            if pca_fr is not None and pca_bi is not None:
+                row_fr = np.concatenate([t_vec_fr, pca_fr[i]], axis=0)
+                row_bi = np.concatenate([e_vec, t_vec_bi, pca_bi[i]], axis=0)
+            else:
+                row_fr = t_vec_fr
+                row_bi = np.concatenate([e_vec, t_vec_bi], axis=0)
+            text_rows.append(row_fr)
+            bi_rows.append(row_bi)
+            flags_list.append(fl_bi if nd.has_en_audio else fl_fr)
         return np.stack(bi_rows, axis=0), np.stack(text_rows, axis=0), flags_list
 
     def fit(
@@ -725,13 +965,28 @@ class ENToFRProsodyTranslator:
         train_targets: Dict[str, np.ndarray],
         *,
         val_nodes: Optional[Sequence[ProsodyNodeInput]] = None,
+        embedder: Optional[TextEmbedder] = None,
     ) -> "ENToFRProsodyTranslator":
         enriched_tr = enrich_sequence_context(train_nodes)
-        X_bi_tr, X_fr_tr, _ = self._build_matrices(enriched_tr)
+        emb_inst = self._resolve_embedder(override=embedder)
+
+        emb_bi_tr = emb_fr_tr = None
+        emb_bi_va = emb_fr_va = None
+        if emb_inst is not None:
+            self.uses_embeddings = True
+            emb_bi_tr, emb_fr_tr = self._encode_nodes(enriched_tr, emb_inst)
+            self._fit_semantic_projection(emb_fr_tr, emb_inst)
+            if val_nodes:
+                enriched_va_tmp = enrich_sequence_context(val_nodes)
+                emb_bi_va, emb_fr_va = self._encode_nodes(enriched_va_tmp, emb_inst)
+        else:
+            self.uses_embeddings = False
+
+        X_bi_tr, X_fr_tr, _ = self._build_matrices(enriched_tr, emb_bi=emb_bi_tr, emb_fr=emb_fr_tr)
         X_bi_va, X_fr_va = None, None
         if val_nodes:
             enriched_va = enrich_sequence_context(val_nodes)
-            X_bi_va, X_fr_va, _ = self._build_matrices(enriched_va)
+            X_bi_va, X_fr_va, _ = self._build_matrices(enriched_va, emb_bi=emb_bi_va, emb_fr=emb_fr_va)
 
         self.bilingual_ens.fit(X_bi_tr, train_targets, X_val=X_bi_va)
         self.fr_only_ens.fit(X_fr_tr, train_targets, X_val=X_fr_va)
@@ -740,6 +995,8 @@ class ENToFRProsodyTranslator:
             "narrator_name": self.narrator_name,
             "n_train": len(train_nodes),
             "n_val": len(val_nodes) if val_nodes else 0,
+            "uses_embeddings": self.uses_embeddings,
+            "sem_pca_dim": int(self.sem_pca_components.shape[0]) if self.sem_pca_components is not None else 0,
             "bi_unc_envelope": [round(self.bilingual_ens.unc_lo, 4), round(self.bilingual_ens.unc_hi, 4)],
             "fr_unc_envelope": [round(self.fr_only_ens.unc_lo, 4), round(self.fr_only_ens.unc_hi, 4)],
         }
@@ -760,13 +1017,11 @@ class ENToFRProsodyTranslator:
         reasons: List[str] = []
         score = 0.94 if bilingual else 0.80
 
-        # 1. Calibrated ensemble/quantile uncertainty penalty
         u_pen = 0.34 * min(1.2, u_norm)
         score -= u_pen
         if u_norm >= 0.78:
             reasons.append("Incertitude prosodique élevée (variance inter-modèles)")
 
-        # 2. Bilingual EN<->FR alignment & cue consistency checks
         if bilingual:
             if node.en_match_ratio < 0.85:
                 score -= 0.14
@@ -781,19 +1036,16 @@ class ENToFRProsodyTranslator:
                 score -= 0.08
                 reasons.append("Mode FR seul sans référence audio anglaise")
 
-        # 3. High-stakes acting tag without explicit lexical/punctuation anchor
         high_stakes_emo = decoded["emotion"] in ("anger", "fear", "ironic")
         high_stakes_mode = decoded["vocal_mode"] in ("shout", "whisper", "tremor")
         if (high_stakes_emo or high_stakes_mode) and flags["any_explicit_cue"] < 0.5 and flags["has_excl"] < 0.5:
             score -= 0.13
-            reasons.append("Tag expressif fort sans verbe d'incise explicite")
+            reasons.append("Tag expressif fort sans ancre sémantique ou d'incise explicite")
 
-        # 4. Very short dialogue turn ambiguity
         if (node.segment_kind or "").lower() == "dialogue" and flags["words"] <= 4.0 and flags["any_explicit_cue"] < 0.5:
             score -= 0.09
             reasons.append("Réplique très courte : intention potentiellement ambiguë")
 
-        # 5. Explicit anchor or calm narration confirmation bonus
         if flags["any_explicit_cue"] > 0.5 and u_norm < 0.70:
             score += 0.06
         elif (node.segment_kind or "").lower() == "narration" and decoded["emotion"] == "neutral" and decoded["vocal_mode"] == "normal" and u_norm < 0.50:
@@ -803,7 +1055,7 @@ class ENToFRProsodyTranslator:
         if conf >= 0.75:
             band = "green"
             if not reasons:
-                reasons.append("Consensus fort (narration ou indices explicites concordants)")
+                reasons.append("Consensus fort (narration ou indices sémantiques concordants)")
         elif conf >= 0.55:
             band = "orange"
             if not reasons:
@@ -819,6 +1071,7 @@ class ENToFRProsodyTranslator:
         nodes: Sequence[ProsodyNodeInput],
         *,
         force_fr_only: bool = False,
+        embedder: Optional[TextEmbedder] = None,
     ) -> List[TranslatedBlockPrediction]:
         """Predict FR prosody + Studio tags + calibrated confidence for a full chapter sequence."""
         if not self.is_fitted:
@@ -827,7 +1080,13 @@ class ENToFRProsodyTranslator:
             return []
 
         enriched = enrich_sequence_context(nodes)
-        X_bi, X_fr, flags_list = self._build_matrices(enriched)
+        emb_bi = emb_fr = None
+        if self.uses_embeddings:
+            emb_inst = self._resolve_embedder(override=embedder)
+            if emb_inst is not None:
+                emb_bi, emb_fr = self._encode_nodes(enriched, emb_inst)
+
+        X_bi, X_fr, flags_list = self._build_matrices(enriched, emb_bi=emb_bi, emb_fr=emb_fr)
 
         bi_preds, bi_unc = self.bilingual_ens.predict_batch(X_bi)
         fr_preds, fr_unc = self.fr_only_ens.predict_batch(X_fr)
@@ -843,7 +1102,6 @@ class ENToFRProsodyTranslator:
             attr_conf, attr_band, attr_reasons = compute_attribution_confidence(nd, flags_list[i])
             conf = min(pros_conf, attr_conf)
             band = "green" if conf >= 0.75 else ("orange" if conf >= 0.55 else "red")
-            # Combine attribution warnings first when speaker identity is uncertain
             comb_reasons = list(attr_reasons) + [
                 r for r in pros_reasons if not (attr_reasons and r.startswith("Consensus fort"))
             ]
@@ -885,12 +1143,14 @@ class ENToFRProsodyTranslator:
         self,
         test_nodes: Sequence[ProsodyNodeInput],
         test_targets: Dict[str, np.ndarray],
+        *,
+        embedder: Optional[TextEmbedder] = None,
     ) -> Dict[str, Any]:
         """Evaluate bilingual EN->FR ML vs FR-only ML vs raw 1:1 EN copy + confidence calibration."""
         from scipy.stats import pearsonr, spearmanr
 
-        preds_bi = self.predict_sequence(test_nodes, force_fr_only=False)
-        preds_fr = self.predict_sequence(test_nodes, force_fr_only=True)
+        preds_bi = self.predict_sequence(test_nodes, force_fr_only=False, embedder=embedder)
+        preds_fr = self.predict_sequence(test_nodes, force_fr_only=True, embedder=embedder)
 
         def _metrics(y_true: np.ndarray, y_pred: np.ndarray) -> Dict[str, float]:
             mae = float(np.mean(np.abs(y_true - y_pred)))
@@ -898,7 +1158,6 @@ class ENToFRProsodyTranslator:
             rho = float(spearmanr(y_true, y_pred)[0]) if np.std(y_pred) > 1e-8 and np.std(y_true) > 1e-8 else 0.0
             return {"mae": round(mae, 4), "r": round(r, 4), "rho": round(rho, 4)}
 
-        # Map predictions back to target keys
         bi_arrs = {
             "fr_z_rms": np.array([p.fr_z_rms for p in preds_bi], dtype=np.float32),
             "fr_z_f0": np.array([p.fr_z_f0 for p in preds_bi], dtype=np.float32),
@@ -935,7 +1194,6 @@ class ENToFRProsodyTranslator:
                 "raw_en_copy": _metrics(test_targets[k], en_copy[k]),
             }
 
-        # Confidence calibration check: composite normalized prosody MAE per prosody band
         comp_err = (
             np.abs(test_targets["fr_z_rms"] - bi_arrs["fr_z_rms"])
             + np.abs(test_targets["fr_z_a"] - bi_arrs["fr_z_a"])
@@ -950,7 +1208,6 @@ class ENToFRProsodyTranslator:
                 "composite_mae": round(float(np.mean(comp_err[idxs])), 4) if idxs else None,
             }
 
-        # Pause MAE in raw milliseconds for human readability
         gt_pause_ms = np.expm1(test_targets["fr_log_pause_after_ms"])
         bi_pause_ms = np.array([p.fr_pause_after_ms for p in preds_bi], dtype=np.float32)
         en_pause_ms = np.array([nd.en_pause_after_ms for nd in test_nodes], dtype=np.float32)
@@ -964,6 +1221,16 @@ class ENToFRProsodyTranslator:
             },
             "confidence_calibration": bands,
         }
+
+    def __getstate__(self) -> Dict[str, Any]:
+        # Never pickle heavy live PyTorch LaBSE weights inside .pkl!
+        state = dict(self.__dict__)
+        state["_embedder"] = None
+        return state
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._embedder = None
 
     def save(self, path: str | Path) -> Path:
         p = Path(path)

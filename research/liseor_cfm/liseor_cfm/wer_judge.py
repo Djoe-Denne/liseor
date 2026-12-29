@@ -109,6 +109,156 @@ def word_error_rate(ref: str, hyp: str) -> Tuple[float, int, int]:
     return float(edits) / float(len(r)), int(edits), len(r)
 
 
+# French archiphoneme folding so subtle dialectal / espeak vs Whisper spelling pairs
+# (`e/ɛ`, `o/ɔ`, `ø/œ`, `a/ɑ`, `ɛ̃/œ̃`) are treated as homophonous during QC triage.
+_ARCHIPHONEME_MAP = {
+    "ɛ": "e",
+    "ɔ": "o",
+    "œ": "ø",
+    "ɑ": "a",
+    "œ̃": "ɛ̃",
+    "ə": "ø",
+}
+
+_FR_DIGITS = {
+    "0": "zéro", "1": "un", "2": "deux", "3": "trois", "4": "quatre",
+    "5": "cinq", "6": "six", "7": "sept", "8": "huit", "9": "neuf",
+    "10": "dix", "11": "onze", "12": "douze", "13": "treize", "14": "quatorze",
+    "15": "quinze", "16": "seize", "20": "vingt", "30": "trente",
+    "40": "quarante", "50": "cinquante", "60": "soixante", "100": "cent",
+    "1000": "mille",
+}
+
+
+def _tokenize_fr_with_surface(text: str) -> Tuple[List[str], List[str]]:
+    """Return `(norm_keys, accented_surface_words)` aligned 1-to-1 for French G2P QC.
+
+    Preserves French accents (`é/è/ê/à/ç`) and elisions (`s'`, `l'`, `j'`) in `surface` so
+    `FrenchG2P` / `espeak-ng` pronounces French words natively instead of spelling letters or
+    falling back to English on stripped stems (`volees`, `plantee`, `s`).
+    """
+    t = text.replace("’", "'").replace("œ", "oe").replace("æ", "ae")
+    raw_tokens = re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿ0-9']+", t)
+    norms: List[str] = []
+    surfaces: List[str] = []
+    for tok in raw_tokens:
+        low = tok.lower()
+        # Keep French elision attached to the following word in surface (`s'en` -> 1 token)
+        # OR if split on apostrophe for alignment, track joined surface cleanly.
+        nfd = "".join(c for c in unicodedata.normalize("NFD", low) if unicodedata.category(c) != "Mn")
+        key = re.sub(r"[^a-z0-9]", "", nfd)
+        if not key:
+            continue
+        norms.append(key)
+        surfaces.append(low)
+    return norms, surfaces
+
+
+def _fold_fr_phonemes(surface_words: Sequence[str], g2p: Any) -> List[str]:
+    """Phonemize accented French surface words and fold near-homophonous French vowel pairs."""
+    expanded = " ".join(_FR_DIGITS.get(w, w) for w in surface_words if w)
+    if not expanded:
+        return []
+    out: List[str] = []
+    for wp in g2p.phonemize_words(expanded):
+        for ph in wp.phonemes:
+            if not ph or ph.startswith("<"):
+                continue
+            out.append(_ARCHIPHONEME_MAP.get(ph, ph))
+    return out
+
+
+def _seq_edit_distance(a: Sequence[str], b: Sequence[str]) -> int:
+    if not a:
+        return len(b)
+    if not b:
+        return len(a)
+    dp = list(range(len(b) + 1))
+    for i, xa in enumerate(a, start=1):
+        prev = dp[0]
+        dp[0] = i
+        for j, xb in enumerate(b, start=1):
+            cur = dp[j]
+            cost = 0 if xa == xb else 1
+            dp[j] = min(dp[j] + 1, dp[j - 1] + 1, prev + cost)
+            prev = cur
+    return int(dp[-1])
+
+
+def compute_phonemic_qc_diff(
+    ref_text: str,
+    hyp_text: str,
+    g2p: Optional[Any] = None,
+    *,
+    per_threshold: float = 0.22,
+) -> Dict[str, Any]:
+    """Align Whisper `hyp_text` against `ref_text` and filter out French homophones via G2P.
+
+    Preserves French accents and apostrophes during G2P conversion so homophones
+    (`"deux"`/`"2"`, `"s'en mettre"`/`"cent mètres"`, `"regardées"`/`"regardés"`,
+    `"l'Épine et"`/`"l'épiner"`) are cleanly filtered while genuine mispronunciations
+    are isolated with exact IPA diffs and ref-word offsets for Studio UI triage.
+    """
+    import difflib
+    from .phonemes import FrenchG2P
+
+    g2p_inst = g2p if g2p is not None else FrenchG2P(backend="auto")
+    ref_keys, ref_surf = _tokenize_fr_with_surface(ref_text)
+    hyp_keys, hyp_surf = _tokenize_fr_with_surface(hyp_text)
+
+    sm = difflib.SequenceMatcher(None, ref_keys, hyp_keys, autojunk=False)
+    raw_word_edits = 0
+    homophones_filtered = 0
+    issues: List[Dict[str, Any]] = []
+
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        span_edits = max(i2 - i1, j2 - j1)
+        raw_word_edits += span_edits
+        ref_span_surf = ref_surf[i1:i2]
+        hyp_span_surf = hyp_surf[j1:j2]
+        ref_phrase = " ".join(ref_span_surf).strip()
+        hyp_phrase = " ".join(hyp_span_surf).strip()
+
+        ref_phs = _fold_fr_phonemes(ref_span_surf, g2p_inst)
+        hyp_phs = _fold_fr_phonemes(hyp_span_surf, g2p_inst)
+        ph_edits = _seq_edit_distance(ref_phs, hyp_phs)
+        denom = max(len(ref_phs), len(hyp_phs), 1)
+        per = float(ph_edits) / float(denom)
+
+        # Exact homophones (0 edits) or subtle single-schwa/liaison diffs (PER <= threshold) are filtered out
+        is_homophone = (ph_edits == 0) or (per <= per_threshold and not (len(ref_phs) == 0 or len(hyp_phs) == 0))
+        if is_homophone:
+            homophones_filtered += span_edits
+        else:
+            issues.append(
+                {
+                    "tag": tag,
+                    "ref_phrase": ref_phrase,
+                    "hyp_phrase": hyp_phrase,
+                    "ref_word_start": int(i1),
+                    "ref_word_end": int(i2),
+                    "ref_ipa": " ".join(ref_phs),
+                    "hyp_ipa": " ".join(hyp_phs),
+                    "phoneme_edits": int(ph_edits),
+                    "per_pct": round(per * 100.0, 1),
+                }
+            )
+
+    wer, edits, n_ref = word_error_rate(ref_text, hyp_text)
+    status = "mismatch" if issues else ("homophone_only" if raw_word_edits > 0 else "clean")
+    return {
+        "status": status,
+        "raw_wer_pct": round(wer * 100.0, 2),
+        "raw_edits": int(edits),
+        "ref_words": int(n_ref),
+        "homophones_filtered": int(homophones_filtered),
+        "phonemic_issue_count": len(issues),
+        "issues": issues,
+    }
+
+
 def evaluate_wavs_wer(
     wav_dir: Path,
     *,

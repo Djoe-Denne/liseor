@@ -258,6 +258,8 @@ class DirectorPatch:
     pause_before_ms: Optional[int] = None
     pause_after_ms: Optional[int] = None
     breath_before_ms: Optional[int] = None
+    # Generic clause-punctuation pause multiplier (e.g. 0.5x crisp staccato, 1.8x slow dramatic)
+    clause_pause_scale: Optional[float] = None
 
 
 def _contamination_strength(perspective: str, distance_nodes: int, is_incise: bool) -> float:
@@ -692,30 +694,33 @@ class DagToScoreCompiler:
                     is_ellipsis = ("…" in wp.trailing_punct) or ("..." in wp.trailing_punct)
                     is_sentence_end = any(c in wp.trailing_punct for c in ".!?") and not is_ellipsis
                     is_clause = any(c in wp.trailing_punct for c in ",;:")
-                    staccato_repeat = (
-                        is_clause
-                        and (not is_last_word)
-                        and len(wp.surface) <= 6
-                        and wp.surface.lower() == words[w_idx + 1].surface.lower()
+                    clause_scale = (
+                        float(np.clip(patch.clause_pause_scale, 0.25, 2.50))
+                        if (patch and patch.clause_pause_scale is not None)
+                        else 1.0
                     )
+                    has_explicit_clause_scale = is_clause and abs(clause_scale - 1.0) >= 0.05
                     pause_ms = 0.0
                     if is_ellipsis:
                         pause_ms = 280.0
                     elif is_sentence_end and (not is_last_word or (self.natural_punct_pauses and idx + 1 < len(nodes))):
                         pause_ms = 300.0
-                    elif staccato_repeat:
-                        # Crisp rhythmic beat for repeated onomatopoeia (`Boum, boum, boum.`)
-                        pause_ms = 130.0
                     elif is_clause:
-                        # Snappy comma pause inside urgent/barked dialogue vs calm literary pause.
+                        # Snappy comma pause inside urgent/barked dialogue vs calm literary pause,
+                        # modulated generically by operator/LLM `clause_pause_scale` when requested.
                         urgent_clause = (kind == "dialogue") and (
                             float(mode[_MODE_IDX["shout"]]) >= 0.50 or float(idiolect[0]) >= 1.10
                         )
-                        pause_ms = 65.0 if urgent_clause else 170.0
+                        base_clause_ms = 65.0 if urgent_clause else 170.0
+                        pause_ms = base_clause_ms * clause_scale
                     if pause_ms > 0.0:
-                        use_free_dur = self.natural_punct_pauses and (not staccato_repeat) and not (
-                            is_clause and kind == "dialogue" and (
-                                float(mode[_MODE_IDX["shout"]]) >= 0.50 or float(idiolect[0]) >= 1.10
+                        use_free_dur = (
+                            self.natural_punct_pauses
+                            and (not has_explicit_clause_scale)
+                            and not (
+                                is_clause
+                                and kind == "dialogue"
+                                and (float(mode[_MODE_IDX["shout"]]) >= 0.50 or float(idiolect[0]) >= 1.10)
                             )
                         )
                         _append_sil(
