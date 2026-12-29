@@ -772,6 +772,74 @@ class TestProsodyTranslatorAndStudioCPU(unittest.TestCase):
             self.assertEqual(b1_after["tags"]["pause_after_ms"], 777)
             self.assertGreaterEqual(res_box["out"]["skipped_concurrent_edits"], 1)
 
+    def test_dead_vocal_mode_support_guard_prevents_ood_whisper_and_shout(self) -> None:
+        from liseor_cfm.config import VOCAL_MODE_AXES
+        from liseor_cfm.studio_server import (
+            MockStudioBackend,
+            compile_studio_block_to_plan,
+            load_vocal_mode_support,
+        )
+
+        m_idx = {name: i for i, name in enumerate(VOCAL_MODE_AXES)}
+        backend = MockStudioBackend()
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            ckpt_p = td_p / "ckpt_best_ema.pt"
+            ckpt_p.write_bytes(b"fake")
+            (td_p / "g2_diagnostic.json").write_text(
+                json.dumps({
+                    "metrics": {
+                        "vocal_modes": {
+                            "normal": {"max": 1.0, "gt_03_frac": 0.90},
+                            "whisper": {"max": 0.32, "gt_03_frac": 0.0005},
+                            "shout": {"max": 0.0, "gt_03_frac": 0.0},
+                            "gravel": {"max": 1.0, "gt_03_frac": 0.47},
+                            "tremor": {"max": 0.52, "gt_03_frac": 0.03},
+                            "breathy": {"max": 0.38, "gt_03_frac": 0.002},
+                        }
+                    }
+                }),
+                encoding="utf-8",
+            )
+            sup = load_vocal_mode_support(ckpt_p)
+            self.assertIsNotNone(sup)
+            assert sup is not None
+
+            # Dead whisper -> clamped <= 0.20 (never 0.85 OOD), energy steered smoothly into safe [-1.05, 0]
+            wh_blk = {
+                "block_id": "b_wh",
+                "index": 0,
+                "text": "Chut, personne ne doit entendre.",
+                "segment_kind": "dialogue",
+                "tags": {"vocal_mode": "whisper", "vocal_mode_intensity": 0.85, "energy_z": -1.6},
+            }
+            p_wh = compile_studio_block_to_plan(wh_blk, compiler=backend.compiler, cast=backend.cast, vocal_mode_support=sup)
+            speech_wh = [st for st in p_wh.steps if not st.symbol.startswith("<")]
+            self.assertLessEqual(float(speech_wh[0].vocal_mode[m_idx["whisper"]]), 0.20 + 1e-6)
+            self.assertLessEqual(float(speech_wh[0].vocal_mode[m_idx["breathy"]]), 0.20 + 1e-6)
+            self.assertGreaterEqual(float(speech_wh[0].energy_override_z or 0.0), -1.05 - 1e-6)
+            self.assertLess(float(speech_wh[0].energy_override_z or 0.0), -0.5)
+
+            # Dead shout -> clamped to 0.0 (observed_max=0), channeled into live energy/f0/gravel
+            sh_blk = {
+                "block_id": "b_sh",
+                "index": 1,
+                "text": "Reculez devant la porte !",
+                "segment_kind": "dialogue",
+                "tags": {"vocal_mode": "shout", "vocal_mode_intensity": 0.80, "energy_z": 0.0, "f0_shift_st": 0.0},
+            }
+            p_sh = compile_studio_block_to_plan(sh_blk, compiler=backend.compiler, cast=backend.cast, vocal_mode_support=sup)
+            speech_sh = [st for st in p_sh.steps if not st.symbol.startswith("<")]
+            self.assertAlmostEqual(float(speech_sh[0].vocal_mode[m_idx["shout"]]), 0.0, places=5)
+            self.assertGreater(float(speech_sh[0].vocal_mode[m_idx["gravel"]]), 0.2)
+            self.assertGreater(float(speech_sh[0].energy_override_z or 0.0), 0.7)
+            self.assertGreater(float(speech_sh[0].idiolect[1]), 1.0)
+
+            # Live multi-speaker+EARS support -> passes full whisper/shout through uncapped
+            live_sup = {k: {"max": 1.0, "gt_03_frac": 0.15} for k in VOCAL_MODE_AXES}
+            p_live = compile_studio_block_to_plan(wh_blk, compiler=backend.compiler, cast=backend.cast, vocal_mode_support=live_sup)
+            self.assertAlmostEqual(float(p_live.steps[1].vocal_mode[m_idx["whisper"]]), 0.85, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

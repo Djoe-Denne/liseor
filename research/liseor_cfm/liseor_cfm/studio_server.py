@@ -170,12 +170,43 @@ def compute_block_cache_key(block: Dict[str, Any], backend_tag: str) -> str:
     return hashlib.sha256(raw).hexdigest()[:20]
 
 
+def load_vocal_mode_support(checkpoint_path: Optional[Path]) -> Optional[Dict[str, Dict[str, float]]]:
+    """Read observed per-axis `vocal_mode` training support from `g2_diagnostic.json` beside a checkpoint.
+
+    Prevents single-speaker audiobook checkpoints (where ACX dynamic compression leaves
+    `whisper`/`shout`/`breathy` near zero during training) from receiving out-of-distribution
+    conditioning vectors (e.g. `whisper=0.85`) that destabilize the CFM velocity field.
+    """
+    if checkpoint_path is None:
+        return None
+    diag_p = Path(checkpoint_path).parent / "g2_diagnostic.json"
+    if not diag_p.is_file():
+        return None
+    try:
+        raw = json.loads(diag_p.read_text(encoding="utf-8"))
+        vm = (raw.get("metrics") or {}).get("vocal_modes")
+        if not isinstance(vm, dict) or not vm:
+            return None
+        out: Dict[str, Dict[str, float]] = {}
+        for axis in VOCAL_MODE_AXES:
+            entry = vm.get(axis)
+            if isinstance(entry, dict):
+                out[axis] = {
+                    "max": max(0.0, float(entry.get("max", 0.0))),
+                    "gt_03_frac": max(0.0, float(entry.get("gt_03_frac", 0.0))),
+                }
+        return out or None
+    except Exception:
+        return None
+
+
 def compile_studio_block_to_plan(
     block: Dict[str, Any],
     *,
     compiler: DagToScoreCompiler,
     cast: Dict[str, CharacterProfile],
     include_pause_after: bool = False,
+    vocal_mode_support: Optional[Dict[str, Dict[str, float]]] = None,
 ) -> UtterancePlan:
     """Compile one Studio UI block dict into a surgical two-track `UtterancePlan`.
 
@@ -204,6 +235,42 @@ def compile_studio_block_to_plan(
     pause_before_ms = tags["pause_before_ms"]
     pause_after_ms = tags["pause_after_ms"]
     breath_before_ms = tags["breath_before_ms"]
+
+    # Guard against out-of-distribution dead vocal_mode axes (e.g. mono-speaker ACX books)
+    mode_vec = np.zeros(len(VOCAL_MODE_AXES), dtype=np.float32)
+    if vmode == "normal" or vmode_int <= 0.05:
+        mode_vec[_MODE_IDX["normal"]] = 1.0
+    else:
+        axis_sup = (vocal_mode_support or {}).get(vmode)
+        is_dead_axis = bool(axis_sup is not None and axis_sup.get("gt_03_frac", 1.0) < 0.01)
+        if is_dead_axis:
+            obs_max = max(0.0, float(axis_sup.get("max", 0.0)))
+            eff_v = min(vmode_int, min(0.20, obs_max * 0.6))
+            mode_vec[_MODE_IDX[vmode]] = eff_v
+            if vmode == "whisper":
+                energy_z = float(np.clip(min(energy_z, -0.75 * vmode_int), -1.05, 1.40))
+                pace_scale = float(np.clip(min(pace_scale, 0.94), 0.72, 1.35))
+                br_sup = (vocal_mode_support or {}).get("breathy")
+                if br_sup is not None and br_sup.get("gt_03_frac", 1.0) < 0.01:
+                    mode_vec[_MODE_IDX["breathy"]] = min(0.20, max(0.0, float(br_sup.get("max", 0.0))) * 0.6)
+                else:
+                    mode_vec[_MODE_IDX["breathy"]] = min(0.45, vmode_int * 0.45)
+            elif vmode == "shout":
+                energy_z = float(np.clip(max(energy_z, 1.05 * vmode_int), -1.05, 1.40))
+                if kind != "internal_monologue":
+                    f0_shift_st = float(np.clip(max(f0_shift_st, 1.5 * vmode_int), -3.5, 3.5))
+                    gr_sup = (vocal_mode_support or {}).get("gravel")
+                    if gr_sup is not None and gr_sup.get("gt_03_frac", 0.0) >= 0.05:
+                        mode_vec[_MODE_IDX["gravel"]] = min(0.45, 0.45 * vmode_int)
+            elif vmode == "breathy":
+                energy_z = float(np.clip(min(energy_z, -0.55 * vmode_int), -1.05, 1.40))
+            mode_vec[_MODE_IDX["normal"]] = max(0.0, 1.0 - float(mode_vec[1:].max()))
+        else:
+            eff_v = min(vmode_int, 0.85 if vmode == "shout" else 0.92)
+            mode_vec[_MODE_IDX[vmode]] = eff_v
+            if vmode == "whisper":
+                mode_vec[_MODE_IDX["breathy"]] = min(0.65, eff_v * 0.65)
+            mode_vec[_MODE_IDX["normal"]] = max(0.0, 1.0 - float(mode_vec[1:].max()))
 
     pron_overrides = tags["pronunciation_overrides"]
     stretches: List[Tuple[int, int, float]] = []
@@ -249,16 +316,6 @@ def compile_studio_block_to_plan(
         emo_vec[_EMO_IDX[emotion]] = emo_int
         emo_vec[_EMO_IDX["neutral"]] = max(0.0, 1.0 - emo_int)
         emo_vec /= max(float(emo_vec.sum()), 1e-6)
-
-    mode_vec = np.zeros(len(VOCAL_MODE_AXES), dtype=np.float32)
-    if vmode == "normal" or vmode_int <= 0.05:
-        mode_vec[_MODE_IDX["normal"]] = 1.0
-    else:
-        eff_v = min(vmode_int, 0.85 if vmode == "shout" else 0.92)
-        mode_vec[_MODE_IDX[vmode]] = eff_v
-        if vmode == "whisper":
-            mode_vec[_MODE_IDX["breathy"]] = min(0.65, eff_v * 0.65)
-        mode_vec[_MODE_IDX["normal"]] = max(0.0, 1.0 - eff_v)
 
     for st in plan.steps:
         st.emotion = emo_vec.copy()
@@ -361,7 +418,9 @@ class LiseorCFMStudioBackend:
             ck_fp = f"{self.checkpoint_path.resolve()}:{st.st_size}:{st.st_mtime_ns}"
         except OSError:
             ck_fp = str(self.checkpoint_path)
-        tag_raw = f"{ck_fp}|spk={speaker_key}|nfe={nfe}|cfg={cfg_scale}|t={temperature}|sw={sway_coef}|sol={solver}"
+        self._vocal_mode_support = load_vocal_mode_support(self.checkpoint_path)
+        sup_fp = json.dumps(self._vocal_mode_support or {}, sort_keys=True)
+        tag_raw = f"{ck_fp}|spk={speaker_key}|nfe={nfe}|cfg={cfg_scale}|t={temperature}|sw={sway_coef}|sol={solver}|sup={sup_fp}"
         self.backend_name = f"liseor_cfm_v2_{self.checkpoint_path.stem}_{hashlib.sha256(tag_raw.encode('utf-8')).hexdigest()[:8]}"
         self.device_name = device
         self._lock = threading.Lock()
@@ -442,7 +501,12 @@ class LiseorCFMStudioBackend:
         with self._lock:
             self._ensure_loaded()
             assert self._cfg is not None and self._compiler is not None
-            plan = compile_studio_block_to_plan(block, compiler=self._compiler, cast=self._cast)
+            plan = compile_studio_block_to_plan(
+                block,
+                compiler=self._compiler,
+                cast=self._cast,
+                vocal_mode_support=self._vocal_mode_support,
+            )
             arrs = plan.to_model_inputs(speaker_bank=self._emb_bank, speaker_emb_dim=self._cfg.cond.speaker_emb_dim)
             inputs = {k: torch.from_numpy(v) for k, v in arrs.items()}
             seed = int(block.get("seed", 42 + int(block.get("index", 0))))
