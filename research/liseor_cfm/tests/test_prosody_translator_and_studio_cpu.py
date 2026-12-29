@@ -1250,6 +1250,36 @@ class TestProsodyTranslatorAndStudioCPU(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    def test_synthesize_energy_override_preserves_predicted_f0_and_roughness_cpu(self) -> None:
+        import torch
+        from liseor_cfm.config import ModelConfig
+        from liseor_cfm.model import LiseorCFM
+
+        torch.manual_seed(0)
+        cfg = ModelConfig.tiny_audiovae_test(vocab_size=len(PhonemeVocab()))
+        model = LiseorCFM(cfg).eval()
+        # Bias prosody_predictor output away from 0.0 so zero-clamping is unambiguously caught
+        with torch.no_grad():
+            model.prosody_predictor.out_proj.bias.copy_(torch.tensor([-0.45, 0.10, 0.35]))
+
+        L = 6
+        base_inp = {
+            "token_ids": torch.tensor([8, 9, 10, 11, 12, 13], dtype=torch.long),
+            "archetype_ids": torch.full((L,), 3, dtype=torch.long),
+            "segment_kind_ids": torch.ones(L, dtype=torch.long),
+            "lang_ids": torch.zeros(L, dtype=torch.long),
+        }
+        out_none = model.synthesize(base_inp, nfe=2, seed=7)
+        self.assertTrue(torch.allclose(out_none["prosody"], torch.zeros_like(out_none["prosody"])))
+
+        # Passing ONLY energy_overrides must NOT zero-clamp F0 or roughness to 0.0!
+        en_inp = dict(base_inp)
+        en_inp["energy_overrides"] = torch.full((L,), 0.65, dtype=torch.float32)
+        out_en = model.synthesize(en_inp, nfe=2, seed=7)
+        self.assertTrue(torch.allclose(out_en["prosody"][..., 1], torch.full((1, L), 0.65), atol=1e-4))
+        self.assertGreater(float(out_en["prosody"][..., 0].abs().mean()), 0.15)
+        self.assertGreater(float(out_en["prosody"][..., 2].abs().mean()), 0.10)
+
 
 if __name__ == "__main__":
     unittest.main()

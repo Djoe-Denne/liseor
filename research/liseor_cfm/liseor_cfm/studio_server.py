@@ -310,11 +310,17 @@ def compile_studio_block_to_plan(
     persona = tags["persona"]
     active_spk = "narrator"
     eff_cast = cast
+    persona_roughness: Optional[float] = None
     if kind == "dialogue" and persona:
         active_spk = persona
         if persona not in cast:
             eff_cast = dict(cast)
             eff_cast[persona] = CharacterProfile(persona, archetype=persona)
+        p_prof = eff_cast[persona]
+        # Blend measured persona centroid F0 register with any manual user F0 slider adjustment
+        f0_shift_st = float(np.clip(float(p_prof.f0_rel_median_st) + f0_shift_st, -4.0, 4.0))
+        if p_prof.physical_gravel > 0.0:
+            persona_roughness = float(p_prof.physical_gravel)
 
     node_dict: Dict[str, Any] = {
         "node_id": int(block.get("index", 0)),
@@ -362,6 +368,8 @@ def compile_studio_block_to_plan(
         idio[0] = eff_pace
         idio[1] = f0_shift_st
         st.idiolect = idio
+        if persona_roughness is not None and not st.symbol.startswith("<"):
+            st.roughness_override = persona_roughness
 
     return plan
 
@@ -439,6 +447,7 @@ def _load_persona_bank_catalog(
     if "embedding" in narr_entry:
         emb_bank["narrator"] = np.asarray(narr_entry["embedding"], dtype=np.float32)
 
+    narr_f0_st = float(narr_entry.get("f0_rel_median_st", 0.0) or 0.0)
     personas_by_arch: Dict[str, Dict[str, Any]] = {}
     for k, v in pool.items():
         arch = str(v.get("archetype", "")).strip().lower()
@@ -446,7 +455,15 @@ def _load_persona_bank_catalog(
             continue
         if "embedding" in v:
             emb_bank[arch] = np.asarray(v["embedding"], dtype=np.float32)
-        cast[arch] = CharacterProfile(arch, archetype=arch)
+        if arch == "narrator_neutral":
+            rel_f0 = 0.0
+            rg_prior = 0.0
+        else:
+            raw_f0 = v.get("f0_rel_median_st")
+            rel_f0 = round(float(np.clip(0.65 * (float(raw_f0) - narr_f0_st), -3.2, 3.2)), 2) if raw_f0 is not None else 0.0
+            raw_rg = v.get("roughness_mean")
+            rg_prior = round(float(np.clip(float(raw_rg), 0.0, 0.50)), 3) if raw_rg is not None else 0.0
+        cast[arch] = CharacterProfile(arch, archetype=arch, f0_rel_median_st=rel_f0, physical_gravel=rg_prior)
         # Prefer explicit persona_bank entries (have train_spans) over legacy single-voice alias
         prev = personas_by_arch.get(arch)
         if prev is None or ("train_spans" in v and "train_spans" not in prev):

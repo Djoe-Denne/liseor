@@ -901,10 +901,11 @@ class LiseorCFM(nn.Module):
                 durations = torch.where(has_ovr, ovr_t.clamp(min=1), durations)
 
         # 2. Prosody handling: V2 uses sparse DAG overrides only (zero MSE exposure bias);
-        # legacy Mel uses ProsodyPredictor + surgical overrides.
+        # when any subset of axes is overridden (`has_any=True`), fill unspecified axes from
+        # `prosody_pred` rather than `0.0` so an energy override never clamps persona F0/roughness to 0.
         prosody_pred = self.prosody_predictor(h_enc, mask=token_mask)
         if self.use_prosody_override_mode:
-            pros_vals = torch.zeros(B, L, self.cfg.cond.prosody_dim, device=device, dtype=dtype)
+            pros_vals = prosody_pred.to(dtype).clone()
             has_any = torch.zeros(B, L, device=device, dtype=torch.bool)
             if "f0_overrides" in inputs and inputs["f0_overrides"] is not None:
                 f0_o = inputs["f0_overrides"].to(device=device, dtype=dtype) / float(self.cfg.audio.f0_st_scale)
@@ -927,7 +928,9 @@ class LiseorCFM(nn.Module):
                 m_rg = torch.isfinite(rg_o)
                 pros_vals[..., 2] = torch.where(m_rg, rg_o, pros_vals[..., 2])
                 has_any = has_any | m_rg
-            prosody_in = torch.cat([pros_vals, has_any.unsqueeze(-1).to(dtype)], dim=-1)
+            has_f = has_any.unsqueeze(-1).to(dtype)
+            pros_vals = pros_vals * has_f
+            prosody_in = torch.cat([pros_vals, has_f], dim=-1)
             prosody_out = pros_vals
         else:
             prosody = prosody_pred.clone()
