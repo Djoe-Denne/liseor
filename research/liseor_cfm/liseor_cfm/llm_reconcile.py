@@ -163,15 +163,19 @@ def build_escalation_windows(
     *,
     target_bands: Sequence[str] = ("red",),
     only_attribution_issues: bool = False,
+    include_all_dialogues: bool = False,
     context_radius: int = 3,
     max_targets_per_batch: int = 30,
 ) -> List[EscalationBatch]:
-    """Group low-confidence non-reviewed blocks into deduplicated `+-context_radius` scene batches."""
+    """Group low-confidence (or all dialogue) non-reviewed blocks into deduplicated `+-context_radius` batches."""
     band_set = {str(b).strip().lower() for b in target_bands}
     n = len(blocks)
     flagged: List[int] = []
     for i, blk in enumerate(blocks):
         if blk.get("reviewed"):
+            continue
+        if include_all_dialogues and str(blk.get("segment_kind") or "").strip().lower() in ("dialogue", "internal_monologue"):
+            flagged.append(i)
             continue
         if only_attribution_issues:
             ab = str(blk.get("attribution_band") or blk.get("confidence_band") or "green").lower()
@@ -290,22 +294,32 @@ def build_reconciliation_prompt(
         )
 
     return (
-        "You are an expert French literary audiobook director reconciling ONLY [TARGET] blocks.\n"
-        "Use the surrounding [CTX] blocks and the CastBible roster to verify and fix:\n"
+        "You are an expert French literary audiobook director reconciling and directing ONLY [TARGET] blocks.\n"
+        "Use the surrounding [CTX] blocks and the CastBible roster to verify speaker identity AND direct authentic acting subtext:\n"
         "1. `speaker_id`: canonical character id from the roster (never 'narrator' on spoken dialogue; use 'narrator' for narration/attribution).\n"
         "2. `segment_kind`: one of narration, dialogue, attribution, internal_monologue.\n"
         "3. `emotion`: one of neutral, anger, fear, sad, tense, ironic, warm.\n"
+        "   ACTING SUBTEXT RULE — Do NOT lazily leave spoken dialogue as `neutral` when the line carries attitude or intention!\n"
+        "   - `anger`: annoyance, impatience, blunt orders, reproaches, irritated pushback (even without '!').\n"
+        "   - `ironic`: sarcasm, dry wit, mockery, cynical comebacks, smug teasing.\n"
+        "   - `tense`: urgent pitch, probing questions, scheming, confrontation, danger.\n"
+        "   - `warm`: amused banter, bragging, playful teasing, camaraderie.\n"
+        "   - `sad`: weariness, resignation, dark or haunted memories.\n"
+        "   - `fear`: dread, unease, shock.\n"
+        "   - `neutral`: calm descriptive narration, attribution incises, or genuinely flat factual statements ONLY.\n"
         "4. `vocal_mode`: one of normal, shout, whisper, gravel, tremor, breathy "
         "(Glokta Rule: internal_monologue MUST NOT use shout or gravel).\n"
-        "5. `llm_confidence`: honest probability in [0.0, 1.0] (use < 0.70 if truly ambiguous even with context).\n"
-        "6. `rationale_fr`: concise 1-sentence justification in French.\n\n"
+        "5. `energy_delta`: numeric vocal energy offset in [-0.6, 0.8] (0.0 for calm narration/neutral; +0.3 to +0.8 for forceful/impatient/energetic dialogue; -0.6 to -0.2 for dry/weary/hushed dialogue).\n"
+        "6. `pace_delta`: numeric tempo multiplier in [0.90, 1.10] (1.0 for normal; 1.04-1.10 for brisk/impatient/urgent lines; 0.90-0.96 for heavy/weary/deliberate lines).\n"
+        "7. `llm_confidence`: honest probability in [0.0, 1.0] (use < 0.70 if truly ambiguous even with context).\n"
+        "8. `rationale_fr`: concise 1-sentence justification in French.\n\n"
         "CastBible Roster:\n"
         + "\n".join(roster_lines)
         + "\n\nScene Window:\n"
         + "\n".join(scene_lines)
         + "\n\nReturn strictly a JSON object: {\"decisions\": [{\"block_id\": ..., \"speaker_id\": ..., "
-        "\"segment_kind\": ..., \"emotion\": ..., \"vocal_mode\": ..., \"llm_confidence\": 0.0-1.0, \"rationale_fr\": ...}]} "
-        "containing ONE entry per [TARGET] block."
+        "\"segment_kind\": ..., \"emotion\": ..., \"vocal_mode\": ..., \"energy_delta\": 0.0, \"pace_delta\": 1.0, "
+        "\"llm_confidence\": 0.0-1.0, \"rationale_fr\": ...}]} containing ONE entry per [TARGET] block."
     )
 
 
@@ -318,6 +332,8 @@ class ReconcileDecision:
     vocal_mode: str
     llm_confidence: float
     rationale_fr: str
+    energy_delta: float = 0.0
+    pace_delta: float = 1.0
 
 
 @dataclass
@@ -374,6 +390,18 @@ def _parse_decisions_json(raw_text: str) -> List[ReconcileDecision]:
                 lc = 0.75
         except (TypeError, ValueError):
             lc = 0.75
+        try:
+            ed = float(it.get("energy_delta", 0.0))
+            if not math.isfinite(ed):
+                ed = 0.0
+        except (TypeError, ValueError):
+            ed = 0.0
+        try:
+            pd = float(it.get("pace_delta", 1.0))
+            if not math.isfinite(pd):
+                pd = 1.0
+        except (TypeError, ValueError):
+            pd = 1.0
         out.append(
             ReconcileDecision(
                 block_id=str(it["block_id"]).strip(),
@@ -383,6 +411,8 @@ def _parse_decisions_json(raw_text: str) -> List[ReconcileDecision]:
                 vocal_mode=str(it.get("vocal_mode") or "normal").strip().lower(),
                 llm_confidence=max(0.0, min(1.0, lc)),
                 rationale_fr=str(it.get("rationale_fr") or "").strip()[:240],
+                energy_delta=max(-0.8, min(0.9, ed)),
+                pace_delta=max(0.86, min(1.12, pd)),
             )
         )
     return out
@@ -424,6 +454,8 @@ class GeminiReconcileClient:
                             "segment_kind": {"type": "STRING", "enum": list(SEGMENT_KINDS)},
                             "emotion": {"type": "STRING", "enum": list(EMOTION_AXES)},
                             "vocal_mode": {"type": "STRING", "enum": list(VOCAL_MODE_AXES)},
+                            "energy_delta": {"type": "NUMBER"},
+                            "pace_delta": {"type": "NUMBER"},
                             "llm_confidence": {"type": "NUMBER"},
                             "rationale_fr": {"type": "STRING"},
                         },
@@ -611,14 +643,16 @@ def reconcile_studio_blocks(
     *,
     target_bands: Sequence[str] = ("red",),
     only_attribution_issues: bool = False,
+    include_all_dialogues: bool = False,
     context_radius: int = 3,
     max_targets_per_batch: int = 30,
 ) -> Dict[str, Any]:
-    """Run targeted LLM reconciliation in-place on low-confidence non-reviewed Studio blocks."""
+    """Run targeted LLM reconciliation in-place on low-confidence (or dialogue) non-reviewed Studio blocks."""
     batches = build_escalation_windows(
         blocks,
         target_bands=target_bands,
         only_attribution_issues=only_attribution_issues,
+        include_all_dialogues=include_all_dialogues,
         context_radius=context_radius,
         max_targets_per_batch=max_targets_per_batch,
     )
@@ -729,6 +763,11 @@ def reconcile_studio_blocks(
                 tags["vocal_mode_intensity"] = 0.0
             if new_kind == "internal_monologue":
                 tags["f0_shift_st"] = 0.0
+            if new_kind in ("dialogue", "internal_monologue"):
+                if abs(dec.energy_delta) >= 0.10:
+                    tags["energy_z"] = round(float(max(-1.0, min(1.0, dec.energy_delta))), 3)
+                if abs(dec.pace_delta - 1.0) >= 0.02:
+                    tags["pace_scale"] = round(float(max(0.86, min(1.12, dec.pace_delta))), 3)
             blk["tags"] = tags
 
             # Honest calibrated confidence using unified 0.75 / 0.55 thresholds

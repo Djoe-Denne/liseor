@@ -692,11 +692,20 @@ class DagToScoreCompiler:
                     is_ellipsis = ("…" in wp.trailing_punct) or ("..." in wp.trailing_punct)
                     is_sentence_end = any(c in wp.trailing_punct for c in ".!?") and not is_ellipsis
                     is_clause = any(c in wp.trailing_punct for c in ",;:")
+                    staccato_repeat = (
+                        is_clause
+                        and (not is_last_word)
+                        and len(wp.surface) <= 6
+                        and wp.surface.lower() == words[w_idx + 1].surface.lower()
+                    )
                     pause_ms = 0.0
                     if is_ellipsis:
                         pause_ms = 280.0
-                    elif is_sentence_end and not is_last_word:
+                    elif is_sentence_end and (not is_last_word or (self.natural_punct_pauses and idx + 1 < len(nodes))):
                         pause_ms = 300.0
+                    elif staccato_repeat:
+                        # Crisp rhythmic beat for repeated onomatopoeia (`Boum, boum, boum.`)
+                        pause_ms = 130.0
                     elif is_clause:
                         # Snappy comma pause inside urgent/barked dialogue vs calm literary pause.
                         urgent_clause = (kind == "dialogue") and (
@@ -704,7 +713,7 @@ class DagToScoreCompiler:
                         )
                         pause_ms = 65.0 if urgent_clause else 170.0
                     if pause_ms > 0.0:
-                        use_free_dur = self.natural_punct_pauses and not (
+                        use_free_dur = self.natural_punct_pauses and (not staccato_repeat) and not (
                             is_clause and kind == "dialogue" and (
                                 float(mode[_MODE_IDX["shout"]]) >= 0.50 or float(idiolect[0]) >= 1.10
                             )

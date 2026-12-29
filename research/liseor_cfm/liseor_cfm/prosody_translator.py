@@ -44,42 +44,22 @@ UNCERTAINTY_TARGETS: Tuple[str, ...] = ("fr_z_rms", "fr_z_a", "fr_log_pause_afte
 _SEG_KINDS_LOWER = tuple(s.lower() for s in SEGMENT_KINDS)
 _EMO_AXES_LOWER = tuple(e.lower() for e in EMOTION_AXES)
 
-# Generic literary French & English acting/speech-verb regexes (zero copyrighted names)
-_SHOUT_RE = re.compile(
-    r"\b(hurl\w*|cri[aeéè]\w*|aboy\w*|beugl\w*|braill\w*|gueul\w*|rug\w*|tonn\w*|éclat\w*|"
-    r"yell\w*|shout\w*|scream\w*|roar\w*|bark\w*|bellow\w*|snap\w*)\b",
-    re.IGNORECASE,
-)
-_WHISPER_RE = re.compile(
-    r"\b(murmur\w*|chuchot\w*|souffl\w*|susurr\w*|marmon\w*|basse voix|tout bas|chut|"
-    r"whisper\w*|mutter\w*|murmur\w*|hiss\w*|hush)\b",
-    re.IGNORECASE,
-)
-_ANGER_RE = re.compile(
-    r"\b(colère|furie\w*|rage\w*|grond\w*|menaç\w*|crach\w*|fureur|maudit\w*|haine|"
-    r"angr\w*|furious|snarl\w*|growl\w*|curse\w*|rage)\b",
-    re.IGNORECASE,
-)
-_FEAR_RE = re.compile(
-    r"\b(peur|terreur|paniqu\w*|trembl\w*|effroi|horreur|halet\w*|sanglot\w*|fuy\w*|courez|"
-    r"fear\w*|terror|panic\w*|trembl\w*|horr\w*|gasp\w*|dread)\b",
-    re.IGNORECASE,
-)
-_SAD_RE = re.compile(
-    r"\b(trist\w*|larm\w*|pleur\w*|douleur|chagrin|gémi\w*|soupir\w*|désespoir|mort|"
-    r"sad\w*|tear\w*|weep\w*|wept|grief|sigh\w*|mourn\w*|sorrow)\b",
-    re.IGNORECASE,
-)
-_IRONIC_RE = re.compile(
-    r"\b(rican\w*|ironi\w*|sarcast\w*|narquois\w*|moqu\w*|raill\w*|sourire froid|bien sûr|"
-    r"sneer\w*|mock\w*|sarcas\w*|ironic\w*|smirk\w*|scoff\w*)\b",
-    re.IGNORECASE,
-)
-_WARM_RE = re.compile(
-    r"\b(souri\w*|ri[rt]\w*|tendr\w*|douce\w*|doux|chaleur\w*|ami\w*|joie|heureu\w*|"
-    r"smil\w*|laugh\w*|warm\w*|gentl\w*|softly|fond\w*|joy)\b",
-    re.IGNORECASE,
-)
+# Separate FR vs EN literary cue regexes so English stems (`gasp*`, `fond*`, `hiss*`, `sad*`)
+# NEVER false-trigger on French words (`gaspillait`, `fond`, `hisser`, `sadique`)!
+_FR_SHOUT_RE = re.compile(r"\b(hurl\w*|cri[aeéè]\w*|aboy\w*|beugl\w*|braill\w*|gueul\w*|rug\w*|tonn\w*|éclat\w*)\b", re.IGNORECASE)
+_EN_SHOUT_RE = re.compile(r"\b(yell\w*|shout\w*|scream\w*|roar\w*|bark\w*|bellow\w*|snap\w*)\b", re.IGNORECASE)
+_FR_WHISPER_RE = re.compile(r"\b(murmur\w*|chuchot\w*|souffl\w*|susurr\w*|marmon\w*|basse voix|tout bas|chut)\b", re.IGNORECASE)
+_EN_WHISPER_RE = re.compile(r"\b(whisper\w*|mutter\w*|murmur\w*|hiss\w*|hush)\b", re.IGNORECASE)
+_FR_ANGER_RE = re.compile(r"\b(colère|furie\w*|rage\w*|grond\w*|menaç\w*|crach\w*|fureur|maudit\w*|haine)\b", re.IGNORECASE)
+_EN_ANGER_RE = re.compile(r"\b(angr\w*|furious|snarl\w*|growl\w*|curse\w*|rage)\b", re.IGNORECASE)
+_FR_FEAR_RE = re.compile(r"\b(peur|terreur|paniqu\w*|trembl\w*|effroi|horreur|halet\w*|sanglot\w*|fuy\w*|courez)\b", re.IGNORECASE)
+_EN_FEAR_RE = re.compile(r"\b(fear\w*|terror|panic\w*|trembl\w*|horr\w*|gasped|gasping|gasp|dread)\b", re.IGNORECASE)
+_FR_SAD_RE = re.compile(r"\b(trist\w*|larm\w*|pleur\w*|douleur|chagrin|gémi\w*|soupir\w*|désespoir|mort)\b", re.IGNORECASE)
+_EN_SAD_RE = re.compile(r"\b(sad\w*|tear\w*|weep\w*|wept|grief|sigh\w*|mourn\w*|sorrow)\b", re.IGNORECASE)
+_FR_IRONIC_RE = re.compile(r"\b(rican\w*|ironi\w*|sarcast\w*|narquois\w*|moqu\w*|raill\w*|sourire froid|bien sûr)\b", re.IGNORECASE)
+_EN_IRONIC_RE = re.compile(r"\b(sneer\w*|mock\w*|sarcas\w*|ironic\w*|smirk\w*|scoff\w*)\b", re.IGNORECASE)
+_FR_WARM_RE = re.compile(r"\b(souri\w*|ri[rt]\w*|tendr\w*|douce\w*|doux|chaleur\w*|ami\w*|joie|heureu\w*)\b", re.IGNORECASE)
+_EN_WARM_RE = re.compile(r"\b(smil\w*|laugh\w*|warm\w*|gentl\w*|softly|fond\w*|joy)\b", re.IGNORECASE)
 
 
 @dataclass
@@ -249,22 +229,26 @@ def extract_text_cues(node: ProsodyNodeInput) -> Tuple[np.ndarray, Dict[str, flo
     is_long = 1.0 if words >= 28 else 0.0
     log_words = math.log1p(words)
 
-    # Prevent cross-block cue bleed: scan own node + explicit speech_verb always,
-    # and include an adjacent block ONLY when current is `dialogue` and that neighbor is `attribution`.
-    cue_parts = [node.speech_verb, fr, en]
+    # Prevent cross-block cue bleed AND cross-language false positives (e.g. EN `gasp*` on FR `gaspillait`):
+    # scan FR cues strictly on FR text + speech_verb, and EN cues strictly on EN text.
+    fr_parts = [node.speech_verb, fr]
+    en_parts = [en]
     if kind == "dialogue":
         if (node.prev_kind or "").lower() == "attribution":
-            cue_parts.extend([node.prev_fr, node.prev_en])
+            fr_parts.append(node.prev_fr)
+            en_parts.append(node.prev_en)
         if (node.next_kind or "").lower() == "attribution":
-            cue_parts.extend([node.next_fr, node.next_en])
-    ctx_all = " ".join(p for p in cue_parts if p)
-    shout_cue = 1.0 if _SHOUT_RE.search(ctx_all) else 0.0
-    whisper_cue = 1.0 if _WHISPER_RE.search(ctx_all) else 0.0
-    anger_cue = 1.0 if _ANGER_RE.search(ctx_all) else 0.0
-    fear_cue = 1.0 if _FEAR_RE.search(ctx_all) else 0.0
-    sad_cue = 1.0 if _SAD_RE.search(ctx_all) else 0.0
-    ironic_cue = 1.0 if _IRONIC_RE.search(ctx_all) else 0.0
-    warm_cue = 1.0 if _WARM_RE.search(ctx_all) else 0.0
+            fr_parts.append(node.next_fr)
+            en_parts.append(node.next_en)
+    ctx_fr = " ".join(p for p in fr_parts if p)
+    ctx_en = " ".join(p for p in en_parts if p)
+    shout_cue = 1.0 if (_FR_SHOUT_RE.search(ctx_fr) or (ctx_en and _EN_SHOUT_RE.search(ctx_en))) else 0.0
+    whisper_cue = 1.0 if (_FR_WHISPER_RE.search(ctx_fr) or (ctx_en and _EN_WHISPER_RE.search(ctx_en))) else 0.0
+    anger_cue = 1.0 if (_FR_ANGER_RE.search(ctx_fr) or (ctx_en and _EN_ANGER_RE.search(ctx_en))) else 0.0
+    fear_cue = 1.0 if (_FR_FEAR_RE.search(ctx_fr) or (ctx_en and _EN_FEAR_RE.search(ctx_en))) else 0.0
+    sad_cue = 1.0 if (_FR_SAD_RE.search(ctx_fr) or (ctx_en and _EN_SAD_RE.search(ctx_en))) else 0.0
+    ironic_cue = 1.0 if (_FR_IRONIC_RE.search(ctx_fr) or (ctx_en and _EN_IRONIC_RE.search(ctx_en))) else 0.0
+    warm_cue = 1.0 if (_FR_WARM_RE.search(ctx_fr) or (ctx_en and _EN_WARM_RE.search(ctx_en))) else 0.0
 
     spk_ch = 1.0 if node.speaker_changed else 0.0
     kind_ch = 1.0 if node.kind_changed else 0.0
@@ -380,7 +364,11 @@ def decode_prosody_to_tags(
         else:
             emotion = "fear"
         intensity = float(np.clip(0.45 + 0.28 * max(z_a, abs(z_v)), 0.45, 0.95))
-    elif flags["fear_cue"] > 0.5 or (z_a >= 0.45 and z_d <= -0.45 and z_v <= -0.15):
+    elif flags["fear_cue"] > 0.5 or (
+        z_a >= (0.75 if kind == "narration" else 0.45)
+        and z_d <= (-0.65 if kind == "narration" else -0.45)
+        and z_v <= (-0.35 if kind == "narration" else -0.15)
+    ):
         emotion = "fear"
         intensity = float(np.clip(0.45 + 0.25 * max(z_a, abs(z_d)), 0.45, 0.95))
     elif (z_v <= -0.55 and z_a <= -0.20) or (flags["sad_cue"] > 0.5 and z_a <= 0.20):
@@ -393,8 +381,15 @@ def decode_prosody_to_tags(
         emotion = "tense"
         intensity = float(np.clip(0.40 + 0.22 * max(z_a, 0.3), 0.35, 0.85))
     else:
-        emotion = "neutral"
-        intensity = float(np.clip(0.20 + 0.15 * abs(z_a), 0.15, 0.50))
+        # Preserve an upstream Rust DAG non-neutral dialogue/monologue emotion instead of
+        # silently flattening it to neutral when FR-only regression shrinks toward zero.
+        rust_emo = (node.rust_emotion or "neutral").strip().lower()
+        if kind in ("dialogue", "internal_monologue") and rust_emo in EMOTION_AXES and rust_emo != "neutral":
+            emotion = rust_emo
+            intensity = 0.52
+        else:
+            emotion = "neutral"
+            intensity = float(np.clip(0.20 + 0.15 * abs(z_a), 0.15, 0.50))
 
     # 2. Decode vocal_mode (strict Glokta Rule on internal_monologue; shout wins over weak whisper bleed!)
     vocal_mode = "normal"

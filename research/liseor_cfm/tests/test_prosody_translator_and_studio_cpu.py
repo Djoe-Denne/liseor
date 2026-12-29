@@ -942,6 +942,66 @@ class TestProsodyTranslatorAndStudioCPU(unittest.TestCase):
         self.assertEqual(texts, ["Boum, boum, boum.", "Allez, recrue, ouvre."])
         self.assertEqual(dbg["blocks"][1]["speaker_id"], "alice")
 
+    def test_staccato_onomatopoeia_free_internode_pauses_and_acting_direction(self) -> None:
+        from liseor_cfm.config import AudioConfig
+        from liseor_cfm.dag_compiler import CharacterProfile, DagToScoreCompiler
+        from liseor_cfm.llm_reconcile import _parse_decisions_json, build_escalation_windows
+        from liseor_cfm.phonemes import FrenchG2P, PhonemeVocab
+        from liseor_cfm.prosody_translator import ProsodyNodeInput, decode_prosody_to_tags, extract_text_cues
+
+        # 1. Preserve non-neutral Rust DAG emotion on dialogue, suppress spurious fear on calm narration
+        nd_dlg = ProsodyNodeInput(
+            node_id=1, fr_text="Tu vas nettoyer cet endroit ?", segment_kind="dialogue",
+            speaker_id="alice", rust_emotion="tense",
+        )
+        dec_dlg = decode_prosody_to_tags(
+            nd_dlg,
+            {"fr_z_rms": 0.0, "fr_z_f0": 0.0, "fr_z_rate": 0.0, "fr_log_pause_after_ms": 5.5, "fr_z_a": 0.0, "fr_z_d": 0.0, "fr_z_v": 0.0},
+            extract_text_cues(nd_dlg)[1],
+        )
+        self.assertEqual(dec_dlg["emotion"], "tense")
+
+        nd_nar = ProsodyNodeInput(node_id=2, fr_text="Il gaspillait ses réserves.", segment_kind="narration", speaker_id="narrator")
+        dec_nar = decode_prosody_to_tags(
+            nd_nar,
+            {"fr_z_rms": 0.0, "fr_z_f0": 0.0, "fr_z_rate": 0.0, "fr_log_pause_after_ms": 5.5, "fr_z_a": 0.50, "fr_z_d": -0.50, "fr_z_v": -0.20},
+            extract_text_cues(nd_nar)[1],
+        )
+        self.assertNotEqual(dec_nar["emotion"], "fear")
+
+        # 2. Staccato repeated onomatopoeia (`Boum, boum, boum.`) -> crisp 130 ms commas;
+        #    same-speaker inter-node pause_after=0 with natural_punct_pauses=True -> free DurationPredictor <sil>
+        comp = DagToScoreCompiler(
+            vocab=PhonemeVocab(), g2p=FrenchG2P(backend="rules"),
+            audio_cfg=AudioConfig.audiovae_48k(), emit_punct_tokens=True, natural_punct_pauses=True,
+        )
+        plan = comp.compile_nodes(
+            [
+                {"node_id": 1, "fr_text": "Boum, boum, boum.", "segment_kind": "narration", "speaker_id": "narrator"},
+                {"node_id": 2, "fr_text": "Personne ne répondit.", "segment_kind": "narration", "speaker_id": "narrator"},
+            ],
+            cast={"narrator": CharacterProfile("narrator", archetype="narrator_deep_gravel")},
+        )
+        n1_sils = [st for st in plan.steps[1:] if st.node_id == 1 and st.symbol == "<sil>"]
+        # First two commas are staccato 130ms (13 subframes), third (after `.` before node 2) is free (None)!
+        self.assertEqual([st.duration_override_frames for st in n1_sils], [13, 13, None])
+
+        # 3. Acting energy_delta / pace_delta parsing + include_all_dialogues batching
+        decs = _parse_decisions_json(json.dumps({"decisions": [{
+            "block_id": "b_1", "speaker_id": "alice", "segment_kind": "dialogue",
+            "emotion": "anger", "vocal_mode": "normal", "energy_delta": 0.55,
+            "pace_delta": 1.07, "llm_confidence": 0.91, "rationale_fr": "Ordre sec."
+        }]}))
+        self.assertAlmostEqual(decs[0].energy_delta, 0.55, places=3)
+        self.assertAlmostEqual(decs[0].pace_delta, 1.07, places=3)
+        blks = [
+            {"block_id": "b_0", "segment_kind": "narration", "confidence_band": "green", "text": "Calme."},
+            {"block_id": "b_1", "segment_kind": "dialogue", "confidence_band": "green", "text": "Ouvre."},
+        ]
+        wins = build_escalation_windows(blks, target_bands=("red",), include_all_dialogues=True)
+        self.assertEqual(len(wins), 1)
+        self.assertEqual(wins[0].target_block_ids, ["b_1"])
+
 
 if __name__ == "__main__":
     unittest.main()
