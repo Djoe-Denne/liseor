@@ -105,11 +105,17 @@ class SceneTurnSpec:
     source_node_id: Optional[int] = None
     anchor_key: Optional[str] = None  # optional same-mic derived anchor key ("narr"|"char_low"|...)
     lora_scale_override: Optional[float] = None  # optional per-turn LoRA scale (applied on clean KV prefill)
-    instruction_en: Optional[str] = None  # optional English acting cue (used on lora=0.0 shouts/whispers & CosyVoice 3)
+    instruction_en: Optional[str] = None  # optional English acting cue (for CosyVoice 3 port only)
+    instruction_vivid_fr: Optional[str] = None  # vivid pure-French gender-locked acting cue (for lora=0.0 VoxCPM 2!)
 
-    def formatted_prompt(self, *, use_english: bool = False) -> str:
+    def formatted_prompt(self, *, use_english: bool = False, use_vivid_fr: bool = False) -> str:
         """Build `({inst}) {spoken_text}` with strict single-leading-parenthesis guarantee."""
-        raw_inst = self.instruction_en if (use_english and self.instruction_en) else self.instruction
+        if use_vivid_fr and self.instruction_vivid_fr:
+            raw_inst = self.instruction_vivid_fr
+        elif use_english and self.instruction_en:
+            raw_inst = self.instruction_en
+        else:
+            raw_inst = self.instruction
         inst = sanitize_instruction_text(raw_inst)
         txt = sanitize_spoken_text(self.text)
         return f"({inst}) {txt}" if inst else txt

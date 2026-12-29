@@ -50,6 +50,7 @@ from .tag_grammar import SceneTurnSpec, sanitize_instruction_text
 DEFAULT_HYBRID_LORA_SCALES: Dict[str, float] = {
     "shout": 0.0,
     "whisper": 0.0,
+    "theatrical": 0.0,
     "default": 0.45,
 }
 
@@ -111,6 +112,98 @@ class VoiceConversionPort(Protocol):
         cfg_rate: float = 0.7,
     ) -> Tuple[np.ndarray, int]:
         ...
+
+
+def build_vivid_french_acting_prompt(
+    *,
+    segment_kind: str = "narration",
+    dynamic_level: str = "normal",
+    emotions: Optional[Dict[str, float]] = None,
+    vocal_modes: Optional[Dict[str, float]] = None,
+    gender: str = "male",
+    f0_shift_st: float = 0.0,
+    gravel: float = 0.0,
+    pace_ratio: float = 1.0,
+    is_elderly_cracked: bool = False,
+    apply_physical_on_monologue: bool = False,
+    stretched_word: Optional[str] = None,
+    narrator_contamination: Optional[str] = None,
+) -> str:
+    """Build a 100% pure-French, gender-locked vivid acting prompt for `lora=0.0` VoxCPM 2.
+
+    Eliminates both root causes uncovered in human listening:
+    - Zero English words -> zero foreign accent injection on French dialogue!
+    - Explicit gender/register lock (`voix d'homme grave`, `voix d'homme jeune`, `voix de femme`)
+      -> zero unintended male-to-female pitch flips during terror screams!
+    - Emotion/intention placed up front so theatrical sarcasm, terror, and anger land sharply.
+    """
+    emo = emotions or {}
+    modes = vocal_modes or {}
+    sk = segment_kind.strip().lower()
+    dyn = dynamic_level.strip().lower()
+    g = gender.strip().lower()
+    is_mono = sk == "internal_monologue"
+    suppress_physical = is_mono and not apply_physical_on_monologue
+
+    if g == "female":
+        voice_head = "voix de femme très âgée et cassée" if is_elderly_cracked else "voix de femme"
+    else:
+        if is_elderly_cracked:
+            voice_head = "voix d'homme très âgé, grave et usée"
+        elif f0_shift_st <= -1.4:
+            voice_head = "voix d'homme grave et rocailleuse" if gravel >= 0.45 else "voix d'homme grave et lourde"
+        elif f0_shift_st >= 1.2:
+            voice_head = "voix d'homme jeune, claire et incisive"
+        elif gravel >= 0.50:
+            voice_head = "voix d'homme râpeuse et traînante"
+        else:
+            voice_head = "voix d'homme grave"
+
+    parts: List[str] = []
+    if is_mono:
+        parts.append("pensée intérieure d'homme calme, intime et feutrée près du micro")
+    elif sk == "attribution":
+        parts.append("incise narrative très courte et fluide à voix basse")
+    elif sk == "narration":
+        if narrator_contamination == "fear" or float(emo.get("fear", 0.0)) >= 0.35:
+            parts.append(f"{voice_head}, narration tendue et haletante gagnée par l'effroi")
+        elif narrator_contamination == "anger" or float(emo.get("anger", 0.0)) >= 0.35:
+            parts.append(f"{voice_head}, narration sombre, sèche et pressante")
+        else:
+            parts.append(f"{voice_head}, narration littéraire posée et naturelle")
+    else:
+        # Spoken dialogue: gender-locked pure French + emotion FIRST!
+        if not suppress_physical:
+            parts.append(voice_head)
+        if dyn == "shout" or float(modes.get("shout", 0.0)) >= 0.55:
+            if float(emo.get("fear", 0.0)) >= 0.35:
+                parts.append("hurlant de terreur à pleins poumons, panique viscérale et souffle haletant, énergie explosive")
+            else:
+                parts.append("qui explose de colère en hurlant violemment les dents serrées, aboiement furieux et menaçant")
+        elif dyn == "whisper" or float(modes.get("whisper", 0.0)) >= 0.50:
+            parts.append("chuchotement glacé très bas et pressé près du micro, souffle tendu")
+        elif float(emo.get("ironic", 0.0)) >= 0.35:
+            parts.append("ton très sarcastique, narquois et méprisant, moquerie cinglante et hautaine")
+        elif float(emo.get("fear", 0.0)) >= 0.35:
+            parts.append("voix tremblante d'effroi, parole pressée et essoufflée")
+        elif float(emo.get("anger", 0.0)) >= 0.32 or dyn == "firm":
+            parts.append("ton sec, agacé, dur et autoritaire")
+        elif float(emo.get("sad", 0.0)) >= 0.38:
+            parts.append("ton las, doux et mélancolique")
+        elif float(emo.get("warm", 0.0)) >= 0.42:
+            parts.append("ton chaleureux et rassurant")
+        else:
+            parts.append("réplique parlée naturelle et vivante")
+
+    if pace_ratio <= 0.87:
+        parts.append("débit lent et pesant")
+    elif pace_ratio >= 1.14:
+        parts.append("débit vif et nerveux")
+
+    if stretched_word:
+        parts.append(f"en étirant très longuement le mot « {stretched_word} »")
+
+    return sanitize_instruction_text(", ".join(parts))
 
 
 def build_english_acting_prompt(
@@ -315,7 +408,7 @@ class VoxCPM2HybridDerivedAdapter:
         *,
         hybrid_lora_scales: Optional[Dict[str, float]] = None,
         anchor_patches_pool: Optional[Dict[str, Any]] = None,
-        use_en_prompts_on_zero_lora: bool = True,
+        use_en_prompts_on_zero_lora: bool = False,
     ) -> None:
         self.tts_model = tts_model
         self.native_sample_rate = int(getattr(tts_model, "sample_rate", 48000))
@@ -364,8 +457,16 @@ class VoxCPM2HybridDerivedAdapter:
                 if tr.lora_scale_override is not None
                 else self.hybrid_lora_scales.get(dyn, self.hybrid_lora_scales.get("default", 0.45))
             )
-            use_en = self.use_en_prompts_on_zero_lora and abs(float(eff_scale)) < 1e-6 and bool(tr.instruction_en)
-            inst = str(tr.instruction_en) if use_en else tr.instruction
+            is_zero_lora = abs(float(eff_scale)) < 1e-6
+            if is_zero_lora:
+                if self.use_en_prompts_on_zero_lora and tr.instruction_en:
+                    inst = str(tr.instruction_en)
+                elif tr.instruction_vivid_fr:
+                    inst = str(tr.instruction_vivid_fr)
+                else:
+                    inst = tr.instruction
+            else:
+                inst = tr.instruction
             cfg = tr.cfg_override
             if dyn == "shout":
                 cfg = max(float(cfg or 2.0), 2.6)
@@ -374,6 +475,7 @@ class VoxCPM2HybridDerivedAdapter:
                     text=tr.text,
                     instruction=inst,
                     instruction_en=tr.instruction_en,
+                    instruction_vivid_fr=tr.instruction_vivid_fr,
                     segment_kind=tr.segment_kind,
                     exact_pause_before_ms=tr.exact_pause_before_ms,
                     stretched_word=tr.stretched_word,

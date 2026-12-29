@@ -1,14 +1,23 @@
-"""Same-mic DSP derived character & dynamic anchor generator for Liseor.
+"""Phase-pure same-mic derived character anchor generator for Liseor (ZERO phase vocoder).
 
-Derives a studio-consistent bank of character and vocal-effort reference anchors
-strictly from ONE narrator studio recording (`base_ref.wav`). Because every derived
-anchor originates from the exact same microphone, room acoustics, and narrator
-identity, engines that accept a per-turn reference prompt (`VoxCPM 2`, `CosyVoice 3`,
-`IndexTTS-2`) can differentiate characters (e.g. deep gruff warrior vs bright young
-noble vs drawling inquisitor) and extreme vocal effort (full-lungs shout, icy
-whisper) WITHOUT multi-actor patchwork or microphone/room discontinuities.
+Derives studio-consistent character coloration anchors strictly from ONE base narrator
+studio recording (`base_ref.wav`) using **pure bandlimited tape varispeed**
+(`scipy.signal.resample_poly`) + optional gentle zero-phase biquad EQ — NEVER STFT
+phase vocoders (`librosa.effects.pitch_shift` / `time_stretch`) and NEVER clipping
+saturation, which introduce metallic robotic artifacts that zero-shot neural codecs
+(`AudioVAE v2`) faithfully clone onto every dialogue line.
 
-Zero GPU required; pure NumPy / SciPy / Librosa DSP.
+Key design invariants (empirically validated via human listening):
+- `narr`, `shout`, and `whisper` preserve the **unmodified** studio base recording
+  (`0.0 st`, zero pitch/formant shift) so screams never flip a male narrator into a
+  higher/female vocal tract and retain 100% native 48 kHz studio purity; vocal effort
+  is driven by pure-French vivid acting prompts at `lora_scale=0.0`.
+- Character differentiation (`char_low` `-1.7 st`, `char_high` `+1.6 st`, `char_raspy`
+  `-0.9 st`) uses subtle pure varispeed (`±5–10%`), naturally coupling deeper pitch
+  with slightly heavier cadence and lighter pitch with brisker cadence, with ZERO
+  STFT phase smearing.
+
+Zero GPU required; pure NumPy / SciPy DSP.
 """
 
 from __future__ import annotations
@@ -17,9 +26,8 @@ from dataclasses import asdict, dataclass
 import json
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
-import librosa
 import numpy as np
 from scipy import signal
 import soundfile as sf
@@ -27,102 +35,67 @@ import soundfile as sf
 
 @dataclass(frozen=True)
 class DerivedAnchorPreset:
-    """DSP transformation parameters applied to one base narrator reference WAV."""
+    """Phase-pure varispeed + gentle zero-phase EQ parameters for one derived anchor."""
 
     key: str
     description: str
-    pitch_shift_st: float = 0.0
-    tempo_scale: float = 1.0  # >1.0 faster, <1.0 slower
+    varispeed_st: float = 0.0  # pure bandlimited tape varispeed in semitones (0.0 = untouched)
     low_shelf_db: float = 0.0
     low_shelf_hz: float = 200.0
     presence_db: float = 0.0
-    presence_hz: float = 2800.0
-    presence_q: float = 1.1
+    presence_hz: float = 2600.0
+    presence_q: float = 1.2
     high_shelf_db: float = 0.0
     high_shelf_hz: float = 5500.0
-    highpass_hz: float = 0.0
-    saturation_drive: float = 0.0  # 0.0 = off; >1.0 adds pressed-glottis harmonic grit
-    target_rms_dbfs: float = -18.5
+    rms_offset_db: float = 0.0  # gentle relative level trim (0.0 = keep exact base RMS)
 
 
-# Standard mono-reader theatrical anchor presets (100% generic, character-agnostic)
+# Phase-pure mono-reader theatrical anchor presets (ZERO phase vocoder, ZERO saturation!)
 DEFAULT_ANCHOR_PRESETS: Dict[str, DerivedAnchorPreset] = {
     "narr": DerivedAnchorPreset(
         key="narr",
-        description="Base narrator studio reference (unmodified identity)",
-        pitch_shift_st=0.0,
-        tempo_scale=1.0,
-        target_rms_dbfs=-18.5,
+        description="Base narrator studio reference (100% unmodified)",
+        varispeed_st=0.0,
     ),
     "char_low": DerivedAnchorPreset(
         key="char_low",
-        description="Deep chest-resonant gruff character coloration (same mic)",
-        pitch_shift_st=-2.6,
-        tempo_scale=0.95,
-        low_shelf_db=2.5,
-        low_shelf_hz=210.0,
-        presence_db=0.8,
-        presence_hz=1200.0,
-        presence_q=1.2,
-        high_shelf_db=-1.0,
-        high_shelf_hz=5000.0,
-        saturation_drive=1.15,
-        target_rms_dbfs=-18.0,
+        description="Deeper heavy baritone character via pure -1.7 st varispeed (zero vocoder)",
+        varispeed_st=-1.7,
+        low_shelf_db=1.5,
+        low_shelf_hz=190.0,
+        high_shelf_db=-0.6,
+        high_shelf_hz=5200.0,
     ),
     "char_high": DerivedAnchorPreset(
         key="char_high",
-        description="Lighter, brighter, brisker young/haughty character coloration (same mic)",
-        pitch_shift_st=2.6,
-        tempo_scale=1.05,
-        low_shelf_db=-1.8,
-        low_shelf_hz=220.0,
-        presence_db=2.5,
-        presence_hz=2900.0,
-        presence_q=1.1,
-        high_shelf_db=1.0,
-        high_shelf_hz=6000.0,
-        target_rms_dbfs=-18.5,
+        description="Lighter brisker young/aristocratic male character via pure +1.6 st varispeed (zero vocoder)",
+        varispeed_st=1.6,
+        low_shelf_db=-1.0,
+        low_shelf_hz=200.0,
+        presence_db=1.2,
+        presence_hz=2600.0,
+        presence_q=1.2,
     ),
     "char_raspy": DerivedAnchorPreset(
         key="char_raspy",
-        description="Dry, slightly lower, nasal-edged drawling/sardonic character (same mic)",
-        pitch_shift_st=-1.4,
-        tempo_scale=0.93,
-        low_shelf_db=-1.2,
-        low_shelf_hz=260.0,
-        presence_db=2.8,
-        presence_hz=1650.0,
-        presence_q=1.7,
-        saturation_drive=1.22,
-        target_rms_dbfs=-19.0,
+        description="Slightly lower unhurried dry-edged character via pure -0.9 st varispeed (zero vocoder)",
+        varispeed_st=-0.9,
+        low_shelf_db=-0.8,
+        low_shelf_hz=250.0,
+        presence_db=1.6,
+        presence_hz=1600.0,
+        presence_q=1.6,
     ),
     "shout": DerivedAnchorPreset(
         key="shout",
-        description="High-projection strained full-lungs shout coloration (same mic)",
-        pitch_shift_st=2.8,
-        tempo_scale=1.07,
-        low_shelf_db=-1.5,
-        low_shelf_hz=180.0,
-        presence_db=4.8,
-        presence_hz=2800.0,
-        presence_q=0.9,
-        high_shelf_db=1.5,
-        high_shelf_hz=5500.0,
-        highpass_hz=95.0,
-        saturation_drive=1.40,
-        target_rms_dbfs=-14.0,
+        description="Unmodified studio base (0 st, zero vocoder — preserves male vocal tract during screams)",
+        varispeed_st=0.0,
     ),
     "whisper": DerivedAnchorPreset(
         key="whisper",
-        description="Close-mic airy quiet whisper coloration (same mic)",
-        pitch_shift_st=-0.5,
-        tempo_scale=0.94,
-        low_shelf_db=-3.0,
-        low_shelf_hz=240.0,
-        high_shelf_db=1.8,
-        high_shelf_hz=5500.0,
-        highpass_hz=130.0,
-        target_rms_dbfs=-26.0,
+        description="Unmodified studio base with gentle -3 dB level trim (zero vocoder)",
+        varispeed_st=0.0,
+        rms_offset_db=-3.0,
     ),
 }
 
@@ -193,7 +166,7 @@ def _biquad_peaking_sos(sr: int, freq_hz: float, gain_db: float, q: float = 1.0)
 
 def _soft_limit(wav: np.ndarray, ceiling: float = 0.92) -> np.ndarray:
     x = np.asarray(wav, dtype=np.float64)
-    knee = 0.72
+    knee = 0.78
     headroom = max(1e-4, ceiling - knee)
     ax = np.abs(x)
     over = ax > knee
@@ -204,55 +177,51 @@ def _soft_limit(wav: np.ndarray, ceiling: float = 0.92) -> np.ndarray:
     return np.clip(x, -ceiling, ceiling).astype(np.float32)
 
 
+def _pure_varispeed_resample(y64: np.ndarray, semitones: float) -> np.ndarray:
+    """Apply pure bandlimited tape varispeed (ZERO STFT, ZERO phase vocoder!).
+
+    `semitones < 0` plays slower and deeper (`up > down`, longer waveform);
+    `semitones > 0` plays faster and brighter (`up < down`, shorter waveform).
+    """
+    if abs(semitones) < 1e-4 or y64.size == 0:
+        return y64.copy()
+    # Pitch factor `p = 2^(st/12)`; playback length scales by `1 / p`
+    p = 2.0 ** (float(semitones) / 12.0)
+    # Quantize ratio `1 / p = up / down` with denominator 1000 (< 0.08% pitch error, fast polyphase FIR)
+    down = 1000
+    up = max(250, min(4000, int(round(down / p))))
+    g = math.gcd(up, down)
+    return signal.resample_poly(y64, up // g, down // g)
+
+
 def transform_anchor_waveform(
     wav: np.ndarray,
     sr: int,
     preset: DerivedAnchorPreset,
 ) -> np.ndarray:
-    """Apply a single `DerivedAnchorPreset` cleanly to a mono float32 waveform."""
+    """Apply a phase-pure `DerivedAnchorPreset` (zero phase vocoder, zero saturation)."""
     y = np.asarray(wav, dtype=np.float32).reshape(-1)
     if y.size == 0:
         return y.copy()
 
-    # Exact identity preset: return unmodified base recording (preserves byte-exact studio floor)
-    if (
-        abs(preset.pitch_shift_st) < 1e-4
-        and abs(preset.tempo_scale - 1.0) < 1e-4
+    is_identity = (
+        abs(preset.varispeed_st) < 1e-4
         and abs(preset.low_shelf_db) < 1e-4
         and abs(preset.presence_db) < 1e-4
         and abs(preset.high_shelf_db) < 1e-4
-        and preset.highpass_hz <= 0.0
-        and preset.saturation_drive <= 0.0
-    ):
+        and abs(preset.rms_offset_db) < 1e-4
+    )
+    if is_identity:
         return y.astype(np.float32, copy=True)
 
-    # High-resolution STFT settings scaled to sample rate for phase-coherent pitch/tempo
-    n_fft = 4096 if sr >= 32000 else 2048
-    hop_len = n_fft // 8
-
-    # 1. Pitch + vocal-tract formant shift (phase vocoder + resampling)
-    if abs(preset.pitch_shift_st) >= 0.05:
-        y = librosa.effects.pitch_shift(
-            y,
-            sr=sr,
-            n_steps=float(preset.pitch_shift_st),
-            bins_per_octave=12,
-            n_fft=n_fft,
-            hop_length=hop_len,
-            res_type="soxr_hq",
-        ).astype(np.float32)
-
-    # 2. Gentle tempo adjustment (kept within [0.85, 1.15] so transients stay crisp)
-    if abs(preset.tempo_scale - 1.0) >= 0.01:
-        rate = float(np.clip(preset.tempo_scale, 0.85, 1.15))
-        y = librosa.effects.time_stretch(y, rate=rate, n_fft=n_fft, hop_length=hop_len).astype(np.float32)
-
+    base_db = _active_rms_dbfs(y, sr)
     y64 = y.astype(np.float64)
 
-    # 3. Zero-phase studio EQ chain
-    if preset.highpass_hz > 0.0:
-        sos_hp = signal.butter(2, min(preset.highpass_hz, 0.4 * sr) / (0.5 * sr), btype="highpass", output="sos")
-        y64 = signal.sosfiltfilt(sos_hp, y64)
+    # 1. Pure bandlimited tape varispeed (ZERO STFT, ZERO metallic vocoder phasiness!)
+    if abs(preset.varispeed_st) >= 0.05:
+        y64 = _pure_varispeed_resample(y64, preset.varispeed_st)
+
+    # 2. Gentle zero-phase studio EQ (preserves phase alignment across all harmonics)
     if abs(preset.low_shelf_db) >= 0.05:
         y64 = signal.sosfiltfilt(_biquad_low_shelf_sos(sr, preset.low_shelf_hz, preset.low_shelf_db), y64)
     if abs(preset.presence_db) >= 0.05:
@@ -262,18 +231,10 @@ def transform_anchor_waveform(
     if abs(preset.high_shelf_db) >= 0.05:
         y64 = signal.sosfiltfilt(_biquad_high_shelf_sos(sr, preset.high_shelf_hz, preset.high_shelf_db), y64)
 
-    # 4. Optional pressed-glottis harmonic saturation (subtle warm grit on shouts/gruff voices)
-    if preset.saturation_drive > 1.0:
-        rms_now = float(np.sqrt(np.mean(y64 * y64) + 1e-12))
-        if rms_now > 1e-5:
-            norm = y64 / (rms_now * 4.0)
-            sat = np.tanh(norm * preset.saturation_drive) / math.tanh(preset.saturation_drive)
-            # Blend 55% saturated + 45% clean so dynamics and intelligibility remain intact
-            y64 = (0.55 * sat + 0.45 * norm) * (rms_now * 4.0)
-
-    # 5. Match active speech RMS cleanly and C1 soft-limit
+    # 3. Preserve base studio RMS + optional gentle relative offset
     cur_db = _active_rms_dbfs(y64, sr)
-    gain_db = float(np.clip(preset.target_rms_dbfs - cur_db, -12.0, 12.0))
+    target_db = base_db + float(preset.rms_offset_db)
+    gain_db = float(np.clip(target_db - cur_db, -9.0, 6.0))
     y64 = y64 * (10.0 ** (gain_db / 20.0))
     return _soft_limit(y64, ceiling=0.92)
 
@@ -306,11 +267,11 @@ def select_anchor_key_for_turn(
         return "shout"
     if dyn == "whisper":
         return "whisper"
-    if f0_shift_st <= -1.8:
+    if f0_shift_st <= -1.5:
         return "char_low"
-    if f0_shift_st >= 1.5:
+    if f0_shift_st >= 1.3:
         return "char_high"
-    if gravel >= 0.55 or f0_shift_st <= -0.9:
+    if gravel >= 0.55 or f0_shift_st <= -0.8:
         return "char_raspy"
     return "narr"
 
@@ -319,7 +280,6 @@ def _estimate_median_f0_hz(wav: np.ndarray, sr: int) -> float:
     y = np.asarray(wav, dtype=np.float32).reshape(-1)
     if y.size < max(512, int(0.1 * sr)):
         return 0.0
-    # Downsample to 16 kHz for fast, consistent autocorrelation F0 estimation
     if sr != 16000:
         g = math.gcd(sr, 16000)
         y16 = signal.resample_poly(y, 16000 // g, sr // g).astype(np.float64)
@@ -358,7 +318,7 @@ def build_derived_anchor_bank(
     presets: Optional[Dict[str, DerivedAnchorPreset]] = None,
     also_export_16k: bool = True,
 ) -> Dict[str, Any]:
-    """Generate a full same-mic derived anchor bank (`48 kHz` + optional `16 kHz`) + manifest JSON."""
+    """Generate a phase-pure same-mic derived anchor bank (`48 kHz` + optional `16 kHz`) + manifest JSON."""
     base_wav_path = Path(base_wav_path)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -374,6 +334,7 @@ def build_derived_anchor_bank(
         "source_wav": base_wav_path.name,
         "sample_rate": int(sr),
         "prefix": prefix,
+        "dsp_mode": "pure_varispeed_zero_phase_vocoder",
         "anchors": {},
     }
 

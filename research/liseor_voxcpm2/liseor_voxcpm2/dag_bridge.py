@@ -26,7 +26,7 @@ import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from .derived_anchors import select_anchor_key_for_turn
-from .synthesis_port import build_english_acting_prompt
+from .synthesis_port import build_english_acting_prompt, build_vivid_french_acting_prompt
 from .tag_grammar import (
     SceneTurnSpec,
     compile_turn_instruction,
@@ -358,6 +358,7 @@ def _resolve_character_mono_incarnation(
         "pace_ratio": 1.0,
         "gravel": 0.0,
         "breathy": 0.0,
+        "gender": "male",
         "is_elderly_cracked": False,
         "apply_physical_on_monologue": False,
         "fallback_emotion": None,
@@ -398,7 +399,8 @@ def _resolve_character_mono_incarnation(
         or "neutral"
     ).lower()
     age_band = str(anat.get("age_band") or "adult").lower()
-    gender = str(anat.get("gender") or "unknown").lower()
+    gender = str(anat.get("gender") or "male").lower()
+    out["gender"] = "female" if gender == "female" else "male"
     phys_traits = [str(t).lower() for t in (anat.get("physical_speech_traits") or [])]
 
     # Map canonical Rust `VocalSheet` / `CharacterSheet` levers -> French mono-narrator coloration
@@ -874,6 +876,31 @@ def compile_chapter_dag_to_mono_turns(
                 sk,
                 fallback_emotion=char_mod["fallback_emotion"],
             )
+            # Lookahead onto immediately following attribution verb (e.g. `grommela-t-il`, `cria-t-il`, `persifla-t-il`)
+            if sk == "dialogue" and idx + 1 < len(nodes) and node_kinds[idx + 1] == "attribution":
+                next_att_low = str(nodes[idx + 1].get("fr_text") or nodes[idx + 1].get("text") or "").lower()
+                if any(v in next_att_low for v in ("grommel", "marmonn", "bougonn", "grogn", "râl")):
+                    if dyn == "shout":
+                        dyn = "firm"
+                        modes.pop("shout", None)
+                        cfg_ov = min(float(cfg_ov or 2.1), 2.15)
+                elif any(v in next_att_low for v in ("hurl", "aboy", "aboie", "tonn", "vocif", "braill", "rugi", "s'écri", "s’écri")) or re.search(r"\bcri(?:a|e|èrent|ant)\b", next_att_low):
+                    modes["shout"] = max(modes.get("shout", 0.0), 0.85)
+                    dyn = "shout"
+                    cfg_ov = max(float(cfg_ov or 2.0), 2.6)
+                elif any(v in next_att_low for v in ("chuchot", "murmur", "souffl", "susurr")):
+                    modes["whisper"] = max(modes.get("whisper", 0.0), 0.85)
+                    modes["breathy"] = max(modes.get("breathy", 0.0), 0.72)
+                    dyn = "whisper"
+                    cfg_ov = max(float(cfg_ov or 2.0), 2.3)
+                elif any(v in next_att_low for v in ("persifl", "raill", "rican", "ironis", "moqu")):
+                    emo["ironic"] = max(emo.get("ironic", 0.0), 0.85)
+
+            # Unlock theatrical lora=0.0 acting on sharp sarcasm/irony so mock/sneer is never flattened!
+            if sk == "dialogue" and dyn in ("normal", "firm") and float(emo.get("ironic", 0.0)) >= 0.55:
+                dyn = "theatrical"
+                cfg_ov = max(float(cfg_ov or 2.0), 2.35)
+
             if char_mod["gravel"] > 0.0 and sk == "dialogue":
                 modes["gravel"] = max(modes.get("gravel", 0.0), float(char_mod["gravel"]))
             if char_mod["breathy"] > 0.0 and sk == "dialogue":
@@ -906,7 +933,9 @@ def compile_chapter_dag_to_mono_turns(
             cl_excl = "!" in spoken_cl
             cl_quest = "?" in spoken_cl
             cl_pace = base_pace
-            if cl_excl and (dyn in ("shout", "firm", "intense")):
+            if sk == "attribution" and len(spoken_cl) <= 26:
+                cl_pace = max(cl_pace, 1.15)
+            elif cl_excl and (dyn in ("shout", "firm", "intense")):
                 cl_pace = max(cl_pace, 1.12)
             elif spoken_cl.endswith("…") or spoken_cl.endswith("..."):
                 cl_pace = min(cl_pace, 0.88)
@@ -942,6 +971,20 @@ def compile_chapter_dag_to_mono_turns(
             else:
                 eff_pause_ms = internal_pause_ms if internal_pause_ms >= 120 else None
 
+            inst_vivid_fr = build_vivid_french_acting_prompt(
+                segment_kind=sk,
+                dynamic_level=dyn,
+                emotions=emo,
+                vocal_modes=modes,
+                gender=str(char_mod.get("gender", "male")),
+                f0_shift_st=float(char_mod["f0_shift_st"]),
+                gravel=float(char_mod["gravel"]),
+                pace_ratio=cl_pace,
+                is_elderly_cracked=bool(char_mod["is_elderly_cracked"]),
+                apply_physical_on_monologue=bool(char_mod["apply_physical_on_monologue"]),
+                stretched_word=stretched_w,
+                narrator_contamination=contam,
+            )
             inst_en = build_english_acting_prompt(
                 segment_kind=sk,
                 dynamic_level=dyn,
@@ -967,6 +1010,7 @@ def compile_chapter_dag_to_mono_turns(
                     text=spoken_cl,
                     instruction=inst,
                     instruction_en=inst_en,
+                    instruction_vivid_fr=inst_vivid_fr,
                     segment_kind=sk,
                     exact_pause_before_ms=eff_pause_ms,
                     stretched_word=stretched_w,

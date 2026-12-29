@@ -81,6 +81,7 @@ from liseor_voxcpm2.synthesis_port import (  # noqa: E402
     VoiceConversionPort,
     VoxCPM2HybridDerivedAdapter,
     build_english_acting_prompt,
+    build_vivid_french_acting_prompt,
 )
 from liseor_voxcpm2.tag_grammar import (  # noqa: E402
     SceneTurnSpec,
@@ -1308,11 +1309,15 @@ class TestLiseorVoxCPM2CPU(unittest.TestCase):
             f0_low = manifest["anchors"]["char_low"]["median_f0_hz"]
             f0_narr = manifest["anchors"]["narr"]["median_f0_hz"]
             f0_high = manifest["anchors"]["char_high"]["median_f0_hz"]
-            self.assertGreater(f0_narr, f0_low + 8.0)
-            self.assertGreater(f0_high, f0_narr + 10.0)
-            self.assertGreater(
-                manifest["anchors"]["shout"]["active_rms_dbfs"],
-                manifest["anchors"]["whisper"]["active_rms_dbfs"] + 8.0,
+            f0_shout = manifest["anchors"]["shout"]["median_f0_hz"]
+            self.assertEqual(manifest["dsp_mode"], "pure_varispeed_zero_phase_vocoder")
+            # Zero phase-vocoder + zero upward female formant shift on shout (exact base F0 preserved!)
+            self.assertEqual(f0_shout, f0_narr)
+            self.assertGreater(f0_narr, f0_low + 6.0)
+            self.assertGreater(f0_high, f0_narr + 6.0)
+            self.assertLess(
+                manifest["anchors"]["whisper"]["active_rms_dbfs"],
+                manifest["anchors"]["narr"]["active_rms_dbfs"] - 1.5,
             )
             for key, info in manifest["anchors"].items():
                 self.assertTrue((td / "bank" / info["wav_48k"]).is_file())
@@ -1416,6 +1421,7 @@ class TestLiseorVoxCPM2CPU(unittest.TestCase):
                 text="Courez, vite !",
                 instruction="hurle de terreur",
                 instruction_en="speaking in French, screaming in sheer terror",
+                instruction_vivid_fr="voix d'homme grave, hurlant de terreur à pleins poumons",
                 segment_kind="dialogue",
                 dynamic_level="shout",
                 anchor_key="shout",
@@ -1441,9 +1447,11 @@ class TestLiseorVoxCPM2CPU(unittest.TestCase):
         self.assertEqual(res.backend_id, "voxcpm2_hybrid_derived")
         self.assertEqual(res.metadata["vae_scene_decode_passes"], 1)
         self.assertEqual(res.metadata["hard_breaks"], 0)
-        # Shout turn (lora=0.0) used English acting prompt; narration & firm dialogue (lora=0.45) used French!
+        # Default VoxCPM2HybridDerivedAdapter uses 100% pure-French gender-locked vivid cue on lora=0.0 (ZERO foreign accent!)
         self.assertIn("narration calme", res.turn_spans[0]["instruction"])
-        self.assertIn("screaming in sheer terror", res.turn_spans[1]["instruction"])
+        self.assertIn("voix d'homme grave", res.turn_spans[1]["instruction"])
+        self.assertIn("hurlant de terreur", res.turn_spans[1]["instruction"])
+        self.assertNotIn("speaking in French", res.turn_spans[1]["instruction"])
         self.assertIn("voix plus grave", res.turn_spans[2]["instruction"])
         self.assertEqual([sp["lora_scale"] for sp in res.turn_spans], [0.45, 0.0, 0.45])
 
@@ -1541,6 +1549,35 @@ class TestLiseorVoxCPM2CPU(unittest.TestCase):
         )
         self.assertIn("screaming", p_shout)
         self.assertIn("terror", p_shout)
+
+        # Pure-French gender-locked vivid acting prompt + adjacent attribution verb lookahead
+        p_fr_shout = build_vivid_french_acting_prompt(
+            segment_kind="dialogue",
+            dynamic_level="shout",
+            emotions={"fear": 0.9},
+            gender="male",
+        )
+        self.assertIn("voix d'homme grave", p_fr_shout)
+        self.assertIn("hurlant de terreur", p_fr_shout)
+        self.assertNotIn("speaking", p_fr_shout)
+
+        # Adjacent attribution verb lookahead: `grommela-t-il` demotes false shout; `cria-t-il` promotes shout; `persifla-t-il` unlocks theatrical irony!
+        dag_att = {
+            "nodes": [
+                {"node_id": 0, "segment_kind": "dialogue", "fr_text": "C'est pour aujourd'hui ou pour demain ?", "speaker_id": "bram", "directive": {"emotion": "anger", "intensity": 0.85}},
+                {"node_id": 1, "segment_kind": "attribution", "fr_text": "grommela-t-il.", "speaker_id": "narrator"},
+                {"node_id": 2, "segment_kind": "dialogue", "fr_text": "Lâchez-moi !", "speaker_id": "valen", "directive": {"emotion": "fear", "intensity": 0.55}},
+                {"node_id": 3, "segment_kind": "attribution", "fr_text": "cria-t-il en se redressant.", "speaker_id": "narrator"},
+                {"node_id": 4, "segment_kind": "dialogue", "fr_text": "Occupez-vous de vos défauts.", "speaker_id": "valen", "directive": {"emotion": "neutral", "intensity": 0.50}},
+                {"node_id": 5, "segment_kind": "attribution", "fr_text": "persifla-t-il d'un air hautain.", "speaker_id": "narrator"},
+            ],
+            "edges": [],
+        }
+        plan_att = compile_chapter_dag_to_mono_turns(dag_att)
+        self.assertEqual(plan_att.turns[0].dynamic_level, "firm", "grommela-t-il must demote false shout!")
+        self.assertEqual(plan_att.turns[2].dynamic_level, "shout", "cria-t-il must promote dialogue to shout!")
+        self.assertEqual(plan_att.turns[4].dynamic_level, "theatrical", "persifla-t-il must unlock theatrical lora=0.0 irony!")
+        self.assertIn("sarcastique", plan_att.turns[4].instruction_vivid_fr or "")
 
 
 
