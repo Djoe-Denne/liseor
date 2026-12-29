@@ -196,6 +196,19 @@ def _resolve_served_wavs_dir(web_root: Path, wavs_store_dir: Path, wavs_url_pref
     return wavs_store_dir
 
 
+def _safe_copy_wav(src: Path, dst_dir: Path) -> tuple[Path, str]:
+    """Copy a WAV into `dst_dir`, falling back to a hash-suffixed name if Windows holds a read lock."""
+    ver = _sha256_short(src)
+    dst = dst_dir / src.name
+    try:
+        shutil.copyfile(src, dst)
+        return dst, ver
+    except PermissionError:
+        alt = dst_dir / f"{src.stem}_{ver}{src.suffix}"
+        shutil.copyfile(src, alt)
+        return alt, ver
+
+
 def build_listening_page(
     run_dir: Path,
     *,
@@ -214,11 +227,17 @@ def build_listening_page(
     # 1. Resolve final served directory FIRST, then clear ALL stale WAVs in it (CRIT-10 fix!)
     effective_wavs_dir = _resolve_served_wavs_dir(web_root, wavs_store_dir, wavs_url_prefix)
     for old_wav in effective_wavs_dir.glob("*.wav"):
-        old_wav.unlink(missing_ok=True)
+        try:
+            old_wav.unlink(missing_ok=True)
+        except PermissionError:
+            pass
     # Also clean wavs_store_dir if fallback targeted mount_path
     if effective_wavs_dir.resolve() != wavs_store_dir.resolve() and wavs_store_dir.is_dir():
         for old_wav in wavs_store_dir.glob("*.wav"):
-            old_wav.unlink(missing_ok=True)
+            try:
+                old_wav.unlink(missing_ok=True)
+            except PermissionError:
+                pass
 
     # 2. Load metadata reports
     model_cfg: Dict[str, Any] = {}
@@ -253,21 +272,19 @@ def build_listening_page(
             "D2_val_model_pred_dur.wav": ("D2 — Liseor-CFM v2 sur passage validation (durées prédites 100 % autonomes)", "Notre checkpoint V2 prédisant lui-même durées + prosodie sur le passage unseen."),
         }
         for wf in sorted(diag_dir.glob("*.wav")):
-            dst = effective_wavs_dir / wf.name
-            shutil.copyfile(wf, dst)
+            dst, ver = _safe_copy_wav(wf, effective_wavs_dir)
             title, desc = diag_titles.get(wf.name, (wf.name, "Sonde de validation"))
             spec = wer_rep.get("spectral_sharpness") or {}
             extra = (
                 f"Val speaker: {spec.get('val_speaker_id', '?')} | z_std_ratio={spec.get('z_std_ratio', '?')} | "
                 f"z_tgrad_ratio={spec.get('z_tgrad_ratio', '?')}"
             ) if spec else ""
-            ver = _sha256_short(dst)
             diag_cards.append(
                 "<div class='card'>"
                 f"<h3>{_esc(title)}</h3>"
                 f"<p class='desc'>{_esc(desc)}</p>"
                 + (f"<div class='meta-pill'>{_esc(extra)}</div>" if extra else "")
-                + f"<audio controls preload='metadata' src='{_esc(wavs_url_prefix)}/{_esc(wf.name)}?v={ver}'></audio>"
+                + f"<audio controls preload='metadata' src='{_esc(wavs_url_prefix)}/{_esc(dst.name)}?v={ver}'></audio>"
                 "</div>"
             )
 
@@ -276,8 +293,7 @@ def build_listening_page(
     if eval_dir.is_dir():
         for wf in sorted(eval_dir.glob("*.wav")):
             existing_eval_files.append(wf.name)
-            dst = effective_wavs_dir / wf.name
-            shutil.copyfile(wf, dst)
+            dst, ver = _safe_copy_wav(wf, effective_wavs_dir)
             p_entry = prompts_map.get(wf.name) or {"file": wf.name, "title": wf.name}
             w_entry = wer_by_file.get(wf.name)
             wer_badge = ""
@@ -341,13 +357,12 @@ def build_listening_page(
             else:
                 src_html = ""
 
-            ver = _sha256_short(dst)
             eval_cards.append(
                 "<div class='card'>"
                 f"<div class='card-head'><h3>{_esc(p_entry.get('title', wf.name))}</h3>{wer_badge}</div>"
                 + cast_pill
                 + src_html
-                + f"<audio controls preload='metadata' src='{_esc(wavs_url_prefix)}/{_esc(wf.name)}?v={ver}'></audio>"
+                + f"<audio controls preload='metadata' src='{_esc(wavs_url_prefix)}/{_esc(dst.name)}?v={ver}'></audio>"
                 + hyp_html
                 + _render_prompt_trace(p_entry)
                 + "</div>"
