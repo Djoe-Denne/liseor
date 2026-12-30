@@ -193,3 +193,38 @@ Controlled benchmarking on a 100%-synthetic multi-character French dramatic scen
 - Training a French theater/audiobook Speech-LLM from zero audio capability (even initialized from an open Apache-2.0 text LLM + open codec) requires an estimated `3,000–10,000+` hours of clean studio French (`$8k–$40k` compute, `4–9` months), whereas foundation models like `VoxCPM2` were pre-trained on `2.36M` hours of speech.
 - **Recommended R&D path for zero-stitch continuous acting:** Repurpose an Apache-2.0 continuous-latent backbone (`VoxCPM2`, `max_length = 8192`, `48 kHz AudioVAE V2`, official LoRA over `LM + RALM + Local DiT + projections`) on **15–25 s continuous dramatic passages** containing `narration -> dialogue -> incise -> continuation` in a single waveform, conditioned on structured inline Liseor theater tags.
 - **Compliance guardrail:** Never use commercial cloud TTS outputs (e.g., Gemini API — prohibited by its Additional Terms of Service for competing model development) or unauthorized copyrighted audiobooks to train distributable weights. Keep any local library PoCs strictly private/non-distributable, and source licensed/authorized/open-license French voice data for any releasable model.
+
+---
+
+## 14. Dedicated-Reader `Liseor-CFM v2` (48 kHz AudioVAE v2): Multi-Persona, Zero-Regex Transfer, Contextual Rendering & Studio Lessons
+
+End-to-end training, inference, and interactive human-in-the-loop (HITL) evaluation on the `Liseor-CFM v2` (`160.45M` params, continuous 25 Hz / 48 kHz `AudioVAE v2` latents, zero-stitch prefix inpainting) stack established eight concrete engineering lessons:
+
+### 1. Semi-Supervised Character-Grounded Personas Beat Unsupervised Clustering
+- Running unsupervised K-Means across all utterances of a single-narrator audiobook corpus smears plain narration across every cluster and collapses distinct character voices into overlapping buckets.
+- Locking `narration` and `attribution` tokens (`segment_kind in {0, 2}`) strictly to a dedicated neutral narrator persona (`archetype_id = 0`) and clustering **spoken dialogue spans only** against explicit-incise character acoustic profiles yields clean multi-semitone character separation (`3.5+ st` between deep gravelly and bright tense roles) with **zero narrator timbre drift** and **zero multi-actor patchwork**.
+
+### 2. Partial Prosody Override Zero-Clamp Pitfall (`model.py::synthesize`)
+- In sparse prosody-override architectures where a single scalar flag `has_override` gates `[f0, energy, roughness]`, initializing the override buffer to `0.0` causes any single-axis override (e.g., setting `energy_level_z` alone) to force `F0 = 0.0 st` and `roughness = 0.0`, silently erasing learned character vocal placement and pitch contour.
+- **Invariant:** Whenever `has_any` is true on a token, populate unspecified axes from `prosody_predictor(h_enc)` (keeping all zeros only when `has_any` is false), and pair dialogue persona embeddings with measured training-centroid F0/roughness priors (`~65%` scale) to stay squarely inside the CFM training manifold.
+
+### 3. ACX Audiobook Compression & Vocal-Mode Sensitivity
+- Commercially mastered audiobooks exhibit tight loudness compression. Fixed dB thresholds (`mean_db < ref - 5 dB`, `p90_db > ref + 7.5 dB`) leave `whisper`, `shout`, and `breathy` near zero during training; recalibrating vocal-mode estimators to **per-book quantiles** revives non-zero training support without out-of-distribution collapse.
+- Even after quantile recalibration, extreme modes (`breathy > 0.5`, `whisper > 0.5`, `shout > 0.5`) remain rare (`~0.1–0.2%` of tokens) in understated literary narration. At inference/Studio time, switching `vocal_mode` (`whisper`/`breathy`/`shout`) must **visibly couple** continuous `energy_z`, `f0_shift_st`, and `pace_scale` shifts (unlocking `~14 dB` real dynamic range and `10×` breathiness spectral flatness) rather than relying on the sparse discrete mode vector alone.
+
+### 4. Zero-Regex Semantic Transfer & Relative Pause Mapping
+- Replacing brittle keyword regexes with a local `LaBSE` (`[CLS] + 2_Dense Linear+Tanh + L2`) PCA + continuous acting-prototype embedder in `ENToFRProsodyTranslator` outperformed regex baselines on every acoustic target while preserving calibrated monotonic confidence bands (`Green < Orange < Red` MAE).
+- Copying source-language audiobook pauses verbatim transfers source pacing idiosyncrasies; scaling pauses **relatively** (`en_pause / en_median` for speaker turns and dramatic beats, `0 ms` organic `DurationPredictor` pauses for ordinary beats, and `clause_pause_scale` for short internal comma spans) preserves natural French rhythm (`~150–155 wpm`).
+
+### 5. Continuous Zero-Stitch vs Isolated Per-Block Synthesis (Contextual Rendering)
+- Controlled A/B/C listening tests on rapid-fire short dialogue segments (`<= 6` words + incises) showed:
+  - **Isolated per-block rendering** introduces audible clipped inspirations/breaths at splice seams and cold prosodic attacks on short lines.
+  - **Contextual augmented per-block rendering (`±8+` words left & right, cropped via exact `out["durations"]`)** preserves phrase momentum and zero syllable loss (`4.0%` WER) for single-block Studio previews (`~1.7 s/block`).
+  - **Continuous zero-stitch multi-block rendering** (`~44`-word windows chained via `0.80 s` `prefix_mel` inpainting into a single 48 kHz `AudioVAE v2` decode pass) delivers the highest fluency with zero clipped breaths and runs **`~9×` faster** — making it the mandatory path for chapter export.
+
+### 6. Known Open Pitfalls & Design Leads
+1. **Window-boundary pause truncation (`liseor_dag_bridge.py`):** `_strip_leading_trailing_sil_on_inner_windows` currently clamps any trailing `<sil> > 160 ms` on non-final windows down to `140 ms`, accidentally truncating explicit narrative/paragraph-break pauses (`600–1,300 ms`) that fall on a window boundary. Only default utterance-final auto-padding (`<= 240 ms`) should be trimmed.
+2. **Bidirectional cold-start bleed & adjacent-register collisions:** Starting Window 0 with narration immediately followed by a nearby-register dialogue persona (`<= 0.5 st` apart) without a short narrator `prefix_mel` can slightly tint the opening narration; similarly, placing two high-pitched character personas in the same rapid-fire window reduces perceived separation (keep co-occurring scene characters `>= 1.5–2.0 st` apart when casting).
+3. **French ligatures & multi-word IPA overrides in QC (`wer_judge.py` / `studio_server.py`):** Normalize both uppercase and lowercase ligatures (`Œ/œ -> oe`, `Æ/æ -> ae`) before phonemic QC tokenization, and never assign a multi-word QC span's full IPA string to only its first word in one-click IPA pre-fill buttons.
+4. **Interactive Studio UX & Media Streaming:** Always serve Studio WAVs with `Accept-Ranges: bytes` (`206 Partial Content`) and `Cache-Control: no-store` on HTML/audio endpoints (plus automatic reload on stale-tab `404`), and favor a **2-column DAW/script layout** (compact scannable script list on the left + sticky single-block Essential/Advanced inspector on the right with keyboard shortcuts) over repeating full slider grids on every vertical card.
+
